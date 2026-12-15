@@ -37,9 +37,10 @@ const LOG_W: f32 = 720.0;
 const LOG_H: f32 = 560.0;
 const TITLE_H: f32 = 44.0;
 /// 右侧第二行：页面标题 + 功能按钮，独立成一条
-const BAR_H: f32 = 52.0;
+const BAR_H: f32 = 64.0;
 const SIDE_W: f32 = 180.0;
-const FOOT_Y: f32 = LOG_H - 28.0;
+const FOOT_BAR_H: f32 = 44.0;
+const FOOT_Y: f32 = LOG_H - FOOT_BAR_H;
 
 // 浅色主题（0xRRGGBB，直接喂给 Direct2D）
 const C_WHITE: u32 = 0xFFFFFF;
@@ -260,11 +261,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.round(18.0, 13.0, 18.0, 18.0, 5.0, C_ACCENT);
     c.center("V", 18.0, 13.0, 18.0, 18.0, 10.5, true, C_WHITE);
     c.left("Vdrop", 44.0, 0.0, 130.0, TITLE_H, 13.5, true, C_TEXT);
-    c.fill(12.0, TITLE_H - 1.0, SIDE_W - 24.0, 1.0, C_LINE);
 
     // 右侧第一行：区域名 + 窗口按钮
     let section = if page == 1 { "设置" } else { "传输" };
-    c.left(section, SIDE_W + 20.0, 0.0, 260.0, TITLE_H, 12.0, false, C_MUTE);
+    c.left(section, SIDE_W + 20.0, 0.0, 260.0, TITLE_H, 12.0, true, C_TEXT);
     c.fill(SIDE_W, TITLE_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
 
     // 右上角窗口按钮
@@ -368,22 +368,40 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.fill(ix - 2.0, iy - 0.8, 2.2, 1.6, fg);
             c.fill(ix + 9.8, iy - 0.8, 2.2, 1.6, fg);
         }
-        c.left(label, r.x + 38.0, r.y, r.w - 42.0, r.h, 12.0, on, if on { C_ACCENT } else { C_TEXT });
+        c.left(label, r.x + 38.0, r.y, r.w - 42.0, r.h, 12.5, on, if on { C_ACCENT } else { C_TEXT });
     };
-    let nav_y = card.y + card.h + 20.0;
-    hits.nav_t = Rect::new(8.0, nav_y, 164.0, 34.0);
-    hits.nav_s = Rect::new(8.0, nav_y + 38.0, 164.0, 34.0);
+    let nav_y = card.y + card.h + 18.0;
+    hits.nav_t = Rect::new(8.0, nav_y, SIDE_W - 16.0, 40.0);
     nav(c, hits.nav_t, "传输", page == 0, hover == H_NAV_T, 0);
+
+    // 侧栏底部：设置固定在下方，再往下是版本条
+    let foot_line = LOG_H - FOOT_BAR_H;
+    hits.nav_s = Rect::new(8.0, foot_line - 52.0, SIDE_W - 16.0, 40.0);
     nav(c, hits.nav_s, "设置", page == 1, hover == H_NAV_S, 1);
+    c.fill(0.0, foot_line, SIDE_W - 1.0, 1.0, C_LINE);
     c.left(
-        &format!("vdrop {} · x64", env!("CARGO_PKG_VERSION")),
-        22.0,
-        LOG_H - 32.0,
-        150.0,
+        &format!("vdrop {}", env!("CARGO_PKG_VERSION")),
         16.0,
+        foot_line,
+        110.0,
+        FOOT_BAR_H,
         10.0,
         false,
         C_MUTE,
+    );
+    c.text(
+        "x64",
+        SIDE_W - 60.0,
+        foot_line,
+        44.0,
+        FOOT_BAR_H,
+        10.0,
+        false,
+        C_MUTE,
+        AL_RIGHT,
+        VA_MID,
+        false,
+        false,
     );
 
     // 页面标题栏（右侧第二行：标题 + 功能按钮，单独一条，上下都有分隔线）
@@ -401,13 +419,21 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     } else {
         "连接手机"
     };
-    c.left(title, cx, TITLE_H, 240.0, BAR_H, 14.5, true, C_TEXT);
+    let sub = if page != 0 {
+        "电脑名称、电脑接收目录与手机保存目录"
+    } else if connected {
+        "把文件拖进来，或用右上角「选择文件」发到手机"
+    } else {
+        "手机扫码连接，或直接连上次用过的设备"
+    };
+    c.left(title, cx, TITLE_H + 8.0, 320.0, 26.0, 15.0, true, C_TEXT);
+    c.left(sub, cx, TITLE_H + 32.0, 380.0, 22.0, 10.0, false, C_MUTE);
 
     // 次级按钮：打开接收目录
-    hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + (BAR_H - 30.0) / 2.0, 108.0, 30.0);
+    hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + (BAR_H - 32.0) / 2.0, 108.0, 32.0);
     btn_ghost(c, hits.ghost, "打开接收目录", hover == H_GHOST, false);
     // 主按钮：选择文件
-    hits.primary = Rect::new(LOG_W - 20.0 - 96.0, TITLE_H + (BAR_H - 30.0) / 2.0, 96.0, 30.0);
+    hits.primary = Rect::new(LOG_W - 20.0 - 96.0, TITLE_H + (BAR_H - 32.0) / 2.0, 96.0, 32.0);
     btn_primary(c, hits.primary, "选择文件", connected, hover == H_PRIMARY);
 
     let body_y = TITLE_H + BAR_H + 16.0;
@@ -686,7 +712,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         } else {
             format!("【{stamp}：{text}】")
         };
-        c.left(&line, cx, FOOT_Y, cw, 28.0, 10.5, false, col);
+        c.left(&line, cx, FOOT_Y, cw, FOOT_BAR_H, 10.5, false, col);
     }
 
     // 设备卡悬浮气泡
