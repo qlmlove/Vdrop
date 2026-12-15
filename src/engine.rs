@@ -55,6 +55,8 @@ pub struct Shared {
     pub relay_brower: AtomicBool,
     /// 最近一次从手机接过来的链接
     pub last_link: Mutex<String>,
+    /// 这一轮的会话是免扫码直连拿来的（手机侧对应 WLAN），否则是扫码（SCAN）
+    pub pair_mode: AtomicBool,
 }
 
 impl Shared {
@@ -86,6 +88,7 @@ impl Shared {
             swept: AtomicBool::new(false),
             relay_brower: AtomicBool::new(false),
             last_link: Mutex::new(String::new()),
+            pair_mode: AtomicBool::new(false),
         })
     }
 
@@ -593,6 +596,8 @@ fn do_pair(sh: &Arc<Shared>) {
             log(&format!("[pair] 手机上报 ip={ip} data={data}"));
             *sh.ip.lock().unwrap() = ip.clone();
             *sh.token.lock().unwrap() = token;
+            // 这一轮的 token 是扫码换来的，手机侧看到的连接方式是扫码
+            sh.pair_mode.store(false, Ordering::Relaxed);
             if let Some(u) = data.get("userName").and_then(|x| x.as_str()) {
                 *sh.phone_user.lock().unwrap() = u.to_string();
             }
@@ -937,6 +942,8 @@ fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
         (c.device.clone(), c.name.clone(), c.account_open_id.clone(), c.account_name.clone())
     };
     let short: String = device.chars().take(6).collect();
+    // 免扫码直连拿到的会话，手机侧记的是 WLAN；扫码进来的记 SCAN
+    let ctype = if sh.pair_mode.load(Ordering::Relaxed) { "WLAN" } else { "SCAN" };
     let body = serde_json::json!({
         "type": "startup",
         "data": {
@@ -949,12 +956,27 @@ fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
                 "iv": id_hex(16),
                 "accountOpenId": open_id,
                 "accountName": account,
-                "connectType": "SCAN",
+                "connectType": ctype,
             },
-            "appInfo": [],
+            "appInfo": [
+                // 官方在这条 startup 里报的是 PC 侧各服务的监听端口。
+                // 我们只声明接力这一项，别的服务没有对外监听就不往上报。
+                {"appName": "vivo_relay", "version": 1}
+            ],
         }
     });
     format!("SHADOW_LIKE:{body}")
+}
+
+/// 官方 startup 之后紧跟一条 ready，声明 relay / vdfs 两端通道就绪。
+/// 手机侧收到这条才会把「接力」相关的入口放出来。
+fn shadow_ready() -> String {
+    "SHADOW_LIKE:".to_string()
+        + &serde_json::json!({
+            "type": "ready",
+            "data": {"state": {"relay": true, "vdfsServer": true, "vdfsClient": true}}
+        })
+        .to_string()
 }
 
 /// 本机所在网段的前三段，例如 192.168.1
@@ -1128,6 +1150,8 @@ pub fn spawn(sh: Arc<Shared>) {
                         log(&format!("[hs] 手机允许连接，token={}…", &t[..8]));
                         *sh.token.lock().unwrap() = t.clone();
                         token = t;
+                        // 走的是 10191 预握手，手机侧把这台电脑记成同一局域网直连
+                        sh.pair_mode.store(true, Ordering::Relaxed);
                     }
                     Err(e) => {
                         log(&format!("[hs] 预握手失败: {e}"));
@@ -1199,6 +1223,9 @@ pub fn spawn(sh: Arc<Shared>) {
                         // 先声明能力，再报身份，官方的顺序也是这样
                         q.push(pc_config());
                         q.push(shadow_like(&sh, &ip));
+                        q.push(shadow_ready());
+                        // 官方在接力通道起来后会补这条，手机侧靠它判断「这台电脑能接接力内容」
+                        q.push("RELAY_CONNECT_STATUS:1".to_string());
                     }
                     sh.relay_brower.store(true, Ordering::Relaxed);
                     ws_keepalive(&sh, io);

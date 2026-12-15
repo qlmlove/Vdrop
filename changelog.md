@@ -2,6 +2,23 @@
 
 本项目从 2026-12-11 开始开发，早期没有纳入版本管理，2026-12-15 建仓后补记。
 
+## 0.1.21 — 2026-12-15
+
+### 修正
+
+- 补齐连上之后官方会发、之前一直没发的那几条：startup 里的 `appInfo` 上报 `vivo_relay`、紧随其后的 `SHADOW_LIKE:ready`（relay / vdfsServer / vdfsClient 三通道就绪）、以及 `RELAY_CONNECT_STATUS:1`
+- `pcInfo.connectType` 按实际连接方式取：10191 预握手进来的记 `WLAN`，扫码配对进来的记 `SCAN`（之前一律写 SCAN）
+
+### 说明
+
+- 手机侧「发送到电脑」入口没有出现，先按官方报文把缺的握手补齐；哪一条才是入口的开关还未确认
+
+## 0.1.20 — 2026-12-15
+
+### 修正
+
+- startup 的 `appInfo` 由空数组改为声明 `vivo_relay`，并补发 `SHADOW_LIKE:ready`
+
 ## 0.1.19 — 2026-12-15
 
 ### 新增
