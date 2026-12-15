@@ -512,11 +512,11 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             );
 
             // 有上次连过的设备就给出免扫码入口
-            let (l_ip, l_name, l_tok) = {
+            let (l_ip, l_name) = {
                 let cfg = app.sh.cfg.lock().unwrap();
-                (cfg.last_ip.clone(), cfg.last_name.clone(), cfg.last_token.clone())
+                (cfg.last_ip.clone(), cfg.last_name.clone())
             };
-            if !l_tok.is_empty() {
+            if !l_ip.is_empty() {
                 let label = if l_name.is_empty() {
                     l_ip.clone()
                 } else if l_ip.is_empty() {
@@ -535,7 +535,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     C_MUTE,
                 );
                 hits.resume = Rect::new(LOG_W / 2.0 - 92.0, qcard.y + qcard.h + 54.0, 184.0, 32.0);
-                btn_ghost(c, hits.resume, "重连上次的设备", hover == H_RESUME, true);
+                btn_ghost(c, hits.resume, "连接上次的设备", hover == H_RESUME, true);
             }
         }
     } else {
@@ -1785,7 +1785,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some(name) = app.sh.resume() {
                         app.sh.set_state(1, &format!("正在连接 {name}…"));
                     } else {
-                        app.sh.set_state(0, "没有可重连的设备，扫码连接");
+                        app.sh.set_state(0, "没有上次连接的设备，扫码连接");
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }

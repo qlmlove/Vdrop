@@ -57,15 +57,16 @@ impl Shared {
     pub fn new() -> Arc<Self> {
         let cfg = Config::load();
         let phone_dir = cfg.phone_dir.clone();
-        // 上次连上过的设备：启动直接用旧地址 + 旧 token 试一次，连上就不用扫码
-        let (last_ip, last_token) = (cfg.last_ip.clone(), cfg.last_token.clone());
+        // 上次连过的设备只记地址：真正的会话 token 每次由 10191 预握手现取，
+        // 老会话讲完就废，不存在“存着下次接着用”这回事
+        let last_ip = cfg.last_ip.clone();
         Arc::new(Self {
             st: Mutex::new(State {
                 phase: 0,
                 msg: "未连接".into(),
                 qr: None,
             }),
-            token: Mutex::new(last_token),
+            token: Mutex::new(String::new()),
             ip: Mutex::new(last_ip),
             phone_dir: Mutex::new(phone_dir),
             phone_name: Mutex::new(String::new()),
@@ -82,33 +83,28 @@ impl Shared {
         })
     }
 
-    /// 上次的设备还在配置里，就把它拿来先连（返回设备名/IP 供界面提示）
+    /// 上次的设备还在配置里，就把它的地址拿出来先试一次（token 由预握手现取）
     pub fn resume(&self) -> Option<String> {
-        let (ip, token, name) = {
+        let (ip, name) = {
             let c = self.cfg.lock().unwrap();
-            (c.last_ip.clone(), c.last_token.clone(), c.last_name.clone())
+            (c.last_ip.clone(), c.last_name.clone())
         };
-        if token.trim().is_empty() || ip.trim().is_empty() {
+        if ip.trim().is_empty() {
             return None;
         }
         *self.ip.lock().unwrap() = ip.clone();
-        *self.token.lock().unwrap() = token;
+        *self.token.lock().unwrap() = String::new();
         self.resume_q.lock().unwrap().clear();
         self.swept.store(false, Ordering::Relaxed);
         Some(if name.is_empty() { ip } else { name })
     }
 
-    /// 连上以后把它记进配置，下次启动免扫码
+    /// 连上以后把地址记进配置，下次启动直接问这台手机要不要连
     pub fn remember(&self, ip: &str) {
-        let token = self.token.lock().map(|t| t.clone()).unwrap_or_default();
         let pname = self.phone_name.lock().map(|s| s.clone()).unwrap_or_default();
-        if token.is_empty() {
-            return;
-        }
         let mut c = self.cfg.lock().unwrap();
-        if c.last_ip != ip || c.last_token != token || c.last_name != pname {
+        if c.last_ip != ip || c.last_name != pname {
             c.last_ip = ip.to_string();
-            c.last_token = token;
             c.last_name = pname;
             c.save();
         }
@@ -893,7 +889,8 @@ fn lan_prefix() -> Option<String> {
     }
 }
 
-/// 扫一遍本网段，找出开着 10380 的地址（手机换了 IP 时靠这个找回来）
+/// 扫一遍本网段，找出开着 10191 的地址（手机换了 IP 时靠这个找回来）。
+/// 探的是常开的叫醒端口，不是只在会话期间才开的 10380。
 fn sweep_phone(skip: &str) -> Vec<String> {
     let Some(prefix) = lan_prefix() else { return Vec::new() };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -904,7 +901,7 @@ fn sweep_phone(skip: &str) -> Vec<String> {
         }
         let tx = tx.clone();
         std::thread::spawn(move || {
-            if let Ok(addr) = format!("{ip}:10380").parse::<std::net::SocketAddr>() {
+            if let Ok(addr) = format!("{ip}:{HANDSHAKE_PORT}").parse::<std::net::SocketAddr>() {
                 if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(260)).is_ok() {
                     let _ = tx.send(ip);
                 }
@@ -917,6 +914,86 @@ fn sweep_phone(skip: &str) -> Vec<String> {
         out.push(ip);
     }
     out
+}
+
+/// 手机的“叫醒”端口：常开，只有 PC 主动连它、并当场拿到允许，手机才会把 10380 开起来。
+const HANDSHAKE_PORT: u16 = 10191;
+/// 帧头：10 字节魔数 + 4 字节大端长度 + JSON 正文
+const HS_MAGIC: &[u8; 10] = b"PAY_LOAD_1";
+
+/// 免扫码的第一步：向 10191 要一次连接许可，返回本次会话用的新 token。
+///
+/// 手机认可就回 `bytes:[1]`，随后 10380 自己打开；已经有别的设备连着时回 `bytes:[11]`。
+/// token 是每次现造的 64 位十六进制，跟账号、跟扫码都没有关系。
+fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
+    let (name, mac) = {
+        let c = sh.cfg.lock().unwrap();
+        (c.name.clone(), c.mac.clone())
+    };
+    let token = id_hex(64);
+    let extra = format!("{{\"connectType\":1,\"token\":\"{token}\"}}");
+    let body = serde_json::json!({
+        "account": "",
+        "bytes": [0],
+        "channel": 0,
+        "deviceName": name,
+        "extra_info": extra,
+        "id": 87654321,
+        "open_Id": "",
+        "service_id": "com.vivo.pcsuite.SERVICE",
+        "target_id": mac.to_lowercase(),
+        "type": 1,
+    })
+    .to_string();
+
+    let mut frame = Vec::with_capacity(body.len() + 14);
+    frame.extend_from_slice(HS_MAGIC);
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(body.as_bytes());
+
+    let addr = resolve(ip, HANDSHAKE_PORT).map_err(|e| format!("地址解析失败: {e}"))?;
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
+        .map_err(|e| format!("连不上手机 {ip}:{HANDSHAKE_PORT}（{e}）"))?;
+    let _ = tcp.set_nodelay(true);
+    // 手机上可能会弹一次确认，给足 20 秒
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+    tcp.write_all(&frame).map_err(|e| format!("发送失败: {e}"))?;
+    let _ = tcp.flush();
+
+    let mut buf = vec![0u8; 14 + 64 * 1024];
+    let mut got = 0usize;
+    let total = loop {
+        if got >= 14 {
+            if &buf[..10] != HS_MAGIC {
+                return Err("手机回了看不懂的报文".into());
+            }
+            let len = u32::from_be_bytes([buf[10], buf[11], buf[12], buf[13]]) as usize;
+            if len == 0 || len > 64 * 1024 {
+                return Err(format!("报文长度异常: {len}"));
+            }
+            if got >= 14 + len {
+                break 14 + len;
+            }
+        }
+        let n = tcp
+            .read(&mut buf[got..])
+            .map_err(|e| format!("等手机回应超时（{e}）"))?;
+        if n == 0 {
+            return Err("手机在回应之前就关了连接".into());
+        }
+        got += n;
+    };
+
+    let v: serde_json::Value =
+        serde_json::from_slice(&buf[14..total]).map_err(|e| format!("回应解析失败: {e}"))?;
+    let text = String::from_utf8_lossy(&buf[14..total]).to_string();
+    log(&format!("[hs] <- {}", text.chars().take(400).collect::<String>()));
+    match v.get("bytes").and_then(|b| b.as_array()).and_then(|a| a.first()).and_then(|x| x.as_i64()) {
+        Some(1) => Ok(token),
+        Some(11) => Err("手机正连着别的设备，先在手机上断开".into()),
+        other => Err(format!("手机没有允许这次连接（{other:?}）")),
+    }
 }
 
 /// 清掉当前会话（保留配置里的“上次设备”），并让主线程重新出码
@@ -942,10 +1019,66 @@ pub fn spawn(sh: Arc<Shared>) {
                 retries = 0;
                 continue;
             }
-            let (ip, token) = sh.snapshot();
-            if ip.is_empty() || token.is_empty() {
+            let (ip, mut token) = sh.snapshot();
+            if ip.is_empty() {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
+            }
+            // 手上没有会话 token 时，先向手机的 10191 要一次许可，拿到新 token 再建 WS。
+            // 扫码进来的 token 是现成的，直接跳过这一步。
+            if token.is_empty() {
+                sh.set_state(1, &format!("正在连接 {ip}…"));
+                match handshake(&sh, &ip) {
+                    Ok(t) => {
+                        log(&format!("[hs] 手机允许连接，token={}…", &t[..8]));
+                        *sh.token.lock().unwrap() = t.clone();
+                        token = t;
+                    }
+                    Err(e) => {
+                        log(&format!("[hs] 预握手失败: {e}"));
+                        // 手机可能换了 IP（DHCP 重分配/从别处回家）
+                        let sid = sh.sid.lock().map(|s| s.clone()).unwrap_or_default();
+                        let mut moved = false;
+                        if !sid.is_empty() {
+                            if let Some(nip) = fetch_ip(&sid) {
+                                let old = sh.ip.lock().map(|s| s.clone()).unwrap_or_default();
+                                if !nip.is_empty() && nip != old {
+                                    log(&format!("[hs] 手机地址变了: {old} -> {nip}"));
+                                    *sh.ip.lock().unwrap() = nip;
+                                    moved = true;
+                                }
+                            }
+                        }
+                        if moved {
+                            continue;
+                        }
+                        // 再扫一遍本网段，找开着 10191 的手机
+                        let mut next = None;
+                        if !sh.swept.swap(true, Ordering::Relaxed) {
+                            let hosts = sweep_phone(&ip);
+                            log(&format!("[hs] 局域网扫到 {} 台开着 10191 的设备", hosts.len()));
+                            sh.resume_q.lock().unwrap().extend(hosts);
+                        }
+                        {
+                            let mut q = sh.resume_q.lock().unwrap();
+                            if !q.is_empty() {
+                                next = Some(q.remove(0));
+                            }
+                        }
+                        if let Some(nip) = next {
+                            log(&format!("[hs] 换个地址再试: {nip}"));
+                            *sh.ip.lock().unwrap() = nip;
+                            sh.set_state(1, "正在找上次的手机…");
+                            continue;
+                        }
+                        sh.set_state(0, &format!("连不上手机：{e}"));
+                        if !e.contains("别的设备") {
+                            sh.want_pair.store(true, Ordering::Relaxed);
+                        }
+                        std::thread::sleep(Duration::from_millis(400));
+                        continue;
+                    }
+                }
             }
             log(&format!("[ws] 尝试连接 {ip}"));
             match ws_connect(&ip, &token) {
@@ -968,6 +1101,8 @@ pub fn spawn(sh: Arc<Shared>) {
                         continue;
                     }
                     // 手机侧断开：可能只是切后台、息屏或换网，先自己接一阵，别急着出码
+                    // 旧 token 随会话一起作废，下一次必须重新向 10191 要许可
+                    *sh.token.lock().unwrap() = String::new();
                     retries += 1;
                     if retries > 8 {
                         log("[ws] 重连 8 次仍未恢复，回到扫码界面（手机若还在线会自动重新上报）");
@@ -993,6 +1128,8 @@ pub fn spawn(sh: Arc<Shared>) {
                 }
                 Err(e) => {
                     log(&format!("[ws] 连接失败: {e}"));
+                    // 这个 token 没能建起会话，别留着下次瞎试
+                    *sh.token.lock().unwrap() = String::new();
                     // 手机可能换了 IP（DHCP 续租/路由器重分配），用 sid 再问一次地址
                     let sid = sh.sid.lock().map(|s| s.clone()).unwrap_or_default();
                     if !sid.is_empty() {
@@ -1001,7 +1138,7 @@ pub fn spawn(sh: Arc<Shared>) {
                             if newip != old {
                                 log(&format!("[ws] 手机地址变了: {old} -> {newip}"));
                                 *sh.ip.lock().unwrap() = newip.clone();
-                                sh.set_state(2, &format!("已连接 {newip}"));
+                                sh.set_state(1, &format!("正在连接 {newip}…"));
                                 continue;
                             }
                         }
@@ -1026,7 +1163,7 @@ pub fn spawn(sh: Arc<Shared>) {
                         continue;
                     }
                     // 实在找不到：回扫码界面，重新出一张码
-                    sh.set_state(0, "未连接，扫码或点“重连上次的设备”");
+                    sh.set_state(0, "未连接，扫码或点“连接上次的设备”");
                     if !sh.want_pair.swap(true, Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(300));
                     }
@@ -1073,9 +1210,8 @@ pub struct Config {
     /// 手机端卡片上可能用来拼名字的账号信息（非登录态，仅展示用）
     pub account_open_id: String,
     pub account_name: String,
-    /// 上次成功连上的手机：地址、会话 token、设备名，用于免扫码重连
+    /// 上次连上的手机：地址和设备名。会话 token 不落盘——每次连接现取
     pub last_ip: String,
-    pub last_token: String,
     pub last_name: String,
 }
 
@@ -1228,7 +1364,6 @@ impl Config {
             account_open_id: String::new(),
             account_name: String::new(),
             last_ip: String::new(),
-            last_token: String::new(),
             last_name: String::new(),
         };
         let mut need_save = false;
@@ -1272,9 +1407,6 @@ impl Config {
                 if let Some(x) = v.get("lastIp").and_then(|x| x.as_str()) {
                     c.last_ip = x.to_string();
                 }
-                if let Some(x) = v.get("lastToken").and_then(|x| x.as_str()) {
-                    c.last_token = x.to_string();
-                }
                 if let Some(x) = v.get("lastName").and_then(|x| x.as_str()) {
                     c.last_name = x.to_string();
                 }
@@ -1312,7 +1444,6 @@ impl Config {
             "accountOpenId": self.account_open_id,
             "accountName": self.account_name,
             "lastIp": self.last_ip,
-            "lastToken": self.last_token,
             "lastName": self.last_name,
         });
         let _ = std::fs::write(
