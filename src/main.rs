@@ -401,9 +401,9 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 C_MUTE,
             );
 
-            // 最近传输
+            // 最近传输：占满剩余高度，别在下面留一块空白
             c.left("最近传输", cx, body_y + 122.0, 200.0, 16.0, 10.0, false, C_MUTE);
-            let list = Rect::new(cx, body_y + 144.0, cw, 214.0);
+            let list = Rect::new(cx, body_y + 144.0, cw, (FOOT_Y - 16.0) - (body_y + 144.0));
             c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
             c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
             let rows = app.rows.lock().unwrap();
@@ -444,19 +444,35 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
             }
         } else {
-            // 扫码卡
-            let qcard = Rect::new(SIDE_W + (LOG_W - SIDE_W - 280.0) / 2.0, body_y - 12.0, 280.0, 318.0);
-            c.round(qcard.x, qcard.y, qcard.w, qcard.h, 12.0, C_WHITE);
-            c.round_line(qcard.x + 0.5, qcard.y + 0.5, qcard.w - 1.0, qcard.h - 1.0, 12.0, C_LINE, 1.0);
+            // 扫码 / 未连接卡片：整块在内容区里垂直居中，跟上面那排按钮留出距离
             let qr = {
                 let g = app.sh.st.lock().unwrap();
                 g.qr.as_ref().map(|q| (q.n, q.cells.clone()))
             };
-            let side = 180.0;
-            let ox = qcard.x + (qcard.w - side) / 2.0;
-            let oy = qcard.y + 18.0;
             let has_qr = qr.is_some();
+            let (last_ip, last_name) = {
+                let cfg = app.sh.cfg.lock().unwrap();
+                (cfg.last_ip.clone(), cfg.last_name.clone())
+            };
+            let area_top = body_y;
+            let area_h = FOOT_Y - 16.0 - area_top;
+            let (qw, qh) = if has_qr { (280.0f32, 318.0f32) } else { (360.0f32, 244.0f32) };
+            // 卡片 + 下方说明 + 免扫码入口 当成一整块居中，避免上下留白不均
+            let stack_extra = if has_qr && !last_ip.is_empty() { 68.0 } else { 0.0 };
+            let stack_h = qh + 34.0 + stack_extra;
+            let qcard = Rect::new(
+                SIDE_W + (LOG_W - SIDE_W - qw) / 2.0,
+                area_top + ((area_h - stack_h) / 2.0).max(0.0),
+                qw,
+                qh,
+            );
+            c.round(qcard.x, qcard.y, qcard.w, qcard.h, 12.0, C_WHITE);
+            c.round_line(qcard.x + 0.5, qcard.y + 0.5, qcard.w - 1.0, qcard.h - 1.0, 12.0, C_LINE, 1.0);
+
             if let Some((n, cells)) = qr {
+                let side = 180.0;
+                let ox = qcard.x + (qcard.w - side) / 2.0;
+                let oy = qcard.y + 18.0;
                 if n > 0 {
                     let cell = side / n as f32;
                     c.fill(ox - 8.0, oy - 8.0, side + 16.0, side + 16.0, C_WHITE);
@@ -481,40 +497,40 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 hits.qr = Rect::new(qcard.x + 70.0, oy + side + 38.0, 140.0, 30.0);
                 btn_ghost(c, hits.qr, if phase == 1 { "重新出码" } else { "扫码连接" }, hover == H_QR, true);
             } else {
-                // 没有码：手机断开了，或者还没连过。不自动去敲手机，等用户点一下
-                let (l_ip, l_name) = {
-                    let cfg = app.sh.cfg.lock().unwrap();
-                    (cfg.last_ip.clone(), cfg.last_name.clone())
-                };
-                c.center(&msg, qcard.x + 16.0, oy + 36.0, qcard.w - 32.0, 40.0, 12.5, true, C_TEXT);
+                // 没连上：状态 + 上次连接的设备 + 两个入口
+                let l_ip = &last_ip;
+                let l_name = &last_name;
+                let bw = 200.0f32;
+                let bx = qcard.x + (qcard.w - bw) / 2.0;
+                c.center(&msg, qcard.x + 16.0, qcard.y + 44.0, qcard.w - 32.0, 32.0, 12.5, true, C_TEXT);
                 if !l_ip.is_empty() {
                     let label = if l_name.is_empty() { l_ip.clone() } else { l_name.clone() };
                     c.center(
                         &format!("上次连接：{label}"),
                         qcard.x + 16.0,
-                        oy + 84.0,
+                        qcard.y + 86.0,
                         qcard.w - 32.0,
                         18.0,
                         10.5,
                         false,
                         C_MUTE,
                     );
-                    hits.resume = Rect::new(qcard.x + 48.0, oy + 112.0, 184.0, 34.0);
+                    hits.resume = Rect::new(bx, qcard.y + 118.0, bw, 34.0);
                     btn_primary(c, hits.resume, "连接上次的设备", true, hover == H_RESUME);
-                    hits.qr = Rect::new(qcard.x + 48.0, oy + 158.0, 184.0, 30.0);
+                    hits.qr = Rect::new(bx, qcard.y + 164.0, bw, 30.0);
                     btn_ghost(c, hits.qr, "重新出码", hover == H_QR, false);
                 } else {
                     c.center(
                         "还没有连接过设备，先扫码连一次",
                         qcard.x + 16.0,
-                        oy + 104.0,
+                        qcard.y + 96.0,
                         qcard.w - 32.0,
                         18.0,
                         10.5,
                         false,
                         C_MUTE,
                     );
-                    hits.qr = Rect::new(qcard.x + 48.0, oy + 150.0, 184.0, 34.0);
+                    hits.qr = Rect::new(bx, qcard.y + 142.0, bw, 34.0);
                     btn_primary(c, hits.qr, "出二维码", true, hover == H_QR);
                 }
             }
@@ -522,7 +538,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.text(
                 "手机与电脑需在同一 Wi-Fi 下，手机端 vivo 办公套件保持运行。",
                 cx,
-                qcard.y + qcard.h + 12.0,
+                (qcard.y + qcard.h + 16.0).min(FOOT_Y - 24.0),
                 cw,
                 18.0,
                 10.5,
@@ -534,24 +550,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 false,
             );
 
-            // 有上次连过的设备就给出免扫码入口
-            let (l_ip, l_name) = {
-                let cfg = app.sh.cfg.lock().unwrap();
-                (cfg.last_ip.clone(), cfg.last_name.clone())
-            };
-            if has_qr && !l_ip.is_empty() {
-                let label = if l_name.is_empty() { l_ip.clone() } else { l_name.clone() };
-                c.center(
-                    &format!("上次连接：{label}"),
-                    cx,
-                    qcard.y + qcard.h + 34.0,
-                    cw,
-                    16.0,
-                    10.0,
-                    false,
-                    C_MUTE,
-                );
-                hits.resume = Rect::new(LOG_W / 2.0 - 92.0, qcard.y + qcard.h + 54.0, 184.0, 32.0);
+            // 有码时把免扫码入口留在卡片下方
+            if has_qr && !last_ip.is_empty() {
+                let label = if last_name.is_empty() { last_ip.clone() } else { last_name.clone() };
+                let y = (qcard.y + qcard.h + 40.0).min(FOOT_Y - 60.0);
+                c.center(&format!("上次连接：{label}"), cx, y, cw, 16.0, 10.0, false, C_MUTE);
+                hits.resume = Rect::new(LOG_W / 2.0 - 92.0, y + 20.0, 184.0, 32.0);
                 btn_ghost(c, hits.resume, "连接上次的设备", hover == H_RESUME, true);
             }
         }
