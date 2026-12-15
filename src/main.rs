@@ -264,7 +264,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.left("Vdrop", 44.0, 0.0, 130.0, TITLE_H, 13.5, true, C_TEXT);
 
     // 右侧第一行：区域名 + 窗口按钮
-    let section = if page == 1 { "设置" } else { "传输" };
+    let section = if page == 1 { "设置" } else { "文件传输" };
     c.left(section, SIDE_W + 20.0, 0.0, 260.0, TITLE_H, 12.0, true, C_TEXT);
     c.fill(SIDE_W, TITLE_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
 
@@ -383,7 +383,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     };
     let nav_y = card.y + card.h + 18.0;
     hits.nav_t = Rect::new(8.0, nav_y, SIDE_W - 16.0, 40.0);
-    nav(c, hits.nav_t, "传输", page == 0, hover == H_NAV_T, 0);
+    nav(c, hits.nav_t, "文件传输", page == 0, hover == H_NAV_T, 0);
 
     // 侧栏底部：设置固定在下方（上方一条分割线），再往下是版本条
     let foot_line = LOG_H - FOOT_BAR_H;
