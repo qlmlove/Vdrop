@@ -1067,6 +1067,8 @@ pub fn spawn(sh: Arc<Shared>) {
                             sh.resume_q.lock().unwrap().clear();
                             sh.swept.store(false, Ordering::Relaxed);
                             sh.set_state(3, why);
+                            // 结果只走状态栏左侧那条提示，不往页面里写
+                            *sh.notice.lock().unwrap() = Some((why.to_string(), false));
                             std::thread::sleep(Duration::from_millis(300));
                             continue;
                         }

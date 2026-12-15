@@ -574,30 +574,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 btn_primary(c, hits.resume, "连接这台设备", true, hover == H_RESUME);
             }
 
-            // 手机拒绝、连不上这类结果直接摆在卡片下方，不用盯着状态栏
-            let err_y = if phase == 3 && !msg.is_empty() {
-                c.text(
-                    &msg,
-                    cx,
-                    wifi_y,
-                    cw,
-                    18.0,
-                    10.5,
-                    false,
-                    C_ERR,
-                    AL_CENTER,
-                    VA_TOP,
-                    true,
-                    false,
-                );
-                wifi_y + 22.0
-            } else {
-                wifi_y
-            };
             c.text(
                 "手机与电脑需在同一 Wi-Fi 下，手机端 vivo 办公套件保持运行。",
                 cx,
-                err_y,
+                wifi_y,
                 cw,
                 18.0,
                 10.5,
