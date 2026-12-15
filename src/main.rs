@@ -167,7 +167,7 @@ struct App {
     edit: Mutex<HWND>,
     hit: Mutex<Hits>,
     tip: Mutex<String>,
-    toast: Mutex<(String, bool)>,
+    toast: Mutex<(String, u8)>,
     /// 状态栏那句话是什么时候发生的
     stamp: Mutex<String>,
     rows: Mutex<Vec<Row>>,
@@ -391,7 +391,13 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.fill(SIDE_W, TITLE_H + BAR_H, LOG_W - SIDE_W, LOG_H - TITLE_H - BAR_H, C_CONTENT);
     let cx = SIDE_W + 20.0;
     let cw = LOG_W - SIDE_W - 40.0;
-    let title = if page == 0 { "发送文件" } else { "设置" };
+    let title = if page != 0 {
+        "设置"
+    } else if connected {
+        "发送文件"
+    } else {
+        "连接手机"
+    };
     c.left(title, cx, TITLE_H, 240.0, BAR_H, 14.5, true, C_TEXT);
 
     // 次级按钮：打开接收目录
@@ -478,66 +484,59 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             };
             let acct = app.sh.phone_user.lock().map(|s| s.clone()).unwrap_or_default();
             let area_top = body_y;
-            let area_h = FOOT_Y - 16.0 - area_top;
+            let area_bottom = FOOT_Y - 16.0;
+            let area_h = area_bottom - area_top;
             let two = !last_ip.is_empty();
-            let card_h = if two { 292.0f32 } else { 300.0f32 };
-            let card_w = if two { 242.0f32 } else { 280.0f32 };
-            let total_w = if two { card_w * 2.0 + 16.0 } else { card_w };
-            let x0 = cx + (cw - total_w) / 2.0;
-            let top = area_top + ((area_h - (card_h + 30.0)) / 2.0).max(0.0);
-            let qcard = Rect::new(x0, top, card_w, card_h);
-            let rcard = Rect::new(x0 + card_w + 16.0, top, card_w, card_h);
-            let wifi_y = top + card_h + 12.0;
-
-            c.round(qcard.x, qcard.y, qcard.w, qcard.h, 12.0, C_WHITE);
-            c.round_line(qcard.x + 0.5, qcard.y + 0.5, qcard.w - 1.0, qcard.h - 1.0, 12.0, C_LINE, 1.0);
+            // 主区分左右两栏：左栏扫码，右栏上次连接，中间一条竖线
+            let left_w = if two { 258.0f32 } else { cw };
+            let rx = cx + left_w + 22.0;
+            let rw = cw - left_w - 22.0;
             if two {
-                c.round(rcard.x, rcard.y, rcard.w, rcard.h, 12.0, C_WHITE);
-                c.round_line(rcard.x + 0.5, rcard.y + 0.5, rcard.w - 1.0, rcard.h - 1.0, 12.0, C_LINE, 1.0);
+                c.fill(cx + left_w, area_top, 1.0, area_h, C_LINE);
             }
 
+            // 左栏：二维码（或占位）+ 说明 + 按钮，整块在栏内居中
+            let side = if two { 180.0f32 } else { 200.0f32 };
+            let qx = cx + (left_w - side) / 2.0;
+            let block_h = side + 96.0;
+            let qy = area_top + ((area_h - block_h) / 2.0).max(0.0);
             if let Some((n, cells)) = qr {
-                let side = if two { 168.0f32 } else { 180.0f32 };
-                let ox = qcard.x + (qcard.w - side) / 2.0;
-                let oy = qcard.y + 20.0;
                 if n > 0 {
                     let cell = side / n as f32;
-                    c.fill(ox - 8.0, oy - 8.0, side + 16.0, side + 16.0, C_WHITE);
+                    c.fill(qx - 8.0, qy - 8.0, side + 16.0, side + 16.0, C_WHITE);
                     for y in 0..n {
                         for x in 0..n {
                             if cells[y * n + x] {
-                                c.fill(ox + x as f32 * cell, oy + y as f32 * cell, cell + 0.4, cell + 0.4, C_TEXT);
+                                c.fill(qx + x as f32 * cell, qy + y as f32 * cell, cell + 0.4, cell + 0.4, C_TEXT);
                             }
                         }
                     }
                 }
-                let btn_y = qcard.y + qcard.h - 46.0;
-                c.center(
+                c.text(
                     "用手机相机或「扫一扫」扫描二维码",
-                    qcard.x + 14.0,
-                    btn_y - 42.0,
-                    qcard.w - 28.0,
+                    cx,
+                    qy + side + 12.0,
+                    left_w,
                     36.0,
                     10.5,
                     false,
                     C_DIM,
+                    AL_CENTER,
+                    VA_TOP,
+                    true,
+                    false,
                 );
-                hits.qr = Rect::new(qcard.x + (qcard.w - 150.0) / 2.0, btn_y, 150.0, 30.0);
+                hits.qr = Rect::new(cx + (left_w - 150.0) / 2.0, qy + side + 56.0, 150.0, 32.0);
                 btn_ghost(c, hits.qr, if phase == 1 { "重新出码" } else { "扫码连接" }, hover == H_QR, true);
             } else {
-                // 还没出码：先放一块二维码占位，别让左边空着
-                let ph = if two { 168.0f32 } else { 180.0f32 };
-                let px = qcard.x + (qcard.w - ph) / 2.0;
-                let py = qcard.y + 20.0;
-                c.round(px, py, ph, ph, 8.0, C_SOFT);
-                c.center("二维码", px, py + ph / 2.0 - 10.0, ph, 20.0, 11.0, false, C_DIM);
-                let btn_y = qcard.y + qcard.h - 52.0;
+                c.round(qx, qy, side, side, 10.0, C_SOFT);
+                c.center("二维码", qx, qy + side / 2.0 - 10.0, side, 20.0, 11.0, false, C_DIM);
                 c.text(
-                    if two { "扫码用手机连，或右边直接连上次的设备" } else { "点下面的按钮出一张二维码，用手机扫一下就连上了" },
-                    qcard.x + 18.0,
-                    py + ph + 12.0,
-                    qcard.w - 36.0,
-                    40.0,
+                    if two { "用手机扫码连接，或直接在右边连上次的设备" } else { "点下面的按钮生成二维码，用手机扫一下就能连上" },
+                    cx,
+                    qy + side + 12.0,
+                    left_w,
+                    36.0,
                     10.5,
                     false,
                     C_MUTE,
@@ -546,7 +545,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     true,
                     false,
                 );
-                hits.qr = Rect::new(qcard.x + (qcard.w - 160.0) / 2.0, btn_y, 160.0, 34.0);
+                hits.qr = Rect::new(cx + (left_w - 160.0) / 2.0, qy + side + 56.0, 160.0, 34.0);
                 if phase == 1 && msg.contains("二维码") {
                     btn_ghost(c, hits.qr, "正在申请二维码…", hover == H_QR, true);
                 } else {
@@ -554,18 +553,22 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
             }
 
-            // 右边：上次连接的设备信息 + 一键连回
+            // 右栏：上次连接的设备信息 + 一键连回
             if two {
                 let label = if last_name.is_empty() { "上次登录的手机" } else { last_name.as_str() };
-                let name_h = if label.chars().count() > 20 { 46.0f32 } else { 24.0f32 };
-                c.left("上次连接", rcard.x + 18.0, rcard.y + 24.0, rcard.w - 36.0, 18.0, 10.5, false, C_MUTE);
+                let name_h = c.wrap_h(label, 13.0, true, rw).max(22.0);
+                let acct_h = if acct.is_empty() { 0.0f32 } else { 18.0 };
+                let block = 18.0 + 8.0 + name_h + 12.0 + 16.0 + 20.0 + acct_h + 26.0 + 32.0 + 10.0 + 36.0;
+                let mut ry = area_top + ((area_h - block) / 2.0).max(0.0);
+                c.left("上次连接", rx, ry, rw, 18.0, 10.5, false, C_MUTE);
+                ry += 26.0;
                 c.text(
                     label,
-                    rcard.x + 18.0,
-                    rcard.y + 50.0,
-                    rcard.w - 36.0,
-                    name_h,
-                    12.5,
+                    rx,
+                    ry,
+                    rw,
+                    name_h + 4.0,
+                    13.0,
                     true,
                     C_TEXT,
                     AL_LEFT,
@@ -573,41 +576,28 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     true,
                     false,
                 );
-                let mut ly = rcard.y + 50.0 + name_h + 8.0;
-                c.left(&format!("地址  {last_ip}"), rcard.x + 18.0, ly, rcard.w - 36.0, 16.0, 10.5, false, C_MUTE);
-                ly += 22.0;
+                ry += name_h + 12.0;
+                c.left(&format!("地址  {last_ip}"), rx, ry, rw, 16.0, 10.5, false, C_MUTE);
+                ry += 20.0;
                 if !acct.is_empty() {
-                    c.left(&format!("账号  {acct}"), rcard.x + 18.0, ly, rcard.w - 36.0, 16.0, 10.0, false, C_MUTE);
+                    c.left(&format!("账号  {acct}"), rx, ry, rw, 16.0, 10.0, false, C_MUTE);
+                    ry += acct_h;
                 }
-                c.fill(rcard.x + 18.0, rcard.y + 154.0, rcard.w - 36.0, 1.0, C_SOFT);
+                ry += 26.0;
                 c.left(
                     "不用扫码，直接向这台手机发起连接",
-                    rcard.x + 18.0,
-                    rcard.y + 168.0,
-                    rcard.w - 36.0,
-                    36.0,
+                    rx,
+                    ry,
+                    rw,
+                    32.0,
                     10.0,
                     false,
                     C_DIM,
                 );
-                hits.resume = Rect::new(rcard.x + (rcard.w - 190.0) / 2.0, rcard.y + rcard.h - 58.0, 190.0, 36.0);
+                ry += 42.0;
+                hits.resume = Rect::new(rx, ry, rw, 36.0);
                 btn_primary(c, hits.resume, "连接这台设备", true, hover == H_RESUME);
             }
-
-            c.text(
-                "手机与电脑需在同一 Wi-Fi 下，手机端 vivo 办公套件保持运行。",
-                cx,
-                wifi_y,
-                cw,
-                18.0,
-                10.5,
-                false,
-                C_MUTE,
-                AL_CENTER,
-                VA_TOP,
-                true,
-                false,
-            );
         }
     } else {
         // 设置页
@@ -667,14 +657,19 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     // 状态栏
     c.fill(SIDE_W, FOOT_Y, LOG_W - SIDE_W, 1.0, C_LINE);
     let tip = app.tip.lock().unwrap().clone();
-    let (toast, ok) = {
+    let (toast, kind) = {
         let g = app.toast.lock().unwrap();
         (g.0.clone(), g.1)
     };
     let (text, col) = if !tip.is_empty() {
         (tip, C_DIM)
     } else if !toast.is_empty() {
-        (toast, if ok { C_OK } else { C_ERR })
+        let col = match kind {
+            1 => C_OK,
+            2 => C_ERR,
+            _ => C_MUTE,
+        };
+        (toast, col)
     } else {
         (String::new(), C_DIM)
     };
@@ -1686,7 +1681,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 edit: Mutex::new(std::ptr::null_mut()),
                 hit: Mutex::new(Hits::default()),
                 tip: Mutex::new(String::new()),
-                toast: Mutex::new((String::new(), true)),
+                toast: Mutex::new((String::new(), 0)),
                 stamp: Mutex::new(String::new()),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
@@ -1767,20 +1762,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !app_ptr.is_null() {
                 let app = &mut *app_ptr;
                 let pending = app.sh.notice.lock().unwrap().take();
-                if let Some((text, ok)) = pending {
+                if let Some((text, kind)) = pending {
                     if text.is_empty() {
                         // 空消息 = 清掉上一次的提示，别让旧结果一直挂在状态栏
-                        *app.toast.lock().unwrap() = (String::new(), true);
+                        *app.toast.lock().unwrap() = (String::new(), 0);
                         *app.stamp.lock().unwrap() = String::new();
                     } else {
                         *app.tip.lock().unwrap() = String::new();
-                        *app.toast.lock().unwrap() = (text.clone(), ok);
+                        *app.toast.lock().unwrap() = (text.clone(), kind);
                         *app.stamp.lock().unwrap() = now_hhmmss();
-                        if ok && text.contains('接') {
-                            let mut rows = app.rows.lock().unwrap();
-                            rows.insert(0, Row { name: text, size: 0, status: 1, time: now_hhmm() });
-                            rows.truncate(20);
-                        }
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -1927,7 +1917,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if files.is_empty() {
                 let app = &*app_ptr;
                 set_tip(app, "只支持拖入文件，不支持文件夹".into());
-                *app.toast.lock().unwrap() = ("只支持拖入文件，不支持文件夹".into(), false);
+                *app.toast.lock().unwrap() = ("只支持拖入文件，不支持文件夹".into(), 2);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
@@ -1941,7 +1931,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !app_ptr.is_null() {
                 let app = &*app_ptr;
                 set_tip(app, String::new());
-                *app.toast.lock().unwrap() = (shown, ok);
+                *app.toast.lock().unwrap() = (shown, if ok { 1 } else { 2 });
                 *app.stamp.lock().unwrap() = now_hhmmss();
                 let mut rows = app.rows.lock().unwrap();
                 for r in rows.iter_mut() {

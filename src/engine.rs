@@ -40,7 +40,7 @@ pub struct Shared {
     pub sid: Mutex<String>,
     pub cfg: Mutex<Config>,
     /// 界面每轮取一次，取走即清空
-    pub notice: Mutex<Option<(String, bool)>>,
+    pub notice: Mutex<Option<(String, u8)>>,
     /// 要发到手机 WS 上的文本，由保活线程每圈取走发送
     pub outbox: Mutex<Vec<String>>,
     pub want_pair: AtomicBool,
@@ -1030,6 +1030,8 @@ fn detach_idle(sh: &Arc<Shared>, msg: &str) {
     *sh.ip.lock().unwrap() = String::new();
     *sh.token.lock().unwrap() = String::new();
     sh.set_state(1, msg);
+    // 断开也是连接状态的一种，同样更新状态栏（中性灰）
+    *sh.notice.lock().unwrap() = Some((msg.to_string(), 0));
 }
 
 pub fn spawn(sh: Arc<Shared>) {
@@ -1054,7 +1056,7 @@ pub fn spawn(sh: Arc<Shared>) {
             if token.is_empty() {
                 sh.set_state(1, &format!("正在连接 {}…", sh.display_name()));
                 // 新一轮连接开始，先把上一轮的失败提示清掉
-                *sh.notice.lock().unwrap() = Some((String::new(), true));
+                *sh.notice.lock().unwrap() = Some((String::new(), 0));
                 match handshake(&sh, &ip) {
                     Ok(t) => {
                         log(&format!("[hs] 手机允许连接，token={}…", &t[..8]));
@@ -1070,7 +1072,7 @@ pub fn spawn(sh: Arc<Shared>) {
                             sh.swept.store(false, Ordering::Relaxed);
                             sh.set_state(3, why);
                             // 结果只走状态栏左侧那条提示，不往页面里写
-                            *sh.notice.lock().unwrap() = Some((why.to_string(), false));
+                            *sh.notice.lock().unwrap() = Some((why.to_string(), 2));
                             std::thread::sleep(Duration::from_millis(300));
                             continue;
                         }
@@ -1124,7 +1126,7 @@ pub fn spawn(sh: Arc<Shared>) {
                     sh.set_state(2, "已连接");
                     sh.remember(&ip);
                     *sh.notice.lock().unwrap() =
-                        Some((format!("已连接 {}", sh.display_name()), true));
+                        Some((format!("已连接 {}", sh.display_name()), 1));
                     sh.resume_q.lock().unwrap().clear();
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
                     if let Ok(mut q) = sh.outbox.lock() {
@@ -1740,7 +1742,7 @@ fn spawn_pull(sh: &Arc<Shared>, items: Vec<Incoming>) {
             Err(e) => (format!("接收失败：{e}"), false),
         };
         log(&format!("[recv] {text}"));
-        *sh2.notice.lock().unwrap() = Some((text, ok));
+        *sh2.notice.lock().unwrap() = Some((text, if ok { 1 } else { 2 }));
         let mut g = sh2.st.lock().unwrap();
         let ip = sh2.ip.lock().unwrap().clone();
         g.msg = if ip.is_empty() {
