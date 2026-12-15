@@ -1053,6 +1053,8 @@ pub fn spawn(sh: Arc<Shared>) {
             // 扫码进来的 token 是现成的，直接跳过这一步。
             if token.is_empty() {
                 sh.set_state(1, &format!("正在连接 {}…", sh.display_name()));
+                // 新一轮连接开始，先把上一轮的失败提示清掉
+                *sh.notice.lock().unwrap() = Some((String::new(), true));
                 match handshake(&sh, &ip) {
                     Ok(t) => {
                         log(&format!("[hs] 手机允许连接，token={}…", &t[..8]));
@@ -1121,6 +1123,8 @@ pub fn spawn(sh: Arc<Shared>) {
                     log("[ws] 握手成功，开始保活");
                     sh.set_state(2, "已连接");
                     sh.remember(&ip);
+                    *sh.notice.lock().unwrap() =
+                        Some((format!("已连接 {}", sh.display_name()), true));
                     sh.resume_q.lock().unwrap().clear();
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
                     if let Ok(mut q) = sh.outbox.lock() {

@@ -36,6 +36,8 @@ const EN_KILLFOCUS_ID: u32 = 0x0200;
 const LOG_W: f32 = 720.0;
 const LOG_H: f32 = 560.0;
 const TITLE_H: f32 = 44.0;
+/// 右侧第二行：页面标题 + 功能按钮，独立成一条
+const BAR_H: f32 = 52.0;
 const SIDE_W: f32 = 180.0;
 const FOOT_Y: f32 = LOG_H - 28.0;
 
@@ -166,6 +168,8 @@ struct App {
     hit: Mutex<Hits>,
     tip: Mutex<String>,
     toast: Mutex<(String, bool)>,
+    /// 状态栏那句话是什么时候发生的
+    stamp: Mutex<String>,
     rows: Mutex<Vec<Row>>,
     recv_dir: PathBuf,
     last: Mutex<(u8, String, usize, usize, usize)>,
@@ -193,6 +197,18 @@ unsafe fn now_hhmm() -> String {
     let mut t: SYSTEMTIME = std::mem::zeroed();
     GetLocalTime(&mut t);
     format!("{:02}:{:02}", t.wHour, t.wMinute)
+}
+
+unsafe fn now_hhmmss() -> String {
+    let mut t: SYSTEMTIME = std::mem::zeroed();
+    GetLocalTime(&mut t);
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// 状态栏提示：文字和发生时间一起写，免得旧消息挂着不走
+unsafe fn set_tip(app: &App, text: String) {
+    *app.tip.lock().unwrap() = text;
+    *app.stamp.lock().unwrap() = now_hhmmss();
 }
 
 unsafe fn client_px(hwnd: HWND) -> (u32, u32) {
@@ -367,21 +383,25 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         C_MUTE,
     );
 
+    // 页面标题栏（右侧第二行：标题 + 功能按钮，单独一条，上下都有分隔线）
+    c.fill(SIDE_W, TITLE_H, LOG_W - SIDE_W, BAR_H, C_WHITE);
+    c.fill(SIDE_W, TITLE_H + BAR_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
+
     // 内容区
-    c.fill(SIDE_W, TITLE_H, LOG_W - SIDE_W, LOG_H - TITLE_H, C_CONTENT);
+    c.fill(SIDE_W, TITLE_H + BAR_H, LOG_W - SIDE_W, LOG_H - TITLE_H - BAR_H, C_CONTENT);
     let cx = SIDE_W + 20.0;
     let cw = LOG_W - SIDE_W - 40.0;
     let title = if page == 0 { "发送文件" } else { "设置" };
-    c.left(title, cx, TITLE_H + 16.0, 240.0, 24.0, 14.5, true, C_TEXT);
+    c.left(title, cx, TITLE_H, 240.0, BAR_H, 14.5, true, C_TEXT);
 
     // 次级按钮：打开接收目录
-    hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + 17.0, 108.0, 30.0);
+    hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + (BAR_H - 30.0) / 2.0, 108.0, 30.0);
     btn_ghost(c, hits.ghost, "打开接收目录", hover == H_GHOST, false);
     // 主按钮：选择文件
-    hits.primary = Rect::new(LOG_W - 20.0 - 96.0, TITLE_H + 17.0, 96.0, 30.0);
+    hits.primary = Rect::new(LOG_W - 20.0 - 96.0, TITLE_H + (BAR_H - 30.0) / 2.0, 96.0, 30.0);
     btn_primary(c, hits.primary, "选择文件", connected, hover == H_PRIMARY);
 
-    let body_y = TITLE_H + 56.0;
+    let body_y = TITLE_H + BAR_H + 16.0;
 
     if page == 0 {
         if connected {
@@ -659,7 +679,13 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         (String::new(), C_DIM)
     };
     if !text.is_empty() {
-        c.left(&text, cx, FOOT_Y, cw, 28.0, 10.5, false, col);
+        let stamp = app.stamp.lock().map(|s| s.clone()).unwrap_or_default();
+        let line = if stamp.is_empty() {
+            text
+        } else {
+            format!("【{stamp}：{text}】")
+        };
+        c.left(&line, cx, FOOT_Y, cw, 28.0, 10.5, false, col);
     }
 
     // 设备卡悬浮气泡
@@ -769,7 +795,7 @@ unsafe fn do_send(app_ptr: *mut App, files: Vec<PathBuf>) {
         }
         rows.truncate(20);
     }
-    *app.tip.lock().unwrap() = format!("正在发送 {} 个文件…", files.len());
+    set_tip(app, format!("正在发送 {} 个文件…", files.len()));
     InvalidateRect(app.hwnd, std::ptr::null(), 0);
 
     let sh = Arc::clone(&app.sh);
@@ -946,7 +972,7 @@ unsafe fn commit_name(app: &App, hwnd_edit: HWND) {
         c.name = v.clone();
         c.save();
     }
-    *app.tip.lock().unwrap() = format!("电脑名已改为 {v}（下次扫码生效）");
+    set_tip(app, format!("电脑名已改为 {v}（下次连接生效）"));
     InvalidateRect(app.hwnd, std::ptr::null(), 0);
 }
 
@@ -1201,7 +1227,7 @@ unsafe fn picker_confirm(hwnd: HWND) {
     match p.mode {
         PickMode::Local => {
             if std::fs::create_dir_all(&picked).is_err() {
-                *app.tip.lock().unwrap() = format!("无法使用目录 {picked}");
+                set_tip(app, format!("无法使用目录 {picked}"));
                 InvalidateRect(app.hwnd, std::ptr::null(), 0);
                 return;
             }
@@ -1211,7 +1237,7 @@ unsafe fn picker_confirm(hwnd: HWND) {
                 c.recv_dir = picked.clone();
                 c.save();
             }
-            *app.tip.lock().unwrap() = format!("接收目录已改为 {picked}");
+            set_tip(app, format!("接收目录已改为 {picked}"));
         }
         PickMode::Phone => {
             {
@@ -1220,7 +1246,7 @@ unsafe fn picker_confirm(hwnd: HWND) {
                 c.save();
             }
             *app.sh.phone_dir.lock().unwrap() = picked.clone();
-            *app.tip.lock().unwrap() = format!("手机保存目录已改为 {picked}");
+            set_tip(app, format!("手机保存目录已改为 {picked}"));
         }
     }
     InvalidateRect(app.hwnd, std::ptr::null(), 0);
@@ -1661,6 +1687,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 hit: Mutex::new(Hits::default()),
                 tip: Mutex::new(String::new()),
                 toast: Mutex::new((String::new(), true)),
+                stamp: Mutex::new(String::new()),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
                 last: Mutex::new((255, String::new(), 0, 0, 0)),
@@ -1741,11 +1768,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let app = &mut *app_ptr;
                 let pending = app.sh.notice.lock().unwrap().take();
                 if let Some((text, ok)) = pending {
-                    *app.toast.lock().unwrap() = (text.clone(), ok);
-                    if ok && text.contains('接') {
-                        let mut rows = app.rows.lock().unwrap();
-                        rows.insert(0, Row { name: text, size: 0, status: 1, time: now_hhmm() });
-                        rows.truncate(20);
+                    if text.is_empty() {
+                        // 空消息 = 清掉上一次的提示，别让旧结果一直挂在状态栏
+                        *app.toast.lock().unwrap() = (String::new(), true);
+                        *app.stamp.lock().unwrap() = String::new();
+                    } else {
+                        *app.tip.lock().unwrap() = String::new();
+                        *app.toast.lock().unwrap() = (text.clone(), ok);
+                        *app.stamp.lock().unwrap() = now_hhmmss();
+                        if ok && text.contains('接') {
+                            let mut rows = app.rows.lock().unwrap();
+                            rows.insert(0, Row { name: text, size: 0, status: 1, time: now_hhmm() });
+                            rows.truncate(20);
+                        }
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -1891,6 +1926,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
             if files.is_empty() {
                 let app = &*app_ptr;
+                set_tip(app, "只支持拖入文件，不支持文件夹".into());
                 *app.toast.lock().unwrap() = ("只支持拖入文件，不支持文件夹".into(), false);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
@@ -1904,8 +1940,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ok = lp != 0;
             if !app_ptr.is_null() {
                 let app = &*app_ptr;
-                *app.tip.lock().unwrap() = String::new();
+                set_tip(app, String::new());
                 *app.toast.lock().unwrap() = (shown, ok);
+                *app.stamp.lock().unwrap() = now_hhmmss();
                 let mut rows = app.rows.lock().unwrap();
                 for r in rows.iter_mut() {
                     if r.status == 0 {
