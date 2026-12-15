@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_TEXT_ALIGNMENT, DWRITE_TRIMMING,
+    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat,
 };
@@ -301,6 +301,24 @@ impl Canvas {
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+    }
+
+    /// 按给定宽度换行后文字需要的高度（用于自适应行高的卡片）。
+    pub fn wrap_h(&mut self, s: &str, size: f32, bold: bool, w: f32) -> f32 {
+        let fallback = size * 1.36;
+        if s.is_empty() || w <= 0.0 {
+            return fallback;
+        }
+        unsafe {
+            let Some(f) = self.format(size, bold, AL_LEFT, VA_TOP, true, false) else { return fallback };
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &f, w, 4000.0) else { return fallback };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_err() || m.height <= 0.0 {
+                return fallback;
+            }
+            m.height
         }
     }
 

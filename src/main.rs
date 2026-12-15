@@ -258,7 +258,14 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.fill(0.0, TITLE_H, SIDE_W, LOG_H - TITLE_H, C_SIDE);
     c.fill(SIDE_W - 1.0, TITLE_H, 1.0, LOG_H - TITLE_H, C_LINE);
 
-    let card = Rect::new(12.0, TITLE_H + 12.0, 156.0, 66.0);
+    // 设备卡：名称按宽度自动换行，卡片高度随行数增长
+    let dev = app.sh.phone_name.lock().unwrap().clone();
+    let name = if connected && !dev.is_empty() { dev } else { "未连接手机".to_string() };
+    let card_x = 12.0;
+    let card_w = 156.0;
+    let name_w = card_w - 26.0 - 12.0;
+    let name_h = c.wrap_h(&name, 11.5, true, name_w).max(18.0);
+    let card = Rect::new(card_x, TITLE_H + 12.0, card_w, 12.0 + name_h + 4.0 + 15.0 + 12.0);
     hits.device = card;
     c.round(card.x, card.y, card.w, card.h, 8.0, C_WHITE);
     c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, C_LINE, 1.0);
@@ -269,10 +276,21 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     } else {
         0xC9C9CF
     };
-    c.circle(card.x + 16.0, card.y + 22.0, 3.5, dot);
-    let dev = app.sh.phone_name.lock().unwrap().clone();
-    let name = if connected && !dev.is_empty() { dev } else { "未连接手机".to_string() };
-    c.left(&name, card.x + 26.0, card.y + 12.0, card.w - 78.0, 18.0, 11.5, true, C_TEXT);
+    c.circle(card.x + 16.0, card.y + 21.0, 3.5, dot);
+    c.text(
+        &name,
+        card.x + 26.0,
+        card.y + 12.0,
+        name_w,
+        name_h + 2.0,
+        11.5,
+        true,
+        C_TEXT,
+        AL_LEFT,
+        VA_TOP,
+        true,
+        false,
+    );
     let ip = app.sh.ip.lock().unwrap().clone();
     let sub = if connected && !ip.is_empty() {
         ip
@@ -281,10 +299,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     } else {
         "扫码后连接".to_string()
     };
-    c.left(&sub, card.x + 26.0, card.y + 29.0, card.w - 38.0, 16.0, 10.5, false, C_MUTE);
+    let sub_y = card.y + 12.0 + name_h + 4.0;
+    let sub_w = if connected { name_w - 46.0 } else { name_w };
+    c.left(&sub, card.x + 26.0, sub_y, sub_w, 15.0, 10.5, false, C_MUTE);
 
     if connected {
-        hits.disc = Rect::new(card.x + card.w - 48.0, card.y + 7.0, 40.0, 18.0);
+        hits.disc = Rect::new(card.x + card.w - 50.0, sub_y - 2.0, 40.0, 18.0);
         if hover == H_DISC {
             c.round(hits.disc.x, hits.disc.y, hits.disc.w, hits.disc.h, 4.0, C_HOVER);
         }
@@ -322,8 +342,9 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         }
         c.left(label, r.x + 38.0, r.y, r.w - 42.0, r.h, 12.0, on, if on { C_ACCENT } else { C_TEXT });
     };
-    hits.nav_t = Rect::new(8.0, TITLE_H + 116.0, 164.0, 34.0);
-    hits.nav_s = Rect::new(8.0, TITLE_H + 154.0, 164.0, 34.0);
+    let nav_y = card.y + card.h + 20.0;
+    hits.nav_t = Rect::new(8.0, nav_y, 164.0, 34.0);
+    hits.nav_s = Rect::new(8.0, nav_y + 38.0, 164.0, 34.0);
     nav(c, hits.nav_t, "传输", page == 0, hover == H_NAV_T, 0);
     nav(c, hits.nav_s, "设置", page == 1, hover == H_NAV_S, 1);
     c.left("vdrop 0.1.2 · x64", 22.0, LOG_H - 32.0, 150.0, 16.0, 10.0, false, C_MUTE);
