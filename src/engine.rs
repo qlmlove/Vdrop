@@ -99,13 +99,15 @@ impl Shared {
         Some(if name.is_empty() { ip } else { name })
     }
 
-    /// 连上以后把地址记进配置，下次启动直接问这台手机要不要连
+    /// 连上以后把地址和手机名记进配置，下次启动直接问这台手机要不要连
     pub fn remember(&self, ip: &str) {
         let pname = self.phone_name.lock().map(|s| s.clone()).unwrap_or_default();
         let mut c = self.cfg.lock().unwrap();
-        if c.last_ip != ip || c.last_name != pname {
+        // 刚建连时设备名可能还没推过来，别拿空值把上次记下的名字冲掉
+        let name = if pname.is_empty() { c.last_name.clone() } else { pname };
+        if c.last_ip != ip || c.last_name != name {
             c.last_ip = ip.to_string();
-            c.last_name = pname;
+            c.last_name = name;
             c.save();
         }
     }
@@ -969,8 +971,8 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
         .map_err(|e| format!("连不上手机 {ip}:{HANDSHAKE_PORT}（{e}）"))?;
     let _ = tcp.set_nodelay(true);
-    // 手机上可能会弹一次确认，给足 20 秒
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
+    // 手机上可能会弹一次确认，给足 12 秒；超时就当对方拒绝，不再无限等
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
     tcp.write_all(&frame).map_err(|e| format!("发送失败: {e}"))?;
     let _ = tcp.flush();
@@ -990,11 +992,15 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
                 break 14 + len;
             }
         }
-        let n = tcp
-            .read(&mut buf[got..])
-            .map_err(|e| format!("等手机回应超时（{e}）"))?;
+        let n = tcp.read(&mut buf[got..]).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut {
+                "拒绝|手机没有回应，可能拒绝了这次连接".to_string()
+            } else {
+                format!("等手机回应出错（{e}）")
+            }
+        })?;
         if n == 0 {
-            return Err("手机在回应之前就关了连接".into());
+            return Err("拒绝|手机拒绝了这次连接".into());
         }
         got += n;
     };
@@ -1011,8 +1017,10 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
     }
     match v.get("bytes").and_then(|b| b.as_array()).and_then(|a| a.first()).and_then(|x| x.as_i64()) {
         Some(1) => Ok(token),
-        Some(11) => Err("手机正连着别的设备，先在手机上断开".into()),
-        other => Err(format!("手机没有允许这次连接（{other:?}）")),
+        Some(2) => Err("拒绝|手机拒绝了这次连接".into()),
+        Some(11) => Err("拒绝|手机正连着别的电脑，先在手机上断开".into()),
+        Some(code) => Err(format!("拒绝|手机没有允许这次连接（状态码 {code}）")),
+        None => Err("拒绝|手机没有允许这次连接".into()),
     }
 }
 
@@ -1053,6 +1061,15 @@ pub fn spawn(sh: Arc<Shared>) {
                     }
                     Err(e) => {
                         log(&format!("[hs] 预握手失败: {e}"));
+                        // 手机明确拒绝：再扫网段、再试都没意义，直接把结果告诉用户
+                        if let Some(why) = e.strip_prefix("拒绝|") {
+                            *sh.ip.lock().unwrap() = String::new();
+                            sh.resume_q.lock().unwrap().clear();
+                            sh.swept.store(false, Ordering::Relaxed);
+                            sh.set_state(3, why);
+                            std::thread::sleep(Duration::from_millis(300));
+                            continue;
+                        }
                         // 手机可能换了 IP（DHCP 重分配/从别处回家）
                         let sid = sh.sid.lock().map(|s| s.clone()).unwrap_or_default();
                         let mut moved = false;
