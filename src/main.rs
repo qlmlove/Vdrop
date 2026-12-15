@@ -1,12 +1,14 @@
 #![windows_subsystem = "windows"]
 
 mod engine;
+mod gfx;
 mod tar;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use gfx::{Canvas, AL_CENTER, AL_LEFT, AL_RIGHT, VA_MID, VA_TOP};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -14,8 +16,8 @@ use windows_sys::Win32::System::Com::*;
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
@@ -25,451 +27,556 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_DONE: u32 = WM_APP + 2;
 const WM_DIRS: u32 = WM_APP + 10;
 
-// 逻辑尺寸（96 DPI 下的像素），实际按系统 DPI 等比放大
-const CW: i32 = 560;
-const CH: i32 = 430;
+const ID_NAME_OK: i32 = 201;
+const ID_NAME_CANCEL: i32 = 202;
+const EN_KILLFOCUS_ID: u32 = 0x0200;
 
-// 浅色主题（COLORREF 为 0x00BBGGRR）
-const C_BG: u32 = 0x00F7F7F7;
-const C_PANEL: u32 = 0x00FFFFFF;
-const C_TEXT: u32 = 0x001E1C1C;
-const C_DIM: u32 = 0x00807A78;
-const C_OK: u32 = 0x004AA316;
-const C_WARN: u32 = 0x000677D9;
-const C_ERR: u32 = 0x002626DC;
-const C_LINE: u32 = 0x00E5E2E2;
-const C_BTN: u32 = 0x00F2F0F0;
-const C_BTN_DOWN: u32 = 0x00E4E1E1;
-const C_ROW_HOT: u32 = 0x00FBF7F4;
-const C_SEL: u32 = 0x00FEF0E8;
-const C_QR_BG: u32 = 0x00FFFFFF;
-const C_QR_FG: u32 = 0x00000000;
-const C_HANDLE: u32 = 0x005A5858;
+// 逻辑尺寸（DIP，96 DPI 基准），渲染层自己按 DPI 放大
+const LOG_W: f32 = 720.0;
+const LOG_H: f32 = 560.0;
+const TITLE_H: f32 = 44.0;
+const SIDE_W: f32 = 180.0;
+const FOOT_Y: f32 = LOG_H - 28.0;
+
+// 浅色主题（0xRRGGBB，直接喂给 Direct2D）
+const C_WHITE: u32 = 0xFFFFFF;
+const C_SIDE: u32 = 0xF4F4F5;
+const C_CONTENT: u32 = 0xFAFAFB;
+const C_TEXT: u32 = 0x1B1B1F;
+const C_DIM: u32 = 0x6B6B76;
+const C_MUTE: u32 = 0x9A9AA2;
+const C_LINE: u32 = 0xE7E7EA;
+const C_SOFT: u32 = 0xF0F0F2;
+const C_HOVER: u32 = 0xF0F0F2;
+const C_ACCENT: u32 = 0x2F6BE4;
+const C_ACCENT_DOWN: u32 = 0x2557C0;
+const C_ACCENT_SOFT: u32 = 0xE9EFFC;
+const C_OK: u32 = 0x12A150;
+const C_ERR: u32 = 0xD92D20;
+const C_WARN: u32 = 0xE08A00;
+const C_CLOSE_HOT: u32 = 0xE81123;
+
+// 鼠标悬停目标
+const H_NONE: u8 = 0;
+const H_CLOSE: u8 = 1;
+const H_MIN: u8 = 2;
+const H_DEVICE: u8 = 3;
+const H_NAV_T: u8 = 4;
+const H_NAV_S: u8 = 5;
+const H_PRIMARY: u8 = 6;
+const H_GHOST: u8 = 7;
+const H_CHG0: u8 = 8;
+const H_CHG1: u8 = 9;
+const H_CHG2: u8 = 10;
+const H_QR: u8 = 11;
+const H_DISC: u8 = 12;
+
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    fn new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    fn has(&self, px: f32, py: f32) -> bool {
+        self.w > 0.0 && px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Hits {
+    close: Rect,
+    min: Rect,
+    device: Rect,
+    disc: Rect,
+    nav_t: Rect,
+    nav_s: Rect,
+    primary: Rect,
+    ghost: Rect,
+    qr: Rect,
+    chg: [Rect; 3],
+    name_value: Rect,
+}
+
+impl Hits {
+    fn id(&self, x: f32, y: f32) -> u8 {
+        if self.close.has(x, y) {
+            return H_CLOSE;
+        }
+        if self.min.has(x, y) {
+            return H_MIN;
+        }
+        if self.disc.has(x, y) {
+            return H_DISC;
+        }
+        if self.device.has(x, y) {
+            return H_DEVICE;
+        }
+        if self.nav_t.has(x, y) {
+            return H_NAV_T;
+        }
+        if self.nav_s.has(x, y) {
+            return H_NAV_S;
+        }
+        if self.primary.has(x, y) {
+            return H_PRIMARY;
+        }
+        if self.ghost.has(x, y) {
+            return H_GHOST;
+        }
+        if self.qr.has(x, y) {
+            return H_QR;
+        }
+        for (i, r) in self.chg.iter().enumerate() {
+            if r.has(x, y) {
+                return H_CHG0 + i as u8;
+            }
+        }
+        H_NONE
+    }
+}
+
+struct Row {
+    name: String,
+    size: u64,
+    /// 0 发送中 / 1 成功 / 2 失败
+    status: u8,
+    time: String,
+}
 
 struct App {
     sh: Arc<engine::Shared>,
     hwnd: HWND,
     dpi: u32,
-    font_big: HFONT,
-    font_mid: HFONT,
-    font_small: HFONT,
-    btn_pair: RECT,
-    btn_send: RECT,
-    btn_open: RECT,
-    /// “更改”小按钮，仅连接后可见
-    dir_btn: RECT,
+    canvas: Option<Canvas>,
+    page: Mutex<u8>,
+    hover: Mutex<u8>,
+    edit: Mutex<HWND>,
+    hit: Mutex<Hits>,
     tip: Mutex<String>,
-    /// (文字, 是否成功) —— 发送结果就地显示，不再弹窗
     toast: Mutex<(String, bool)>,
+    rows: Mutex<Vec<Row>>,
     recv_dir: PathBuf,
-    /// 鼠标是否停在右上角状态文字上（悬浮气泡开关）
-    hover: Mutex<bool>,
-    /// 绘制时记下的“更改”按钮位置 (行号, 矩形)，点击时按这个命中
-    row_btns: Mutex<Vec<(usize, RECT)>>,
-    /// 上次画过的状态指纹，用来避免无谓重绘
-    last: Mutex<(u8, String, usize, usize)>,
+    last: Mutex<(u8, String, usize, usize, usize)>,
 }
 
 unsafe fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-impl App {
-    fn sc(&self, v: i32) -> i32 {
-        (v as f32 * self.dpi as f32 / 96.0).round() as i32
+fn fmt_size(n: u64) -> String {
+    const K: f64 = 1024.0;
+    let v = n as f64;
+    if v < K {
+        format!("{n} B")
+    } else if v < K * K {
+        format!("{:.1} KB", v / K)
+    } else if v < K * K * K {
+        format!("{:.1} MB", v / K / K)
+    } else {
+        format!("{:.2} GB", v / K / K / K)
     }
+}
 
-    fn layout(&mut self) {
-        let w = self.sc(CW);
-        let h = self.sc(CH);
-        let bh = self.sc(42);
-        // 底部留出状态栏高度，按钮整体上移
-        let by = h - self.sc(28) - self.sc(10) - bh;
-        let pad = self.sc(20);
-        self.btn_pair = RECT { left: pad, top: by, right: pad + self.sc(160), bottom: by + bh };
-        self.btn_send = RECT { left: pad + self.sc(172), top: by, right: pad + self.sc(332), bottom: by + bh };
-        self.btn_open = RECT { left: pad + self.sc(344), top: by, right: w - pad, bottom: by + bh };
+unsafe fn now_hhmm() -> String {
+    let mut t: SYSTEMTIME = std::mem::zeroed();
+    GetLocalTime(&mut t);
+    format!("{:02}:{:02}", t.wHour, t.wMinute)
+}
+
+unsafe fn client_px(hwnd: HWND) -> (u32, u32) {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(hwnd, &mut r);
+    ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
+}
+
+
+// ---------------- 主界面绘制 ----------------
+
+fn status_of(app: &App) -> (u8, String) {
+    let g = app.sh.st.lock().unwrap();
+    (g.phase, g.msg.clone())
+}
+
+fn btn_primary(c: &mut Canvas, r: Rect, label: &str, enabled: bool, hot: bool) {
+    let bg = if !enabled {
+        C_HOVER
+    } else if hot {
+        C_ACCENT_DOWN
+    } else {
+        C_ACCENT
+    };
+    c.round(r.x, r.y, r.w, r.h, 6.0, bg);
+    let fg = if enabled { C_WHITE } else { C_MUTE };
+    c.center(label, r.x, r.y, r.w, r.h, 11.5, true, fg);
+}
+
+fn btn_ghost(c: &mut Canvas, r: Rect, label: &str, hot: bool, accent: bool) {
+    c.round(r.x, r.y, r.w, r.h, 6.0, if hot { C_HOVER } else { C_WHITE });
+    c.round_line(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 6.0, C_LINE, 1.0);
+    let fg = if accent { C_ACCENT } else { C_TEXT };
+    c.center(label, r.x, r.y, r.w, r.h, 11.0, false, fg);
+}
+
+fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
+    let hover = *app.hover.lock().unwrap();
+    let page = *app.page.lock().unwrap();
+    let (phase, msg) = status_of(app);
+    let connected = phase == 2;
+    let editing = !app.edit.lock().unwrap().is_null();
+
+    c.fill(0.0, 0.0, LOG_W, LOG_H, C_WHITE);
+
+    // 标题区
+    c.round(18.0, 13.0, 18.0, 18.0, 5.0, C_ACCENT);
+    c.center("V", 18.0, 13.0, 18.0, 18.0, 10.5, true, C_WHITE);
+    c.left("Vdrop", 44.0, 0.0, 200.0, TITLE_H, 13.5, true, C_TEXT);
+    c.fill(0.0, TITLE_H - 1.0, LOG_W, 1.0, C_LINE);
+
+    // 右上角窗口按钮
+    hits.min = Rect::new(LOG_W - 92.0, 0.0, 46.0, TITLE_H);
+    hits.close = Rect::new(LOG_W - 46.0, 0.0, 46.0, TITLE_H);
+    if hover == H_MIN {
+        c.fill(hits.min.x, hits.min.y, hits.min.w, hits.min.h, C_HOVER);
     }
-
-    fn client(&self) -> (i32, i32) {
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        unsafe { GetClientRect(self.hwnd, &mut r) };
-        (r.right - r.left, r.bottom - r.top)
+    c.fill(hits.min.x + 17.0, hits.min.y + 21.5, 12.0, 1.2, C_TEXT);
+    if hover == H_CLOSE {
+        c.fill(hits.close.x, hits.close.y, hits.close.w, hits.close.h, C_CLOSE_HOT);
     }
+    let xc = hits.close.x + 23.0;
+    let yc = hits.close.y + 22.0;
+    let col = if hover == H_CLOSE { C_WHITE } else { C_DIM };
+    c.line(xc - 5.0, yc - 5.0, xc + 5.0, yc + 5.0, col, 1.3);
+    c.line(xc + 5.0, yc - 5.0, xc - 5.0, yc + 5.0, col, 1.3);
 
-    /// 底部整条状态栏
-    fn bar_rect(&self, w: i32, h: i32) -> RECT {
-        RECT { left: 0, top: h - self.sc(28), right: w, bottom: h }
-    }
+    // 左侧栏
+    c.fill(0.0, TITLE_H, SIDE_W, LOG_H - TITLE_H, C_SIDE);
+    c.fill(SIDE_W - 1.0, TITLE_H, 1.0, LOG_H - TITLE_H, C_LINE);
 
-    /// 状态栏右侧“已连接 XXX”的区域（悬浮判定与气泡锚点）
-    fn status_rect(&self, w: i32, h: i32) -> RECT {
-        RECT {
-            left: w / 2,
-            top: h - self.sc(28),
-            right: w - self.sc(10),
-            bottom: h,
+    let card = Rect::new(12.0, TITLE_H + 12.0, 156.0, 66.0);
+    hits.device = card;
+    c.round(card.x, card.y, card.w, card.h, 8.0, C_WHITE);
+    c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, C_LINE, 1.0);
+    let dot = if connected {
+        C_OK
+    } else if phase == 1 {
+        C_WARN
+    } else {
+        0xC9C9CF
+    };
+    c.circle(card.x + 16.0, card.y + 22.0, 3.5, dot);
+    let dev = app.sh.phone_name.lock().unwrap().clone();
+    let name = if connected && !dev.is_empty() { dev } else { "未连接手机".to_string() };
+    c.left(&name, card.x + 26.0, card.y + 12.0, card.w - 38.0, 18.0, 11.5, true, C_TEXT);
+    let ip = app.sh.ip.lock().unwrap().clone();
+    let sub = if connected && !ip.is_empty() {
+        ip
+    } else if phase == 1 {
+        "正在连接…".to_string()
+    } else {
+        "扫码后连接".to_string()
+    };
+    c.left(&sub, card.x + 26.0, card.y + 29.0, card.w - 38.0, 16.0, 10.5, false, C_MUTE);
+
+    if connected {
+        hits.disc = Rect::new(card.x + card.w - 50.0, card.y + card.h - 26.0, 40.0, 20.0);
+        if hover == H_DISC {
+            c.round(hits.disc.x, hits.disc.y, hits.disc.w, hits.disc.h, 4.0, C_HOVER);
         }
+        c.center("断开", hits.disc.x, hits.disc.y, hits.disc.w, hits.disc.h, 10.0, false, C_DIM);
     }
-}
 
-unsafe fn fill(hdc: HDC, r: &RECT, color: u32) {
-    let br = CreateSolidBrush(color);
-    FillRect(hdc, r, br);
-    DeleteObject(br);
-}
+    // 导航
 
-unsafe fn text(hdc: HDC, s: &str, r: &mut RECT, font: HFONT, color: u32, format: u32) {
-    let mut buf: Vec<u16> = s.encode_utf16().collect();
-    SelectObject(hdc, font as HGDIOBJ);
-    SetTextColor(hdc, color);
-    SetBkMode(hdc, TRANSPARENT as i32);
-    DrawTextW(hdc, buf.as_mut_ptr(), buf.len() as i32, r, format);
-}
-
-/// 单行串的实际像素宽度（按当前选中的字体）
-unsafe fn str_width(hdc: HDC, font: HFONT, s: &str) -> i32 {
-    SelectObject(hdc, font as HGDIOBJ);
-    let mut buf: Vec<u16> = s.encode_utf16().collect();
-    let mut sz = SIZE { cx: 0, cy: 0 };
-    if GetTextExtentPoint32W(hdc, buf.as_mut_ptr(), buf.len() as i32, &mut sz) == 0 {
-        return 0;
-    }
-    sz.cx
-}
-
-/// 按像素宽度手动折行：优先在 \ 或 / 之后断开，实在不行按字符断。
-/// GDI 的 DT_WORDBREAK 遇到没有空格的超长路径会直接裁掉，所以不用它。
-unsafe fn wrap_path(hdc: HDC, font: HFONT, s: &str, maxw: i32) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in s.chars() {
-        let mut probe = cur.clone();
-        probe.push(ch);
-        if str_width(hdc, font, &probe) > maxw && !cur.is_empty() {
-            if let Some(pos) = cur.rfind(|c| c == '\\' || c == '/') {
-                let (head, tail) = cur.split_at(pos + 1);
-                out.push(head.to_string());
-                cur = format!("{tail}{ch}");
-            } else {
-                out.push(cur.clone());
-                cur = ch.to_string();
-            }
+    let nav = |c: &mut Canvas, r: Rect, label: &str, on: bool, hot: bool, kind: u8| {
+        if on {
+            c.round(r.x, r.y, r.w, r.h, 6.0, C_ACCENT_SOFT);
+        } else if hot {
+            c.round(r.x, r.y, r.w, r.h, 6.0, C_HOVER);
+        }
+        let fg = if on { C_ACCENT } else { C_DIM };
+        let ix = r.x + 15.0;
+        let iy = r.y + r.h / 2.0;
+        if kind == 0 {
+            // 上下两个箭头，代表双向传输
+            c.line(ix, iy - 5.0, ix, iy + 3.0, fg, 1.3);
+            c.line(ix, iy - 5.0, ix - 3.0, iy - 1.8, fg, 1.3);
+            c.line(ix, iy - 5.0, ix + 3.0, iy - 1.8, fg, 1.3);
+            c.line(ix + 10.0, iy + 5.0, ix + 10.0, iy - 3.0, fg, 1.3);
+            c.line(ix + 10.0, iy + 5.0, ix + 7.0, iy + 1.8, fg, 1.3);
+            c.line(ix + 10.0, iy + 5.0, ix + 13.0, iy + 1.8, fg, 1.3);
         } else {
-            cur = probe;
+            // 齿轮：圆环 + 四个齿
+            let bg = if on { C_ACCENT_SOFT } else if hot { C_HOVER } else { C_SIDE };
+            c.circle(ix + 5.0, iy, 5.0, fg);
+            c.circle(ix + 5.0, iy, 2.0, bg);
+            c.fill(ix + 4.2, iy - 7.0, 1.6, 2.2, fg);
+            c.fill(ix + 4.2, iy + 4.8, 1.6, 2.2, fg);
+            c.fill(ix - 2.0, iy - 0.8, 2.2, 1.6, fg);
+            c.fill(ix + 9.8, iy - 0.8, 2.2, 1.6, fg);
         }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-unsafe fn button(hdc: HDC, r: &RECT, label: &str, app: &App) {
-    fill(hdc, r, C_BTN);
-    let mut inner = *r;
-    text(hdc, label, &mut inner, app.font_mid, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-}
-
-/// 画一条 1 像素的框线
-unsafe fn frame(hdc: HDC, r: &RECT, color: u32) {
-    fill(hdc, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.top + 1 }, color);
-    fill(hdc, &RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom }, color);
-    fill(hdc, &RECT { left: r.left, top: r.top, right: r.left + 1, bottom: r.bottom }, color);
-    fill(hdc, &RECT { left: r.right - 1, top: r.top, right: r.right, bottom: r.bottom }, color);
-}
-
-/// 自绘弹窗按钮（BS_OWNERDRAW），和主界面的方块按钮保持一致
-unsafe fn draw_flat_button(item: &DRAWITEMSTRUCT, font: HFONT) {
-    let r = &item.rcItem;
-    let pressed = (item.itemState as u32 & ODS_SELECTED as u32) != 0;
-    fill(item.hDC, r, if pressed { C_BTN_DOWN } else { C_BTN });
-    let mut buf = [0u16; 64];
-    let n = GetWindowTextW(item.hwndItem, buf.as_mut_ptr(), buf.len() as i32);
-    let label = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-    let mut tr = *r;
-    text(item.hDC, &label, &mut tr, font, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-}
-
-unsafe fn paint(app: &App) {
-    let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
-    let hdc = BeginPaint(app.hwnd, &mut ps);
-    let (w, h) = app.client();
-
-    // 双缓冲，避免闪烁
-    let mem = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, w, h);
-    let old = SelectObject(mem, bmp as HGDIOBJ);
-
-    let full = RECT { left: 0, top: 0, right: w, bottom: h };
-    fill(mem, &full, C_BG);
-
-    // 顶栏
-    let bar = RECT { left: 0, top: 0, right: w, bottom: app.sc(64) };
-    fill(mem, &bar, C_PANEL);
-    let mut t = RECT { left: app.sc(20), top: app.sc(10), right: w - app.sc(210), bottom: app.sc(40) };
-    text(mem, "Vdrop 极简互传", &mut t, app.font_big, C_TEXT, DT_LEFT | DT_SINGLELINE);
-    let mut sub = RECT { left: app.sc(20), top: app.sc(38), right: w - app.sc(20), bottom: app.sc(58) };
-    text(mem, "手机 ⇄ 电脑 · 把文件拖进窗口即可发送", &mut sub, app.font_small, C_DIM, DT_LEFT | DT_SINGLELINE);
-
-    let (phase, msg) = {
-        let g = app.sh.st.lock().unwrap();
-        (g.phase, g.msg.clone())
+        c.left(label, r.x + 38.0, r.y, r.w - 42.0, r.h, 12.0, on, if on { C_ACCENT } else { C_TEXT });
     };
-    // 连上之后状态栏右侧显示手机设备名，账号和 IP 放进悬浮气泡
-    let (dev_name, puser_hint, ip_hint) = if phase == 2 {
-        (
-            app.sh.phone_name.lock().unwrap().clone(),
-            app.sh.phone_user.lock().unwrap().clone(),
-            app.sh.ip.lock().unwrap().clone(),
-        )
-    } else {
-        (String::new(), String::new(), String::new())
-    };
-    let status = if phase == 2 && !dev_name.is_empty() {
-        format!("已连接 {dev_name}")
-    } else {
-        msg.clone()
-    };
-    let dot_color = if phase == 2 { C_OK } else if phase == 1 { C_WARN } else { 0x00B5B0B0 };
+    hits.nav_t = Rect::new(8.0, TITLE_H + 116.0, 164.0, 34.0);
+    hits.nav_s = Rect::new(8.0, TITLE_H + 154.0, 164.0, 34.0);
+    nav(c, hits.nav_t, "传输", page == 0, hover == H_NAV_T, 0);
+    nav(c, hits.nav_s, "设置", page == 1, hover == H_NAV_S, 1);
+    c.left("vdrop 0.1.2 · x64", 22.0, LOG_H - 32.0, 150.0, 16.0, 10.0, false, C_MUTE);
 
-    let qr = {
-        let g = app.sh.st.lock().unwrap();
-        g.qr.as_ref().map(|q| (q.n, q.cells.clone()))
-    };
+    // 内容区
+    c.fill(SIDE_W, TITLE_H, LOG_W - SIDE_W, LOG_H - TITLE_H, C_CONTENT);
+    let cx = SIDE_W + 20.0;
+    let cw = LOG_W - SIDE_W - 40.0;
+    let title = if page == 0 { "发送文件" } else { "设置" };
+    c.left(title, cx, TITLE_H + 16.0, 240.0, 24.0, 14.5, true, C_TEXT);
 
-    if let Some((n, cells)) = qr {
-        if n > 0 {
-            // 整格尺寸先定，白底严格贴住二维码
-            let want = app.sc(230);
-            let cell = (want / n as i32).max(1);
-            let side = cell * n as i32;
-            let ox = (w - side) / 2;
-            let oy = app.sc(74);
-            let pad = app.sc(10);
-            let bg = RECT {
-                left: ox - pad,
-                top: oy - pad,
-                right: ox + side + pad,
-                bottom: oy + side + pad,
-            };
-            fill(mem, &bg, C_QR_BG);
-            frame(mem, &bg, C_LINE);
-            for y in 0..n {
-                for x in 0..n {
-                    if cells[y * n + x] {
-                        let r = RECT {
-                            left: ox + x as i32 * cell,
-                            top: oy + y as i32 * cell,
-                            right: ox + x as i32 * cell + cell,
-                            bottom: oy + y as i32 * cell + cell,
-                        };
-                        fill(mem, &r, C_QR_FG);
+    // 次级按钮：打开接收目录
+    hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + 17.0, 108.0, 30.0);
+    btn_ghost(c, hits.ghost, "打开接收目录", hover == H_GHOST, false);
+    // 主按钮：选择文件
+    hits.primary = Rect::new(LOG_W - 20.0 - 96.0, TITLE_H + 17.0, 96.0, 30.0);
+    btn_primary(c, hits.primary, "选择文件", connected, hover == H_PRIMARY);
+
+    let body_y = TITLE_H + 56.0;
+
+    if page == 0 {
+        if connected {
+            // 拖放卡
+            let drop = Rect::new(cx, body_y, cw, 106.0);
+            c.round(drop.x, drop.y, drop.w, drop.h, 10.0, C_WHITE);
+            c.round_line(drop.x + 0.5, drop.y + 0.5, drop.w - 1.0, drop.h - 1.0, 10.0, C_LINE, 1.0);
+            c.center("把文件拖到这里发送", drop.x + 20.0, drop.y + 30.0, drop.w - 40.0, 22.0, 12.5, true, C_TEXT);
+            c.center(
+                "也可以点右上角「选择文件」，或在文件上右键选择「发送到手机」",
+                drop.x + 20.0,
+                drop.y + 56.0,
+                drop.w - 40.0,
+                18.0,
+                10.5,
+                false,
+                C_MUTE,
+            );
+
+            // 最近传输
+            c.left("最近传输", cx, body_y + 122.0, 200.0, 16.0, 10.0, false, C_MUTE);
+            let list = Rect::new(cx, body_y + 144.0, cw, 214.0);
+            c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
+            c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
+            let rows = app.rows.lock().unwrap();
+            if rows.is_empty() {
+                c.center("还没有传过文件", list.x, list.y + 88.0, list.w, 20.0, 10.5, false, C_MUTE);
+            } else {
+                for (i, r) in rows.iter().take(5).enumerate() {
+                    let y = list.y + i as f32 * 42.0;
+                    if i > 0 {
+                        c.fill(list.x + 14.0, y, list.w - 28.0, 1.0, C_SOFT);
                     }
+                    c.left(&r.name, list.x + 16.0, y + 7.0, list.w - 200.0, 18.0, 11.5, false, C_TEXT);
+                    let (st, col) = match r.status {
+                        1 => ("已发送", C_OK),
+                        2 => ("失败", C_ERR),
+                        _ => ("发送中", C_WARN),
+                    };
+                    c.text(
+                        st,
+                        list.x + list.w - 90.0,
+                        y + 7.0,
+                        74.0,
+                        18.0,
+                        10.5,
+                        false,
+                        col,
+                        AL_RIGHT,
+                        VA_MID,
+                        false,
+                        false,
+                    );
+                    let meta = if r.size > 0 {
+                        format!("{} · {}", fmt_size(r.size), r.time)
+                    } else {
+                        r.time.clone()
+                    };
+                    c.left(&meta, list.x + 16.0, y + 24.0, list.w - 40.0, 16.0, 10.0, false, C_MUTE);
                 }
             }
-            let cap_top = oy + side + pad + app.sc(6);
-            let mut cap = RECT { left: 0, top: cap_top, right: w, bottom: cap_top + app.sc(22) };
-            text(
-                mem,
-                "用手机相机或「扫一扫」扫描上方二维码",
-                &mut cap,
-                app.font_small,
+        } else {
+            // 扫码卡
+            let qcard = Rect::new(SIDE_W + (LOG_W - SIDE_W - 280.0) / 2.0, body_y - 4.0, 280.0, 330.0);
+            c.round(qcard.x, qcard.y, qcard.w, qcard.h, 12.0, C_WHITE);
+            c.round_line(qcard.x + 0.5, qcard.y + 0.5, qcard.w - 1.0, qcard.h - 1.0, 12.0, C_LINE, 1.0);
+            let qr = {
+                let g = app.sh.st.lock().unwrap();
+                g.qr.as_ref().map(|q| (q.n, q.cells.clone()))
+            };
+            let side = 188.0;
+            let ox = qcard.x + (qcard.w - side) / 2.0;
+            let oy = qcard.y + 22.0;
+            if let Some((n, cells)) = qr {
+                if n > 0 {
+                    let cell = side / n as f32;
+                    c.fill(ox - 8.0, oy - 8.0, side + 16.0, side + 16.0, C_WHITE);
+                    for y in 0..n {
+                        for x in 0..n {
+                            if cells[y * n + x] {
+                                c.fill(ox + x as f32 * cell, oy + y as f32 * cell, cell + 0.4, cell + 0.4, C_TEXT);
+                            }
+                        }
+                    }
+                }
+            } else {
+                c.center(&msg, ox, oy + 80.0, side, 24.0, 11.0, false, C_MUTE);
+            }
+            c.center(
+                "用手机相机或「扫一扫」扫描二维码",
+                qcard.x + 16.0,
+                oy + side + 14.0,
+                qcard.w - 32.0,
+                18.0,
+                10.5,
+                false,
                 C_DIM,
-                DT_CENTER | DT_SINGLELINE,
+            );
+            hits.qr = Rect::new(qcard.x + 70.0, oy + side + 42.0, 140.0, 32.0);
+            btn_ghost(c, hits.qr, if phase == 1 { "重新出码" } else { "扫码连接" }, hover == H_QR, true);
+
+            c.text(
+                "手机与电脑需在同一 Wi-Fi 下，手机端 vivo 办公套件保持运行。",
+                cx,
+                qcard.y + qcard.h + 16.0,
+                cw,
+                36.0,
+                10.5,
+                false,
+                C_MUTE,
+                AL_CENTER,
+                VA_TOP,
+                true,
+                false,
             );
         }
     } else {
+        // 设置页
+        let card = Rect::new(cx, body_y - 4.0, cw, 216.0);
+        c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
+        c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
+
+        let myname = app.sh.cfg.lock().unwrap().name.clone();
         let recv = app.recv_dir.display().to_string();
         let pdir = app.sh.phone_dir.lock().unwrap().clone();
-        let myname = app.sh.cfg.lock().unwrap().name.clone();
-        // 设备名在顶部状态行、账号和地址在悬浮气泡，这里只放三项可改设置
-        let rows = [
-            ("本机名称".to_string(), myname),
-            ("电脑接收目录".to_string(), recv),
-            ("手机保存目录".to_string(), pdir),
-        ];
-        let mut y = app.sc(84);
-        let mut btns: Vec<(usize, RECT)> = Vec::new();
-        let label_w = app.sc(118);
-        for (idx, (k, v)) in rows.iter().enumerate() {
-            let mut kr = RECT { left: app.sc(24), top: y, right: app.sc(24) + label_w, bottom: y + app.sc(20) };
-            text(mem, k, &mut kr, app.font_small, C_DIM, DT_LEFT | DT_SINGLELINE);
-
-            let editable = true;
-            let right = if editable { w - app.sc(24) - app.sc(76) } else { w - app.sc(24) };
-            let left = app.sc(24) + label_w + app.sc(10);
-            // 自己按像素折行，GDI 的 DT_WORDBREAK 遇到无空格长路径会裁掉中间一段
-            let lines = wrap_path(mem, app.font_mid, v, right - left);
-            let lh = app.sc(22);
-            let vh = lh * lines.len() as i32;
-            for (i, ln) in lines.iter().enumerate() {
-                let mut lr = RECT {
-                    left,
-                    top: y + i as i32 * lh,
-                    right,
-                    bottom: y + (i as i32 + 1) * lh,
-                };
-                text(mem, ln, &mut lr, app.font_mid, C_TEXT, DT_LEFT | DT_SINGLELINE);
+        let labels = ["电脑名称", "电脑接收目录", "手机保存目录"];
+        let values = [myname, recv, pdir];
+        for i in 0..3 {
+            let y = card.y + i as f32 * 72.0;
+            if i > 0 {
+                c.fill(card.x + 16.0, y, card.w - 32.0, 1.0, C_SOFT);
             }
-
-            if editable {
-                let r = RECT {
-                    left: w - app.sc(24) - app.sc(64),
-                    top: y - app.sc(2),
-                    right: w - app.sc(24),
-                    bottom: y - app.sc(2) + app.sc(24),
-                };
-                fill(mem, &r, C_BTN);
-                let mut tr = r;
-                text(mem, "更改", &mut tr, app.font_small, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                btns.push((idx, r));
+            c.left(labels[i], card.x + 16.0, y + 12.0, card.w - 100.0, 16.0, 10.0, false, C_MUTE);
+            if !(i == 0 && editing) {
+                c.text(
+                    &values[i],
+                    card.x + 16.0,
+                    y + 30.0,
+                    card.w - 110.0,
+                    34.0,
+                    11.5,
+                    false,
+                    C_TEXT,
+                    AL_LEFT,
+                    VA_TOP,
+                    true,
+                    false,
+                );
             }
-            y += vh.max(app.sc(24)) + app.sc(10);
+            hits.chg[i] = Rect::new(card.x + card.w - 80.0, y + 22.0, 64.0, 28.0);
+            let hot = hover == H_CHG0 + i as u8;
+            btn_ghost(c, hits.chg[i], "更改", hot, false);
         }
-        *app.row_btns.lock().unwrap() = btns;
+        hits.name_value = Rect::new(card.x + 16.0, card.y + 30.0, card.w - 110.0, 32.0);
+
+        c.text(
+            "改动会写入程序目录下的 config.json；电脑名需重新扫码后才会在手机上显示。",
+            cx,
+            card.y + card.h + 16.0,
+            cw,
+            36.0,
+            10.5,
+            false,
+            C_MUTE,
+            AL_LEFT,
+            VA_TOP,
+            true,
+            false,
+        );
     }
 
-    let pair_label = if phase == 2 {
-        "断开连接"
-    } else if phase == 1 {
-        "重新出码"
-    } else {
-        "扫码连接"
-    };
-    button(mem, &app.btn_pair, pair_label, app);
-    button(mem, &app.btn_send, "发送文件…", app);
-    button(mem, &app.btn_open, "打开接收目录", app);
-
-    let tipstr = app.tip.lock().unwrap().clone();
+    // 状态栏
+    c.fill(SIDE_W, FOOT_Y, LOG_W - SIDE_W, 1.0, C_LINE);
+    let tip = app.tip.lock().unwrap().clone();
     let (toast, ok) = {
         let g = app.toast.lock().unwrap();
         (g.0.clone(), g.1)
     };
-
-    // 底部状态栏：左边是传送结果/错误提示，右边是连接状态
-    let bar = app.bar_rect(w, h);
-    fill(mem, &bar, C_PANEL);
-    let bar_line = RECT { left: 0, top: bar.top, right: w, bottom: bar.top + app.sc(1) };
-    fill(mem, &bar_line, C_LINE);
-
-    let (left_text, left_color) = if !tipstr.is_empty() {
-        (tipstr, C_DIM)
+    let (text, col) = if !tip.is_empty() {
+        (tip, C_DIM)
     } else if !toast.is_empty() {
         (toast, if ok { C_OK } else { C_ERR })
     } else {
         (String::new(), C_DIM)
     };
-    if !left_text.is_empty() {
-        let mut lr = RECT {
-            left: app.sc(12),
-            top: bar.top + app.sc(4),
-            right: w / 2 - app.sc(8),
-            bottom: bar.bottom - app.sc(4),
-        };
-        text(
-            mem,
-            &left_text,
-            &mut lr,
-            app.font_small,
-            left_color,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-        );
+    if !text.is_empty() {
+        c.left(&text, cx, FOOT_Y, cw, 28.0, 10.5, false, col);
     }
 
-    // 右侧：状态点 + “已连接 设备名”，长名字右对齐靠左截断
-    let sr = app.status_rect(w, h);
-    let sw = str_width(mem, app.font_small, &status);
-    let ds = app.sc(8);
-    let text_left = (sr.right - sw).max(sr.left + ds + app.sc(8));
-    let dr = RECT {
-        left: text_left - ds - app.sc(6),
-        top: (bar.top + bar.bottom - ds) / 2,
-        right: text_left - app.sc(6),
-        bottom: (bar.top + bar.bottom - ds) / 2 + ds,
-    };
-    fill(mem, &dr, dot_color);
-    let mut st = RECT {
-        left: text_left,
-        top: bar.top + app.sc(4),
-        right: sr.right,
-        bottom: bar.bottom - app.sc(4),
-    };
-    text(mem, &status, &mut st, app.font_small, C_DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-
-    // 悬停在状态栏右侧时，向上弹气泡显示手机账号和地址
-    if phase == 2 && *app.hover.lock().unwrap() {
-        let user_line = if puser_hint.is_empty() { "—".to_string() } else { puser_hint.clone() };
-        let ip_line = if ip_hint.is_empty() { "—".to_string() } else { ip_hint.clone() };
-        let lines = format!("手机账号：{user_line}\n手机地址：{ip_line}");
-        let mut calc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        let mut cbuf: Vec<u16> = lines.encode_utf16().collect();
-        SelectObject(mem, app.font_small as HGDIOBJ);
-        DrawTextW(mem, cbuf.as_mut_ptr(), cbuf.len() as i32, &mut calc, DT_CALCRECT | DT_LEFT);
-        let pw = calc.right - calc.left + app.sc(22);
-        let ph = calc.bottom - calc.top + app.sc(16);
-        let mut br = RECT {
-            right: w - app.sc(10),
-            left: w - app.sc(10) - pw,
-            bottom: bar.top - app.sc(4),
-            top: bar.top - app.sc(4) - ph,
+    // 设备卡悬浮气泡
+    if hover == H_DEVICE && connected {
+        let user = app.sh.phone_user.lock().unwrap().clone();
+        let ip = app.sh.ip.lock().unwrap().clone();
+        let dev = app.sh.phone_name.lock().unwrap().clone();
+        let b = Rect::new(12.0, card.y + card.h + 8.0, 200.0, 78.0);
+        c.round(b.x, b.y, b.w, b.h, 8.0, C_WHITE);
+        c.round_line(b.x + 0.5, b.y + 0.5, b.w - 1.0, b.h - 1.0, 8.0, C_LINE, 1.0);
+        let line = |c: &mut Canvas, y: f32, k: &str, v: &str| {
+            c.left(k, b.x + 12.0, y, 44.0, 18.0, 10.0, false, C_MUTE);
+            c.left(v, b.x + 58.0, y, b.w - 70.0, 18.0, 10.5, false, C_TEXT);
         };
-        if br.left < app.sc(10) {
-            br.left = app.sc(10);
-            br.right = br.left + pw;
+        line(c, b.y + 10.0, "设备", if dev.is_empty() { "—" } else { &dev });
+        line(c, b.y + 30.0, "账号", if user.is_empty() { "—" } else { &user });
+        line(c, b.y + 50.0, "地址", if ip.is_empty() { "—" } else { &ip });
+    }
+
+    // 窗口外沿细线（无系统边框时给一点边界感）
+    c.round_line(0.5, 0.5, LOG_W - 1.0, LOG_H - 1.0, 0.0, C_LINE, 1.0);
+}
+
+unsafe fn paint_main(app: &mut App) {
+    let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+    let hdc = BeginPaint(app.hwnd, &mut ps);
+    let (pw, ph) = client_px(app.hwnd);
+    let dpi = app.dpi as f32;
+    let mut cv = app.canvas.take();
+    if cv.is_none() {
+        cv = Canvas::new(app.hwnd as isize, dpi, pw, ph);
+    }
+    if let Some(c) = cv.as_mut() {
+        c.resize(pw, ph);
+        let mut hits = Hits::default();
+        if c.begin(C_WHITE) {
+            draw_main(app, c, &mut hits);
+            c.end();
         }
-        fill(mem, &br, C_PANEL);
-        frame(mem, &br, C_LINE);
-        let mut tr = RECT {
-            left: br.left + app.sc(11),
-            top: br.top + app.sc(8),
-            right: br.right - app.sc(11),
-            bottom: br.bottom - app.sc(8),
-        };
-        text(mem, &lines, &mut tr, app.font_small, C_TEXT, DT_LEFT);
+        *app.hit.lock().unwrap() = hits;
     }
-
-    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp as HGDIOBJ);
-    DeleteDC(mem);
+    app.canvas = cv;
+    let _ = hdc;
     EndPaint(app.hwnd, &ps);
 }
 
-unsafe fn make_font(app: &App, size: i32, weight: i32) -> HFONT {
-    let name = wide("微软雅黑");
-    CreateFontW(
-        -app.sc(size),
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        DEFAULT_PITCH as u32,
-        name.as_ptr(),
-    )
-}
-
-unsafe fn rebuild_fonts(app: &mut App) {
-    if !app.font_big.is_null() {
-        DeleteObject(app.font_big as HGDIOBJ);
-        DeleteObject(app.font_mid as HGDIOBJ);
-        DeleteObject(app.font_small as HGDIOBJ);
-    }
-    app.font_big = make_font(app, 22, FW_SEMIBOLD as i32);
-    app.font_mid = make_font(app, 16, FW_NORMAL as i32);
-    app.font_small = make_font(app, 14, FW_NORMAL as i32);
-    app.layout();
-}
+// ---------------- 发送 ----------------
 
 unsafe fn pick_files(hwnd: HWND) -> Vec<PathBuf> {
     let mut buf = vec![0u16; 32768];
@@ -517,6 +624,21 @@ unsafe fn do_send(app_ptr: *mut App, files: Vec<PathBuf>) {
         return;
     }
     let app = &*app_ptr;
+    {
+        let mut rows = app.rows.lock().unwrap();
+        for f in &files {
+            let name = f
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| f.display().to_string());
+            let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            rows.insert(
+                0,
+                Row { name, size, status: 0, time: now_hhmm() },
+            );
+        }
+        rows.truncate(20);
+    }
     *app.tip.lock().unwrap() = format!("正在发送 {} 个文件…", files.len());
     InvalidateRect(app.hwnd, std::ptr::null(), 0);
 
@@ -533,6 +655,13 @@ unsafe fn do_send(app_ptr: *mut App, files: Vec<PathBuf>) {
         PostMessageW(hwnd_raw as HWND, WM_DONE, ptr as usize, if ok { 1 } else { 0 });
     });
 }
+
+unsafe fn open_recv_dir(app: &App) {
+    let _ = std::fs::create_dir_all(&app.recv_dir);
+    std::process::Command::new("explorer").arg(app.recv_dir.clone()).spawn().ok();
+}
+
+// ---------------- 注册表、托盘 ----------------
 
 unsafe fn register_context_menu() {
     let mut exe = vec![0u16; 1024];
@@ -599,55 +728,57 @@ unsafe fn tray_menu(app_ptr: *mut App) {
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     SetForegroundWindow(app.hwnd);
-    let cmd = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON,
-        pt.x,
-        pt.y,
-        0,
-        app.hwnd,
-        std::ptr::null(),
-    );
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, app.hwnd, std::ptr::null());
     DestroyMenu(menu);
     match cmd {
         1 => {
             ShowWindow(app.hwnd, SW_SHOW);
             SetForegroundWindow(app.hwnd);
+            *app.page.lock().unwrap() = 1;
+            InvalidateRect(app.hwnd, std::ptr::null(), 0);
         }
         2 => {
             let files = pick_files(app.hwnd);
             do_send(app_ptr, files);
         }
-        3 => {
-            let _ = std::fs::create_dir_all(&app.recv_dir);
-            std::process::Command::new("explorer").arg(app.recv_dir.clone()).spawn().ok();
-        }
+        3 => open_recv_dir(app),
         4 => PostQuitMessage(0),
         _ => {}
     }
 }
 
-// ---------------- 手机目录选择窗口 ----------------
+// ---------------- 内联改名输入框 ----------------
 
-const ID_UP: i32 = 101;
-const ID_OK: i32 = 102;
-const ID_CANCEL: i32 = 103;
-const ID_EDIT: i32 = 104;
-const ID_NAME_OK: i32 = 105;
-const ID_NAME_CANCEL: i32 = 106;
+unsafe fn make_font_raw(dpi: u32, size: i32, weight: i32) -> HFONT {
+    let name = wide("Microsoft YaHei UI");
+    let px = -((size as f32 * dpi as f32 / 96.0).round() as i32);
+    CreateFontW(
+        px,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        name.as_ptr(),
+    )
+}
 
-// ---------------- 自绘弹窗公共部件 ----------------
-
-/// 输入框子类：回车=确定、ESC=取消，其余转给原窗口过程
 unsafe extern "system" fn edit_sub(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_KEYDOWN {
         let vk = wp as u32;
         if vk == VK_RETURN as u32 {
-            SendMessageW(GetParent(hwnd), WM_COMMAND, ID_NAME_OK as usize, 0);
+            SendMessageW(GetParent(hwnd), WM_COMMAND, ID_NAME_OK as usize, hwnd as isize);
             return 0;
         }
         if vk == VK_ESCAPE as u32 {
-            SendMessageW(GetParent(hwnd), WM_COMMAND, ID_NAME_CANCEL as usize, 0);
+            SendMessageW(GetParent(hwnd), WM_COMMAND, ID_NAME_CANCEL as usize, hwnd as isize);
             return 0;
         }
     }
@@ -656,230 +787,75 @@ unsafe extern "system" fn edit_sub(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     CallWindowProcW(f, hwnd, msg, wp, lp)
 }
 
-// ---------------- 改电脑名 ----------------
-
-struct NameDlg {
-    app: *mut App,
-    edit: HWND,
-    font_ui: HFONT,
-    brush: HBRUSH,
-    edit_r: RECT,
-}
-
-unsafe extern "system" fn name_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NameDlg;
-    match msg {
-        WM_CREATE => {
-            let cs = &*(lp as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            let p = &mut *(cs.lpCreateParams as *mut NameDlg);
-            let dpi = GetDpiForWindow(hwnd);
-            let sc = |v: i32| (v as f32 * (if dpi == 0 { 96 } else { dpi }) as f32 / 96.0).round() as i32;
-            let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            GetClientRect(hwnd, &mut cr);
-            let cw = cr.right;
-            let chh = cr.bottom;
-
-            p.font_ui = make_font_raw(dpi, 14, FW_NORMAL as i32);
-            p.brush = CreateSolidBrush(C_PANEL);
-            p.edit_r = RECT { left: sc(18), top: sc(46), right: cw - sc(18), bottom: sc(46) + sc(34) };
-
-            // 保留真 EDIT 控件（中文输入法要用），只去掉系统立体边框，边框改由父窗口自己画
-            let cur = p
-                .app
-                .as_ref()
-                .map(|a| a.sh.cfg.lock().unwrap().name.clone())
-                .unwrap_or_default();
-            p.edit = CreateWindowExW(
-                0,
-                wide("EDIT").as_ptr(),
-                wide(&cur).as_ptr(),
-                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | ES_LEFT as u32,
-                p.edit_r.left + sc(9),
-                p.edit_r.top + sc(7),
-                (p.edit_r.right - p.edit_r.left) - sc(18),
-                (p.edit_r.bottom - p.edit_r.top) - sc(14),
-                hwnd,
-                ID_EDIT as usize as *mut core::ffi::c_void,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            SendMessageW(p.edit, WM_SETFONT, p.font_ui as usize, 1);
-            let orig = GetWindowLongPtrW(p.edit, GWLP_WNDPROC);
-            SetWindowLongPtrW(p.edit, GWLP_USERDATA, orig);
-            SetWindowLongPtrW(p.edit, GWLP_WNDPROC, edit_sub as *const () as usize as isize);
-
-            let mk = |text: &str, id: i32, x: i32, w: i32| {
-                CreateWindowExW(
-                    0,
-                    wide("BUTTON").as_ptr(),
-                    wide(text).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32 | WS_TABSTOP as u32,
-                    x,
-                    chh - sc(52),
-                    w,
-                    sc(34),
-                    hwnd,
-                    id as usize as *mut core::ffi::c_void,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                )
-            };
-            let bw = sc(88);
-            mk("确定", ID_NAME_OK, cw - sc(18) - bw * 2 - sc(10), bw);
-            mk("取消", ID_NAME_CANCEL, cw - sc(18) - bw, bw);
-
-            SetFocus(p.edit);
-            SendMessageW(p.edit, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
-            0
-        }
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            GetClientRect(hwnd, &mut cr);
-            fill(hdc, &cr, C_BG);
-            if !ptr.is_null() {
-                let p = &*ptr;
-                let mut t = RECT {
-                    left: p.edit_r.left,
-                    top: p.edit_r.top - 32,
-                    right: p.edit_r.right,
-                    bottom: p.edit_r.top - 8,
-                };
-                text(
-                    hdc,
-                    "手机通知栏和配对列表里显示的电脑名",
-                    &mut t,
-                    p.font_ui,
-                    C_DIM,
-                    DT_LEFT | DT_SINGLELINE,
-                );
-                fill(hdc, &p.edit_r, C_PANEL);
-                frame(hdc, &p.edit_r, C_LINE);
-            }
-            EndPaint(hwnd, &ps);
-            0
-        }
-        WM_CTLCOLOREDIT => {
-            SetBkColor(wp as HDC, C_PANEL);
-            SetTextColor(wp as HDC, C_TEXT);
-            if ptr.is_null() {
-                return 0;
-            }
-            (*ptr).brush as isize
-        }
-        WM_DRAWITEM => {
-            let item = &*(lp as *const DRAWITEMSTRUCT);
-            let font = if ptr.is_null() { std::ptr::null_mut() } else { (*ptr).font_ui };
-            draw_flat_button(item, font);
-            1
-        }
-        WM_COMMAND => {
-            let id = (wp & 0xffff) as i32;
-            if ptr.is_null() {
-                return 0;
-            }
-            let p = &mut *ptr;
-            match id {
-                ID_NAME_OK => {
-                    let mut buf = [0u16; 128];
-                    let n = GetWindowTextW(p.edit, buf.as_mut_ptr(), buf.len() as i32);
-                    let v = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
-                    let v = if v.is_empty() {
-                        engine::default_name()
-                    } else {
-                        v.chars().take(24).collect::<String>()
-                    };
-                    if let Some(app) = p.app.as_ref() {
-                        {
-                            let mut c = app.sh.cfg.lock().unwrap();
-                            c.name = v.clone();
-                            c.save();
-                        }
-                        *app.tip.lock().unwrap() = format!("电脑名已改为 {v}（下次扫码生效）");
-                        InvalidateRect(app.hwnd, std::ptr::null(), 0);
-                    }
-                    DestroyWindow(hwnd);
-                }
-                ID_NAME_CANCEL => {
-                    DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
-            0
-        }
-        WM_CLOSE => {
-            DestroyWindow(hwnd);
-            0
-        }
-        WM_DESTROY => {
-            if !ptr.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let p = Box::from_raw(ptr);
-                DeleteObject(p.font_ui as HGDIOBJ);
-                DeleteObject(p.brush as HGDIOBJ);
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+unsafe fn commit_name(app: &App, hwnd_edit: HWND) {
+    let mut buf = [0u16; 128];
+    let n = GetWindowTextW(hwnd_edit, buf.as_mut_ptr(), buf.len() as i32);
+    let v = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
+    let v = if v.is_empty() { engine::default_name() } else { v.chars().take(24).collect::<String>() };
+    {
+        let mut c = app.sh.cfg.lock().unwrap();
+        c.name = v.clone();
+        c.save();
     }
+    *app.tip.lock().unwrap() = format!("电脑名已改为 {v}（下次扫码生效）");
+    InvalidateRect(app.hwnd, std::ptr::null(), 0);
 }
 
-unsafe fn open_name_dialog(app_ptr: *mut App) {
-    let app = &*app_ptr;
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let cls = wide("VdropName");
-    let mut wc = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(name_proc),
-        hInstance: hinst,
-        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-        hbrBackground: std::ptr::null_mut(),
-        lpszClassName: cls.as_ptr(),
-        ..std::mem::zeroed()
+unsafe fn stop_edit(app: &mut App, commit: bool) {
+    let h = {
+        let mut slot = app.edit.lock().unwrap();
+        let h = *slot;
+        *slot = std::ptr::null_mut();
+        h
     };
-    RegisterClassW(&mut wc);
-
-    let dpi = GetDpiForWindow(app.hwnd);
-    let sc = |v: i32| (v as f32 * (if dpi == 0 { 96 } else { dpi }) as f32 / 96.0).round() as i32;
-    let boxed = Box::new(NameDlg {
-        app: app_ptr,
-        edit: std::ptr::null_mut(),
-        font_ui: std::ptr::null_mut(),
-        brush: std::ptr::null_mut(),
-        edit_r: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-    });
-    let p = Box::into_raw(boxed);
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-    let mut wr = RECT { left: 0, top: 0, right: sc(420), bottom: sc(150) };
-    AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_DLGMODALFRAME, if dpi == 0 { 96 } else { dpi });
-    let ww = wr.right - wr.left;
-    let wh = wr.bottom - wr.top;
-    let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    GetWindowRect(app.hwnd, &mut pr);
-    let px = pr.left + ((pr.right - pr.left) - ww) / 2;
-    let py = pr.top + ((pr.bottom - pr.top) - wh) / 2;
-    let hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        cls.as_ptr(),
-        wide("电脑名称").as_ptr(),
-        style,
-        px,
-        py,
-        ww,
-        wh,
-        app.hwnd,
-        std::ptr::null_mut(),
-        hinst,
-        p as *const core::ffi::c_void,
-    );
-    if hwnd.is_null() {
-        drop(Box::from_raw(p));
+    if h.is_null() {
         return;
     }
-    SetForegroundWindow(hwnd);
+    if commit {
+        commit_name(app, h);
+    }
+    DestroyWindow(h);
+    SetFocus(app.hwnd);
+    InvalidateRect(app.hwnd, std::ptr::null(), 0);
+}
+
+unsafe fn start_name_edit(app: &mut App) {
+    if !app.edit.lock().unwrap().is_null() {
+        return;
+    }
+    let r = app.hit.lock().unwrap().name_value;
+    let scale = app.dpi as f32 / 96.0;
+    let x = (r.x * scale).round() as i32;
+    let y = (r.y * scale).round() as i32;
+    let w = (r.w * scale).round() as i32;
+    let h = (r.h * scale).round() as i32;
+    let cur = app.sh.cfg.lock().unwrap().name.clone();
+    let edit = CreateWindowExW(
+        0,
+        wide("EDIT").as_ptr(),
+        wide(&cur).as_ptr(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | ES_LEFT as u32,
+        x,
+        y,
+        w,
+        h,
+        app.hwnd,
+        ID_NAME_OK as usize as *mut core::ffi::c_void,
+        std::ptr::null_mut(),
+        std::ptr::null(),
+    );
+    if edit.is_null() {
+        return;
+    }
+    let font = make_font_raw(app.dpi, 13, FW_NORMAL as i32);
+    SendMessageW(edit, WM_SETFONT, font as usize, 1);
+    let orig = GetWindowLongPtrW(edit, GWLP_WNDPROC);
+    SetWindowLongPtrW(edit, GWLP_USERDATA, orig);
+    SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_sub as *const () as usize as isize);
+    *app.edit.lock().unwrap() = edit;
+    SetFocus(edit);
+    SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+    InvalidateRect(app.hwnd, std::ptr::null(), 0);
 }
 
 // ---------------- 选目录（电脑本地 / 手机远程，同一套自绘界面） ----------------
@@ -888,6 +864,30 @@ unsafe fn open_name_dialog(app_ptr: *mut App) {
 enum PickMode {
     Local,
     Phone,
+}
+
+const PW: f32 = 560.0;
+const PH: f32 = 470.0;
+
+#[derive(Clone, Copy, Default)]
+struct PLayout {
+    close: Rect,
+    list: Rect,
+    up: Rect,
+    ok: Rect,
+    cancel: Rect,
+    row_h: f32,
+}
+
+fn pl() -> PLayout {
+    PLayout {
+        close: Rect::new(PW - 44.0, 0.0, 44.0, TITLE_H),
+        list: Rect::new(20.0, 96.0, PW - 40.0, 296.0),
+        up: Rect::new(20.0, 430.0, 80.0, 32.0),
+        cancel: Rect::new(PW - 100.0, 430.0, 80.0, 32.0),
+        ok: Rect::new(PW - 220.0, 430.0, 110.0, 32.0),
+        row_h: 32.0,
+    }
 }
 
 struct Picker {
@@ -900,15 +900,8 @@ struct Picker {
     scroll: usize,
     hover: i32,
     sel: i32,
-    font_ui: HFONT,
-    font_small: HFONT,
-    list_r: RECT,
-    btn_up: RECT,
-    btn_ok: RECT,
-    btn_cancel: RECT,
-    row_h: i32,
-    label_top: i32,
-    line_h: i32,
+    canvas: Option<Canvas>,
+    dpi: u32,
 }
 
 fn local_parent(path: &str) -> String {
@@ -984,17 +977,18 @@ unsafe fn picker_reload(hwnd: HWND) {
     }
 }
 
-unsafe fn picker_rows(p: &Picker) -> i32 {
-    let inner = p.list_r.bottom - p.list_r.top - 2;
-    (inner / p.row_h.max(1)).max(1)
+fn picker_rows(p: &Picker) -> i32 {
+    let l = pl();
+    let inner = l.list.h - 2.0;
+    (inner / l.row_h).floor().max(1.0) as i32
 }
 
-unsafe fn picker_row_at(p: &Picker, x: i32, y: i32) -> i32 {
-    let r = p.list_r;
-    if x < r.left + 1 || x > r.right - 1 || y < r.top + 1 || y > r.bottom - 1 {
+fn picker_row_at(p: &Picker, x: f32, y: f32) -> i32 {
+    let l = pl();
+    if !l.list.has(x, y) {
         return -1;
     }
-    let idx = p.scroll as i32 + (y - r.top - 1) / p.row_h.max(1);
+    let idx = p.scroll as i32 + ((y - l.list.y - 1.0) / l.row_h).floor() as i32;
     if idx >= 0 && (idx as usize) < p.dirs.len() {
         idx
     } else {
@@ -1002,7 +996,7 @@ unsafe fn picker_row_at(p: &Picker, x: i32, y: i32) -> i32 {
     }
 }
 
-unsafe fn picker_scroll_into_view(p: &mut Picker) {
+fn picker_scroll_into_view(p: &mut Picker) {
     if p.sel < 0 {
         return;
     }
@@ -1084,59 +1078,55 @@ unsafe fn picker_confirm(hwnd: HWND) {
     DestroyWindow(hwnd);
 }
 
-unsafe fn picker_paint(hwnd: HWND) {
-    let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    GetClientRect(hwnd, &mut cr);
-    let w = cr.right;
-    fill(hdc, &cr, C_BG);
-
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker;
-    if ptr.is_null() {
-        EndPaint(hwnd, &ps);
-        return;
+fn picker_draw(p: &Picker, c: &mut Canvas) {
+    let l = pl();
+    c.fill(0.0, 0.0, PW, PH, C_WHITE);
+    let title = if p.mode == PickMode::Phone { "选择手机保存目录" } else { "选择电脑接收目录" };
+    c.left(title, 20.0, 0.0, 400.0, TITLE_H, 13.0, true, C_TEXT);
+    let hot = l.close.has(p.hover as f32, 0.0) && p.hover >= 0;
+    if hot {
+        c.fill(l.close.x, l.close.y, l.close.w, l.close.h, C_CLOSE_HOT);
     }
-    let p = &*ptr;
+    let xc = l.close.x + 22.0;
+    let yc = 22.0;
+    let col = if hot { C_WHITE } else { C_DIM };
+    c.line(xc - 5.0, yc - 5.0, xc + 5.0, yc + 5.0, col, 1.3);
+    c.line(xc + 5.0, yc - 5.0, xc - 5.0, yc + 5.0, col, 1.3);
+    c.fill(0.0, TITLE_H - 1.0, PW, 1.0, C_LINE);
 
-    // 当前路径，最多两行
-    let lines = wrap_path(hdc, p.font_ui, &p.path, w - p.list_r.left * 2);
-    for (i, ln) in lines.iter().take(2).enumerate() {
-        let top = p.label_top + i as i32 * p.line_h;
-        let mut lr = RECT {
-            left: p.list_r.left,
-            top,
-            right: w - p.list_r.left,
-            bottom: top + p.line_h,
-        };
-        text(hdc, ln, &mut lr, p.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE);
-    }
+    c.text(
+        &p.path,
+        20.0,
+        56.0,
+        PW - 40.0,
+        34.0,
+        10.5,
+        false,
+        C_MUTE,
+        AL_LEFT,
+        VA_TOP,
+        true,
+        false,
+    );
 
-    let inner = RECT {
-        left: p.list_r.left + 1,
-        top: p.list_r.top + 1,
-        right: p.list_r.right - 1,
-        bottom: p.list_r.bottom - 1,
-    };
-    fill(hdc, &inner, C_PANEL);
-    frame(hdc, &p.list_r, C_LINE);
+    c.round(l.list.x, l.list.y, l.list.w, l.list.h, 10.0, C_WHITE);
+    c.round_line(l.list.x + 0.5, l.list.y + 0.5, l.list.w - 1.0, l.list.h - 1.0, 10.0, C_LINE, 1.0);
 
     if p.loading {
-        let mut r = inner;
-        text(hdc, "读取中…", &mut r, p.font_ui, C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        c.center("读取中…", l.list.x, l.list.y + l.list.h / 2.0 - 12.0, l.list.w, 24.0, 11.0, false, C_MUTE);
     } else if !p.err.is_empty() {
-        let mut r = inner;
         let msg = format!("读取失败：{}", p.err);
-        text(hdc, &msg, &mut r, p.font_ui, C_ERR, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        c.center(&msg, l.list.x + 12.0, l.list.y + l.list.h / 2.0 - 12.0, l.list.w - 24.0, 24.0, 11.0, false, C_ERR);
     } else if p.dirs.is_empty() {
-        let mut r = inner;
-        text(
-            hdc,
+        c.center(
             "没有子目录，可直接选当前目录",
-            &mut r,
-            p.font_ui,
-            C_DIM,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            l.list.x,
+            l.list.y + l.list.h / 2.0 - 12.0,
+            l.list.w,
+            24.0,
+            11.0,
+            false,
+            C_MUTE,
         );
     } else {
         let rows = picker_rows(p);
@@ -1145,133 +1135,108 @@ unsafe fn picker_paint(hwnd: HWND) {
             if idx as usize >= p.dirs.len() {
                 break;
             }
-            let top = p.list_r.top + 1 + i * p.row_h;
-            let row = RECT {
-                left: p.list_r.left + 1,
-                top,
-                right: p.list_r.right - 1,
-                bottom: top + p.row_h,
-            };
+            let y = l.list.y + 1.0 + i as f32 * l.row_h;
             if idx == p.sel {
-                fill(hdc, &row, C_SEL);
+                c.round(l.list.x + 6.0, y, l.list.w - 12.0, l.row_h, 6.0, C_ACCENT_SOFT);
             } else if idx == p.hover {
-                fill(hdc, &row, C_ROW_HOT);
+                c.round(l.list.x + 6.0, y, l.list.w - 12.0, l.row_h, 6.0, C_HOVER);
             }
-            let mut tr = RECT {
-                left: row.left + 10,
-                top,
-                right: row.right - 12,
-                bottom: top + p.row_h,
-            };
-            text(
-                hdc,
-                &p.dirs[idx as usize].0,
-                &mut tr,
-                p.font_ui,
-                C_TEXT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
+            let fg = if idx == p.sel { C_ACCENT } else { C_TEXT };
+            c.left(&p.dirs[idx as usize].0, l.list.x + 18.0, y, l.list.w - 48.0, l.row_h, 11.5, idx == p.sel, fg);
         }
-        // 细滚动条，仅指示位置
         if p.dirs.len() > rows as usize {
-            let track = RECT {
-                left: p.list_r.right - 6,
-                top: p.list_r.top + 2,
-                right: p.list_r.right - 3,
-                bottom: p.list_r.bottom - 2,
-            };
-            fill(hdc, &track, 0x00F0EFEF);
-            let th = (((rows as f32 / p.dirs.len() as f32) * (track.bottom - track.top) as f32) as i32).max(16);
-            let span = (track.bottom - track.top - th).max(0) as f32;
+            let track_x = l.list.x + l.list.w - 8.0;
+            let track_y = l.list.y + 6.0;
+            let track_h = l.list.h - 12.0;
+            let th = ((rows as f32 / p.dirs.len() as f32) * track_h).max(20.0);
             let max_scroll = (p.dirs.len() - rows as usize) as f32;
-            let off = if max_scroll > 0.0 {
-                (p.scroll as f32 / max_scroll) * span
-            } else {
-                0.0
-            } as i32;
-            let thumb = RECT {
-                left: track.left,
-                top: track.top + off,
-                right: track.right,
-                bottom: track.top + off + th,
-            };
-            fill(hdc, &thumb, 0x00BDB9B7);
+            let off = if max_scroll > 0.0 { (p.scroll as f32 / max_scroll) * (track_h - th) } else { 0.0 };
+            c.round(track_x, track_y + off, 3.0, th, 1.5, 0xC9C9CF);
         }
     }
 
-    let mut hint = RECT {
-        left: p.list_r.left,
-        top: p.list_r.bottom + p.row_h / 4,
-        right: p.list_r.right,
-        bottom: p.list_r.bottom + p.row_h / 4 + p.line_h,
-    };
-    text(
-        hdc,
-        "双击文件夹进入下一级",
-        &mut hint,
-        p.font_small,
-        C_DIM,
-        DT_LEFT | DT_SINGLELINE,
-    );
+    c.left("双击文件夹进入下一级", 20.0, 400.0, 300.0, 18.0, 10.0, false, C_MUTE);
 
+    btn_ghost(c, l.up, "上一级", false, false);
+    btn_ghost(c, l.ok, "选择此目录", false, true);
+    btn_ghost(c, l.cancel, "取消", false, false);
+}
+
+unsafe fn picker_paint(hwnd: HWND) {
+    let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+    let _hdc = BeginPaint(hwnd, &mut ps);
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker;
+    if !ptr.is_null() {
+        let p = &mut *ptr;
+        let (pw, ph) = client_px(hwnd);
+        let dpi = p.dpi as f32;
+        let mut cv = p.canvas.take();
+        if cv.is_none() {
+            cv = Canvas::new(hwnd as isize, dpi, pw, ph);
+        }
+        if let Some(c) = cv.as_mut() {
+            c.resize(pw, ph);
+            if c.begin(C_WHITE) {
+                picker_draw(p, c);
+                c.end();
+            }
+        }
+        p.canvas = cv;
+    }
     EndPaint(hwnd, &ps);
 }
 
 unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker;
     match msg {
+        WM_NCCALCSIZE => {
+            if wp != 0 {
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_NCHITTEST => {
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x, y };
+            ScreenToClient(hwnd, &mut pt);
+            let dpi = if ptr.is_null() { 96 } else { (*ptr).dpi };
+            let scale = dpi as f32 / 96.0;
+            let dx = pt.x as f32 / scale;
+            let dy = pt.y as f32 / scale;
+            let l = pl();
+            if dy < TITLE_H && !l.close.has(dx, dy) {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
         WM_CREATE => {
             let cs = &*(lp as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             let p = &mut *(cs.lpCreateParams as *mut Picker);
             let dpi = GetDpiForWindow(hwnd);
-            let sc = |v: i32| (v as f32 * (if dpi == 0 { 96 } else { dpi }) as f32 / 96.0).round() as i32;
-            let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            GetClientRect(hwnd, &mut cr);
-            let cw = cr.right;
-            let chh = cr.bottom;
-
-            p.font_ui = make_font_raw(dpi, 14, FW_NORMAL as i32);
-            p.font_small = make_font_raw(dpi, 12, FW_NORMAL as i32);
-            p.row_h = sc(26);
-            p.label_top = sc(12);
-            p.line_h = sc(22);
-
-            let pad = sc(18);
-            p.list_r = RECT { left: pad, top: sc(66), right: cw - pad, bottom: chh - sc(96) };
-            let bh = sc(32);
-            let by = chh - sc(58);
-            p.btn_up = RECT { left: pad, top: by, right: pad + sc(84), bottom: by + bh };
-            p.btn_cancel = RECT { left: cw - pad - sc(84), top: by, right: cw - pad, bottom: by + bh };
-            p.btn_ok = RECT {
-                left: cw - pad - sc(84) - sc(10) - sc(112),
-                top: by,
-                right: cw - pad - sc(84) - sc(10),
-                bottom: by + bh,
-            };
-
-            let up = p.btn_up;
-            let ok = p.btn_ok;
-            let cancel = p.btn_cancel;
-            let mk = |text: &str, id: i32, r: &RECT| {
-                CreateWindowExW(
-                    0,
-                    wide("BUTTON").as_ptr(),
-                    wide(text).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32 | WS_TABSTOP as u32,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+            p.dpi = if dpi == 0 { 96 } else { dpi };
+            0
+        }
+        WM_DPICHANGED => {
+            if !ptr.is_null() {
+                let dpi = (wp & 0xffff) as u32;
+                let p = &mut *ptr;
+                p.dpi = if dpi == 0 { 96 } else { dpi };
+                if let Some(c) = p.canvas.as_mut() {
+                    c.set_dpi(p.dpi as f32);
+                }
+                let target = &*(lp as *const RECT);
+                SetWindowPos(
                     hwnd,
-                    id as usize as *mut core::ffi::c_void,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                )
-            };
-            mk("上一级", ID_UP, &up);
-            mk("选择此目录", ID_OK, &ok);
-            mk("取消", ID_CANCEL, &cancel);
+                    target.left,
+                    target.top,
+                    target.right - target.left,
+                    target.bottom - target.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             0
         }
         WM_ERASEBKGND => 1,
@@ -1279,30 +1244,18 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             picker_paint(hwnd);
             0
         }
-        WM_DRAWITEM => {
-            let item = &*(lp as *const DRAWITEMSTRUCT);
-            let font = if ptr.is_null() { std::ptr::null_mut() } else { (*ptr).font_ui };
-            draw_flat_button(item, font);
-            1
+        WM_SIZE => {
+            if !ptr.is_null() {
+                if let Some(c) = (*ptr).canvas.as_mut() {
+                    let (pw, ph) = client_px(hwnd);
+                    c.resize(pw.max(1), ph.max(1));
+                }
+            }
+            0
         }
         WM_DIRS => {
             let r = Box::from_raw(wp as *mut Result<Vec<(String, String)>, String>);
             picker_apply(hwnd, *r);
-            0
-        }
-        WM_COMMAND => {
-            let id = (wp & 0xffff) as i32;
-            if ptr.is_null() {
-                return 0;
-            }
-            match id {
-                ID_UP => picker_up(hwnd),
-                ID_OK => picker_confirm(hwnd),
-                ID_CANCEL => {
-                    DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
             0
         }
         WM_KEYDOWN => {
@@ -1341,12 +1294,17 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             let p = &mut *ptr;
-            let x = (lp & 0xffff) as i16 as i32;
-            let y = ((lp >> 16) & 0xffff) as i16 as i32;
-            let idx = picker_row_at(p, x, y);
-            if idx != p.hover {
-                p.hover = idx;
-                InvalidateRect(hwnd, &p.list_r as *const RECT, 0);
+            let scale = p.dpi as f32 / 96.0;
+            let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
+            let l = pl();
+            let mut hv = picker_row_at(p, x, y);
+            if hv < 0 && l.close.has(x, y) {
+                hv = -2;
+            }
+            if hv != p.hover {
+                p.hover = hv;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
@@ -1355,14 +1313,32 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             let p = &mut *ptr;
-            let x = (lp & 0xffff) as i16 as i32;
-            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let scale = p.dpi as f32 / 96.0;
+            let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
+            let l = pl();
+            if l.close.has(x, y) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if l.up.has(x, y) {
+                picker_up(hwnd);
+                return 0;
+            }
+            if l.ok.has(x, y) {
+                picker_confirm(hwnd);
+                return 0;
+            }
+            if l.cancel.has(x, y) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
             let idx = picker_row_at(p, x, y);
             if idx >= 0 {
                 p.sel = idx;
-                InvalidateRect(hwnd, &p.list_r as *const RECT, 0);
+                SetFocus(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
-            SetFocus(hwnd);
             0
         }
         WM_LBUTTONDBLCLK => {
@@ -1370,8 +1346,9 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             let p = &mut *ptr;
-            let x = (lp & 0xffff) as i16 as i32;
-            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let scale = p.dpi as f32 / 96.0;
+            let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
             let idx = picker_row_at(p, x, y);
             if idx >= 0 {
                 picker_enter(hwnd, idx);
@@ -1389,7 +1366,7 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let max = p.dirs.len().saturating_sub(rows);
             let want = p.scroll as i32 - step;
             p.scroll = want.clamp(0, max as i32) as usize;
-            InvalidateRect(hwnd, &p.list_r as *const RECT, 0);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
         WM_CLOSE => {
@@ -1399,9 +1376,7 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DESTROY => {
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let p = Box::from_raw(ptr);
-                DeleteObject(p.font_ui as HGDIOBJ);
-                DeleteObject(p.font_small as HGDIOBJ);
+                drop(Box::from_raw(ptr));
             }
             0
         }
@@ -1425,7 +1400,7 @@ unsafe fn open_picker(app_ptr: *mut App, mode: PickMode) {
     RegisterClassW(&mut wc);
 
     let dpi = GetDpiForWindow(app.hwnd);
-    let sc = |v: i32| (v as f32 * (if dpi == 0 { 96 } else { dpi }) as f32 / 96.0).round() as i32;
+    let dpi = if dpi == 0 { 96 } else { dpi };
     let start = if mode == PickMode::Phone {
         app.sh.cfg.lock().unwrap().phone_dir.clone()
     } else {
@@ -1441,37 +1416,23 @@ unsafe fn open_picker(app_ptr: *mut App, mode: PickMode) {
         scroll: 0,
         hover: -1,
         sel: -1,
-        font_ui: std::ptr::null_mut(),
-        font_small: std::ptr::null_mut(),
-        list_r: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        btn_up: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        btn_ok: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        btn_cancel: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        row_h: 0,
-        label_top: 0,
-        line_h: 0,
+        canvas: None,
+        dpi,
     });
     let p = Box::into_raw(boxed);
-    // 客户区 520x460（逻辑）→ 按 DPI 换算整窗尺寸，并居中于主窗口
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-    let mut wr = RECT { left: 0, top: 0, right: sc(520), bottom: sc(460) };
-    AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_DLGMODALFRAME, if dpi == 0 { 96 } else { dpi });
-    let ww = wr.right - wr.left;
-    let wh = wr.bottom - wr.top;
+    let scale = dpi as f32 / 96.0;
+    let ww = (PW * scale).round() as i32;
+    let wh = (PH * scale).round() as i32;
     let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     GetWindowRect(app.hwnd, &mut pr);
     let px = pr.left + ((pr.right - pr.left) - ww) / 2;
     let py = pr.top + ((pr.bottom - pr.top) - wh) / 2;
-    let title = if mode == PickMode::Phone {
-        "选择手机保存目录"
-    } else {
-        "选择电脑接收目录"
-    };
+    let title = if mode == PickMode::Phone { "选择手机保存目录" } else { "选择电脑接收目录" };
     let hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
+        0,
         cls.as_ptr(),
         wide(title).as_ptr(),
-        style,
+        WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
         px,
         py,
         ww,
@@ -1485,55 +1446,75 @@ unsafe fn open_picker(app_ptr: *mut App, mode: PickMode) {
         drop(Box::from_raw(p));
         return;
     }
-
+    SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
     picker_reload(hwnd);
     SetForegroundWindow(hwnd);
 }
 
-unsafe fn make_font_raw(dpi: u32, size: i32, weight: i32) -> HFONT {
-    let name = wide("微软雅黑");
-    let px = -((size as f32 * dpi as f32 / 96.0).round() as i32);
-    CreateFontW(
-        px,
+// ---------------- 主窗口过程 ----------------
+
+unsafe fn resize_main_window(hwnd: HWND, dpi: u32) {
+    let scale = dpi as f32 / 96.0;
+    SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
         0,
         0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        DEFAULT_PITCH as u32,
-        name.as_ptr(),
-    )
+        (LOG_W * scale).round() as i32,
+        (LOG_H * scale).round() as i32,
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
 
     match msg {
+        WM_NCCALCSIZE => {
+            // 去掉系统标题栏，客户区铺满整个窗口
+            if wp != 0 {
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_NCHITTEST => {
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x, y };
+            ScreenToClient(hwnd, &mut pt);
+            let dpi = if app_ptr.is_null() { 96 } else { (*app_ptr).dpi };
+            let scale = dpi as f32 / 96.0;
+            let dx = pt.x as f32 / scale;
+            let dy = pt.y as f32 / scale;
+            if dy < TITLE_H && dx < LOG_W - 92.0 {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
         WM_CREATE => {
             let dpi = GetDpiForWindow(hwnd);
             let app = Box::new(App {
                 sh: engine::Shared::new(),
                 hwnd,
                 dpi: if dpi == 0 { 96 } else { dpi },
-                font_big: std::ptr::null_mut(),
-                font_mid: std::ptr::null_mut(),
-                font_small: std::ptr::null_mut(),
-                btn_pair: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-                btn_send: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-                btn_open: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-                dir_btn: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                canvas: None,
+                page: Mutex::new(0),
+                hover: Mutex::new(H_NONE),
+                edit: Mutex::new(std::ptr::null_mut()),
+                hit: Mutex::new(Hits::default()),
                 tip: Mutex::new(String::new()),
                 toast: Mutex::new((String::new(), true)),
+                rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
-                hover: Mutex::new(false),
-                row_btns: Mutex::new(Vec::new()),
-                last: Mutex::new((255, String::new(), 0, 0)),
+                last: Mutex::new((255, String::new(), 0, 0, 0)),
             });
             let leaked = Box::into_raw(app);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, leaked as isize);
@@ -1545,16 +1526,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let exe = PathBuf::from(String::from_utf16_lossy(&buf));
             let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
             let custom = app.sh.cfg.lock().unwrap().recv_dir.clone();
-            app.recv_dir = if custom.trim().is_empty() {
-                dir.join("接收")
-            } else {
-                PathBuf::from(custom)
-            };
+            app.recv_dir = if custom.trim().is_empty() { dir.join("接收") } else { PathBuf::from(custom) };
             let _ = std::fs::create_dir_all(&app.recv_dir);
 
-            rebuild_fonts(app);
             add_tray(hwnd);
-            // 允许把文件直接拖到窗口里发送
             DragAcceptFiles(hwnd, 1);
             SetTimer(hwnd, 1, 400, None);
             engine::spawn(Arc::clone(&app.sh));
@@ -1568,84 +1543,83 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DPICHANGED => {
             if !app_ptr.is_null() {
                 let app = &mut *app_ptr;
-                app.dpi = (wp & 0xffff) as u32;
-                rebuild_fonts(app);
+                let dpi = (wp & 0xffff) as u32;
+                app.dpi = if dpi == 0 { 96 } else { dpi };
+                if let Some(c) = app.canvas.as_mut() {
+                    c.set_dpi(app.dpi as f32);
+                }
+                resize_main_window(hwnd, app.dpi);
                 let target = &*(lp as *const RECT);
                 SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
                     target.left,
                     target.top,
-                    target.right - target.left,
-                    target.bottom - target.top,
+                    (LOG_W * app.dpi as f32 / 96.0).round() as i32,
+                    (LOG_H * app.dpi as f32 / 96.0).round() as i32,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
+        WM_SIZE => {
+            if !app_ptr.is_null() {
+                let app = &mut *app_ptr;
+                if let Some(c) = app.canvas.as_mut() {
+                    let (pw, ph) = client_px(hwnd);
+                    c.resize(pw, ph);
+                }
+            }
+            0
+        }
         WM_PAINT => {
             if !app_ptr.is_null() {
-                paint(&*app_ptr);
+                paint_main(&mut *app_ptr);
             }
             0
         }
         WM_ERASEBKGND => 1,
         WM_TIMER => {
             if !app_ptr.is_null() {
-                let app = &*app_ptr;
-                // 后台线程（比如接收完成）交过来的提示
+                let app = &mut *app_ptr;
                 let pending = app.sh.notice.lock().unwrap().take();
                 if let Some((text, ok)) = pending {
-                    *app.toast.lock().unwrap() = (text, ok);
+                    *app.toast.lock().unwrap() = (text.clone(), ok);
+                    if ok && text.contains('接') {
+                        let mut rows = app.rows.lock().unwrap();
+                        rows.insert(0, Row { name: text, size: 0, status: 1, time: now_hhmm() });
+                        rows.truncate(20);
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                // 鼠标移出窗口时收不到 MOUSEMOVE，定时核一次，免得气泡留在界面上
-                if *app.hover.lock().unwrap() {
-                    let mut p = POINT { x: 0, y: 0 };
-                    GetCursorPos(&mut p);
-                    let mut cr = POINT { x: p.x, y: p.y };
-                    ScreenToClient(hwnd, &mut cr);
-                    let (w, h) = app.client();
-                    let r = app.status_rect(w, h);
-                    let inside = cr.x >= r.left && cr.x <= r.right && cr.y >= r.top && cr.y <= r.bottom;
-                    if !inside {
-                        *app.hover.lock().unwrap() = false;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
+                // 鼠标离开时收不到消息，定时重新算一次悬停
+                let mut p = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut p);
+                let mut cr = POINT { x: p.x, y: p.y };
+                ScreenToClient(hwnd, &mut cr);
+                let scale = app.dpi as f32 / 96.0;
+                let (dx, dy) = (cr.x as f32 / scale, cr.y as f32 / scale);
+                let inside = dx >= 0.0 && dy >= 0.0 && dx <= LOG_W && dy <= LOG_H;
+                let want = if inside { app.hit.lock().unwrap().id(dx, dy) } else { H_NONE };
+                let mut h = app.hover.lock().unwrap();
+                if *h != want {
+                    *h = want;
+                    drop(h);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+
                 let (phase, msg, qr_n, dev) = {
                     let g = app.sh.st.lock().unwrap();
-                    (
-                        g.phase,
-                        g.msg.clone(),
-                        g.qr.as_ref().map(|q| q.n).unwrap_or(0),
-                        app.sh.phone_name.lock().unwrap().clone(),
-                    )
+                    (g.phase, g.msg.clone(), g.qr.as_ref().map(|q| q.n).unwrap_or(0), app.sh.phone_name.lock().unwrap().clone())
                 };
                 let stamp = format!("{msg}|{dev}");
                 let tip_len = app.tip.lock().unwrap().len() + app.toast.lock().unwrap().0.len();
+                let page = *app.page.lock().unwrap() as usize;
                 let mut last = app.last.lock().unwrap();
-                if last.0 != phase || last.1 != stamp || last.2 != qr_n || last.3 != tip_len {
-                    *last = (phase, stamp, qr_n, tip_len);
+                if last.0 != phase || last.1 != stamp || last.2 != qr_n || last.3 != tip_len || last.4 != page {
+                    *last = (phase, stamp, qr_n, tip_len, page);
                     drop(last);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-            }
-            0
-        }
-        WM_MOUSEMOVE => {
-            if !app_ptr.is_null() {
-                let app = &*app_ptr;
-                let x = (lp & 0xffff) as i16 as i32;
-                let y = ((lp >> 16) & 0xffff) as i16 as i32;
-                let (w, h) = app.client();
-                let r = app.status_rect(w, h);
-                let inside = x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-                let mut h = app.hover.lock().unwrap();
-                if *h != inside {
-                    *h = inside;
-                    drop(h);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             }
@@ -1655,50 +1629,83 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if app_ptr.is_null() {
                 return 0;
             }
-            let app = &*app_ptr;
-            let x = (lp & 0xffff) as i16 as i32;
-            let y = ((lp >> 16) & 0xffff) as i16 as i32;
-            let hit = |r: &RECT| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-
-            if hit(&app.btn_pair) {
-                let connected = app.sh.st.lock().unwrap().phase == 2;
-                if connected {
-                    // 主动断开：保活线程关掉 WS，随后自动回到扫码界面
+            let app = &mut *app_ptr;
+            {
+                let sc = app.dpi as f32 / 96.0;
+                let hx = (lp & 0xffff) as i16 as i32 as f32 / sc;
+                let hy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / sc;
+                let hh = *app.hit.lock().unwrap();
+                let _ = std::fs::write("vdrop_ui.log", format!("click dip=({hx},{hy}) id={} dpi={}\\n", hh.id(hx, hy), app.dpi));
+            }
+            if !app.edit.lock().unwrap().is_null() {
+                stop_edit(app, true);
+            }
+            let scale = app.dpi as f32 / 96.0;
+            let dx = (lp & 0xffff) as i16 as i32 as f32 / scale;
+            let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
+            let hits = *app.hit.lock().unwrap();
+            match hits.id(dx, dy) {
+                H_CLOSE => {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                H_MIN => {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                H_DISC => {
                     {
                         let mut g = app.sh.st.lock().unwrap();
                         g.msg = "正在断开…".into();
                     }
                     app.sh.want_drop.store(true, Ordering::Relaxed);
-                } else {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_NAV_T => {
+                    *app.page.lock().unwrap() = 0;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_NAV_S => {
+                    *app.page.lock().unwrap() = 1;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_PRIMARY => {
+                    if app.sh.st.lock().unwrap().phase == 2 {
+                        let files = pick_files(hwnd);
+                        do_send(app_ptr, files);
+                    }
+                }
+                H_GHOST => open_recv_dir(app),
+                H_QR => {
                     {
                         let mut g = app.sh.st.lock().unwrap();
                         g.phase = 1;
                         g.msg = "正在申请二维码…".into();
                     }
                     app.sh.want_pair.store(true, Ordering::Relaxed);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            } else if hit(&app.btn_send) {
-                let files = pick_files(hwnd);
-                do_send(app_ptr, files);
-            } else if hit(&app.btn_open) {
-                let _ = std::fs::create_dir_all(&app.recv_dir);
-                std::process::Command::new("explorer").arg(app.recv_dir.clone()).spawn().ok();
-            } else if app.sh.st.lock().unwrap().qr.is_none() {
-                // 行高随目录换行变化，按钮位置用上次绘制时记下的矩形，行号：0 本机名称 1 接收目录 2 手机目录
-                let picked = app
-                    .row_btns
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(_, r)| hit(r))
-                    .map(|(i, _)| *i)
-                    .next();
-                match picked {
-                    Some(2) => open_picker(app_ptr, PickMode::Phone),
-                    Some(1) => open_picker(app_ptr, PickMode::Local),
-                    Some(0) => open_name_dialog(app_ptr),
-                    _ => {}
+                H_CHG0 => start_name_edit(app),
+                H_CHG1 => open_picker(app_ptr, PickMode::Local),
+                H_CHG2 => open_picker(app_ptr, PickMode::Phone),
+                _ => {}
+            }
+            0
+        }
+        WM_COMMAND => {
+            if app_ptr.is_null() {
+                return 0;
+            }
+            let app = &mut *app_ptr;
+            let id = (wp & 0xffff) as i32;
+            let notif = ((wp >> 16) & 0xffff) as u32;
+            let ctl = lp as HWND;
+            let cur = *app.edit.lock().unwrap();
+            if !cur.is_null() && ctl == cur {
+                if id == ID_NAME_OK {
+                    stop_edit(app, true);
+                } else if id == ID_NAME_CANCEL {
+                    stop_edit(app, false);
+                } else if notif == EN_KILLFOCUS_ID {
+                    stop_edit(app, true);
                 }
             }
             0
@@ -1731,13 +1738,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
-            let multi = files.len() > 1;
-            if multi {
-                {
-                    let app = &*app_ptr;
-                    *app.toast.lock().unwrap() = (format!("准备发送 {} 个文件…", files.len()), true);
-                }
-            }
             do_send(app_ptr, files);
             0
         }
@@ -1749,6 +1749,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let app = &*app_ptr;
                 *app.tip.lock().unwrap() = String::new();
                 *app.toast.lock().unwrap() = (shown, ok);
+                let mut rows = app.rows.lock().unwrap();
+                for r in rows.iter_mut() {
+                    if r.status == 0 {
+                        r.status = if ok { 1 } else { 2 };
+                    }
+                }
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
@@ -1761,8 +1767,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if cds.dwData == 0x56445250 {
                 let data = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
                 if let Ok(s) = std::str::from_utf8(data) {
-                    let files: Vec<PathBuf> =
-                        s.split('\n').filter(|x| !x.is_empty()).map(PathBuf::from).collect();
+                    let files: Vec<PathBuf> = s.split('\n').filter(|x| !x.is_empty()).map(PathBuf::from).collect();
                     do_send(app_ptr, files);
                 }
             }
@@ -1793,6 +1798,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+
 unsafe fn forward_to_existing(files: &[PathBuf]) -> bool {
     let cls = wide("VdropMain");
     let hwnd = FindWindowW(cls.as_ptr(), std::ptr::null());
@@ -1810,27 +1816,9 @@ unsafe fn forward_to_existing(files: &[PathBuf]) -> bool {
     true
 }
 
-/// 按当前 DPI 把客户区换算成窗口外框尺寸
-unsafe fn fit_window(hwnd: HWND, app: &App) {
-    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    let mut r = RECT { left: 0, top: 0, right: app.sc(CW), bottom: app.sc(CH) };
-    AdjustWindowRectExForDpi(&mut r, style, 0, ex, app.dpi);
-    SetWindowPos(
-        hwnd,
-        std::ptr::null_mut(),
-        0,
-        0,
-        r.right - r.left,
-        r.bottom - r.top,
-        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-    );
-}
-
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // 文件夹选择框（SHBrowseForFolder）需要 COM 单元
         let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1864,7 +1852,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
-            wide("Vdrop 极简互传").as_ptr(),
+            wide("Vdrop").as_ptr(),
             WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1879,12 +1867,10 @@ fn main() {
             return;
         }
         let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
-        if !app_ptr.is_null() {
-            fit_window(hwnd, &*app_ptr);
-        }
+        let dpi = if app_ptr.is_null() { 96 } else { (*app_ptr).dpi };
+        resize_main_window(hwnd, dpi);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
-
 
         if !files.is_empty() {
             let joined = files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");

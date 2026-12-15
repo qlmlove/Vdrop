@@ -2,7 +2,7 @@
 
 **vivo / iQOO 手机 ⇄ Windows 电脑** 的极简文件互传工具。手机和电脑在同一个 Wi-Fi 下，电脑出二维码、手机扫一下就能互传文件——电脑端不装 vivo 办公套件，手机端不装任何 App。
 
-单个可执行文件，Rust + Win32 自绘界面，无 WebView、无运行时依赖，运行期产生的文件全部堆在程序自己所在目录。
+单个可执行文件，Rust + Win32 + Direct2D 自绘界面，无 WebView、无运行时依赖，运行期产生的文件全部堆在程序自己所在目录。
 
 ## 适用设备（先看这里）
 
@@ -38,7 +38,7 @@ cd vdrop
 cargo build --release
 ```
 
-产物在 `target\release\vdrop.exe`，约 1.2 MB。想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`vdrop.log`、`接收\`。
+产物在 `target\release\vdrop.exe`，约 1.2 MB（含 Direct2D/DirectWrite 绘制层）。想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`vdrop.log`、`接收\`。
 
 ## 使用
 
@@ -48,7 +48,7 @@ cargo build --release
 4. 传文件：
    - 电脑发手机：把文件拖进窗口，或点「发送文件…」，或在资源管理器里选中文件右键 →「发送到手机」
    - 手机发电脑：在手机里选文件 → 分享 → 选这台电脑
-5. 想断开就点左下角「断开连接」，界面自动换一张新码
+5. 想断开就点左上角设备卡里的「断开」，界面自动换一张新码
 
 右键菜单在程序首次运行时写入 `HKCU\Software\Classes\*\shell\Vdrop`，键名显示为「发送到手机」，只对当前用户生效。程序需要先运行并且已连上手机，右键发送才会落到这台手机上；不想要这个菜单就删掉该注册表项。
 
@@ -59,7 +59,8 @@ vdrop/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── src/
-│   ├── main.rs     Win32 自绘界面：布局、绘制、消息循环、拖放、设置窗、托盘
+│   ├── main.rs     Win32 窗口与布局：标题区、左栏、传输页、设置页、目录选择器、托盘、拖放
+│   ├── gfx.rs      Direct2D + DirectWrite 绘制层：圆角、细线、文字排版、DPI
 │   ├── engine.rs   协议实现：二维码会话、WSS 长连接、心跳、上传下载、配置读写
 │   └── tar.rs      ustar 打包与解包
 ├── docs/           vivo互传极简复刻-需求分析
