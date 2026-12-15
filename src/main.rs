@@ -467,21 +467,34 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                         }
                     }
                 }
+                c.center(
+                    "用手机相机或「扫一扫」扫描二维码",
+                    qcard.x + 16.0,
+                    oy + side + 14.0,
+                    qcard.w - 32.0,
+                    18.0,
+                    10.5,
+                    false,
+                    C_DIM,
+                );
+                hits.qr = Rect::new(qcard.x + 70.0, oy + side + 38.0, 140.0, 30.0);
+                btn_ghost(c, hits.qr, if phase == 1 { "重新出码" } else { "扫码连接" }, hover == H_QR, true);
             } else {
-                c.center(&msg, ox, oy + 80.0, side, 24.0, 11.0, false, C_MUTE);
+                // 没有码：说明正在自动重连，别把“扫一扫”摆在这儿误导用户
+                c.center(&msg, qcard.x + 16.0, oy + 56.0, qcard.w - 32.0, 44.0, 12.0, true, C_TEXT);
+                c.center(
+                    "手机恢复后会自动接回来，也可以直接重新出码",
+                    qcard.x + 16.0,
+                    oy + 104.0,
+                    qcard.w - 32.0,
+                    18.0,
+                    10.5,
+                    false,
+                    C_MUTE,
+                );
+                hits.qr = Rect::new(qcard.x + 70.0, qcard.y + qcard.h - 50.0, 140.0, 30.0);
+                btn_ghost(c, hits.qr, "重新出码", hover == H_QR, true);
             }
-            c.center(
-                "用手机相机或「扫一扫」扫描二维码",
-                qcard.x + 16.0,
-                oy + side + 14.0,
-                qcard.w - 32.0,
-                18.0,
-                10.5,
-                false,
-                C_DIM,
-            );
-            hits.qr = Rect::new(qcard.x + 70.0, oy + side + 38.0, 140.0, 30.0);
-            btn_ghost(c, hits.qr, if phase == 1 { "重新出码" } else { "扫码连接" }, hover == H_QR, true);
 
             c.text(
                 "手机与电脑需在同一 Wi-Fi 下，手机端 vivo 办公套件保持运行。",

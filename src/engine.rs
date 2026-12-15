@@ -98,18 +98,6 @@ impl Shared {
         Some(if name.is_empty() { ip } else { name })
     }
 
-    /// 用户主动断开：忘掉上次的设备，下次老老实实扫码
-    pub fn forget(&self) {
-        let mut c = self.cfg.lock().unwrap();
-        if !c.last_token.is_empty() || !c.last_ip.is_empty() {
-            c.last_ip.clear();
-            c.last_token.clear();
-            c.last_name.clear();
-            c.save();
-        }
-        self.resume_q.lock().unwrap().clear();
-    }
-
     /// 连上以后把它记进配置，下次启动免扫码
     pub fn remember(&self, ip: &str) {
         let token = self.token.lock().map(|t| t.clone()).unwrap_or_default();
@@ -931,11 +919,27 @@ fn sweep_phone(skip: &str) -> Vec<String> {
     out
 }
 
+/// 清掉当前会话（保留配置里的“上次设备”），并让主线程重新出码
+fn detach_to_qr(sh: &Arc<Shared>, msg: &str) {
+    *sh.ip.lock().unwrap() = String::new();
+    *sh.token.lock().unwrap() = String::new();
+    sh.set_state(1, msg);
+    sh.want_pair.store(true, Ordering::Relaxed);
+}
+
 pub fn spawn(sh: Arc<Shared>) {
     std::thread::spawn(move || {
+        let mut retries: u32 = 0;
         while !sh.stop.load(Ordering::Relaxed) {
             if sh.want_pair.swap(false, Ordering::Relaxed) {
+                retries = 0;
                 do_pair(&sh);
+                continue;
+            }
+            // 空闲态点了“断开”：直接回扫码
+            if sh.want_drop.swap(false, Ordering::Relaxed) {
+                detach_to_qr(&sh, "已断开，正在重新出码…");
+                retries = 0;
                 continue;
             }
             let (ip, token) = sh.snapshot();
@@ -947,6 +951,7 @@ pub fn spawn(sh: Arc<Shared>) {
             match ws_connect(&ip, &token) {
                 Ok(io) => {
                     log("[ws] 握手成功，开始保活");
+                    retries = 0;
                     sh.set_state(2, &format!("已连接 {ip}"));
                     sh.remember(&ip);
                     sh.resume_q.lock().unwrap().clear();
@@ -955,44 +960,36 @@ pub fn spawn(sh: Arc<Shared>) {
                         q.push(shadow_like(&sh, &ip));
                     }
                     ws_keepalive(&sh, io);
-                    log("[ws] 保活结束，尝试重连");
-                    // 用户主动点了“断开连接”：不复用旧会话，直接回扫码界面
+                    // 用户主动点了“断开连接”：不复用旧会话，回扫码界面（配置里的上次设备保留）
                     if sh.want_drop.swap(false, Ordering::Relaxed) {
-                        log("[ws] 用户主动断开，重新出码");
-                        sh.forget();
-                        *sh.ip.lock().unwrap() = String::new();
-                        *sh.token.lock().unwrap() = String::new();
-                        sh.set_state(1, "已断开，正在重新出码…");
-                        sh.want_pair.store(true, Ordering::Relaxed);
+                        log("[ws] 用户主动断开，回到扫码界面");
+                        detach_to_qr(&sh, "已断开，正在重新出码…");
+                        retries = 0;
                         continue;
                     }
-                    // 手机 10380 在会话存续期内是可连的，先自己接回几次，免得让用户重新扫码
-                    let mut back = false;
-                    for _ in 0..3 {
-                        if sh.stop.load(Ordering::Relaxed) || sh.want_pair.load(Ordering::Relaxed) {
-                            back = true;
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(800));
-                        if let Ok(io2) = ws_connect(&ip, &token) {
-                            log("[ws] 重连成功");
-                            sh.set_state(2, &format!("已连接 {ip}"));
-                            ws_keepalive(&sh, io2);
-                            log("[ws] 重连后再次断开");
-                            if sh.want_drop.load(Ordering::Relaxed) {
-                                break;
+                    // 手机侧断开：可能只是切后台、息屏或换网，先自己接一阵，别急着出码
+                    retries += 1;
+                    if retries > 8 {
+                        log("[ws] 重连 8 次仍未恢复，回到扫码界面（手机若还在线会自动重新上报）");
+                        detach_to_qr(&sh, "手机已断开，请重新扫码");
+                        retries = 0;
+                        continue;
+                    }
+                    log(&format!("[ws] 手机断开，重连第 {retries} 次"));
+                    sh.set_state(1, "手机已断开，正在重连…");
+                    std::thread::sleep(Duration::from_millis(1200));
+                    // 每 4 次问一下 sid，手机可能已经换了地址
+                    if retries % 4 == 0 {
+                        let sid = sh.sid.lock().map(|s| s.clone()).unwrap_or_default();
+                        if !sid.is_empty() {
+                            if let Some(nip) = fetch_ip(&sid) {
+                                if !nip.is_empty() && nip != ip {
+                                    log(&format!("[ws] 手机地址变了: {ip} -> {nip}"));
+                                    *sh.ip.lock().unwrap() = nip;
+                                }
                             }
                         }
                     }
-                    if back {
-                        continue;
-                    }
-                    // 自动重连也没成功：直接回到扫码界面重新出码，不用等用户点按钮
-                    log("[ws] 重连失败，自动重新出码");
-                    *sh.ip.lock().unwrap() = String::new();
-                    *sh.token.lock().unwrap() = String::new();
-                    sh.set_state(1, "连接已断开，正在重新出码…");
-                    sh.want_pair.store(true, Ordering::Relaxed);
                 }
                 Err(e) => {
                     log(&format!("[ws] 连接失败: {e}"));
