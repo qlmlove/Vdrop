@@ -15,6 +15,7 @@ use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
@@ -28,12 +29,22 @@ const WM_DIRS: u32 = WM_APP + 10;
 const CW: i32 = 560;
 const CH: i32 = 430;
 
-const C_BG: u32 = 0x00201f1d;
-const C_PANEL: u32 = 0x002a2927;
-const C_TEXT: u32 = 0x00eae6e1;
-const C_DIM: u32 = 0x009a948d;
-const C_OK: u32 = 0x0078d16a;
-const C_WARN: u32 = 0x005a9ef0;
+// 浅色主题（COLORREF 为 0x00BBGGRR）
+const C_BG: u32 = 0x00F7F7F7;
+const C_PANEL: u32 = 0x00FFFFFF;
+const C_TEXT: u32 = 0x001E1C1C;
+const C_DIM: u32 = 0x00807A78;
+const C_OK: u32 = 0x004AA316;
+const C_WARN: u32 = 0x000677D9;
+const C_ERR: u32 = 0x002626DC;
+const C_LINE: u32 = 0x00E5E2E2;
+const C_BTN: u32 = 0x00F2F0F0;
+const C_BTN_DOWN: u32 = 0x00E4E1E1;
+const C_ROW_HOT: u32 = 0x00FBF7F4;
+const C_SEL: u32 = 0x00FEF0E8;
+const C_QR_BG: u32 = 0x00FFFFFF;
+const C_QR_FG: u32 = 0x00000000;
+const C_HANDLE: u32 = 0x005A5858;
 
 struct App {
     sh: Arc<engine::Shared>,
@@ -158,9 +169,29 @@ unsafe fn wrap_path(hdc: HDC, font: HFONT, s: &str, maxw: i32) -> Vec<String> {
 }
 
 unsafe fn button(hdc: HDC, r: &RECT, label: &str, app: &App) {
-    fill(hdc, r, C_PANEL);
+    fill(hdc, r, C_BTN);
     let mut inner = *r;
-    text(hdc, label, &mut inner, app.font_mid, 0x00ddd7cf, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    text(hdc, label, &mut inner, app.font_mid, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+/// 画一条 1 像素的框线
+unsafe fn frame(hdc: HDC, r: &RECT, color: u32) {
+    fill(hdc, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.top + 1 }, color);
+    fill(hdc, &RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom }, color);
+    fill(hdc, &RECT { left: r.left, top: r.top, right: r.left + 1, bottom: r.bottom }, color);
+    fill(hdc, &RECT { left: r.right - 1, top: r.top, right: r.right, bottom: r.bottom }, color);
+}
+
+/// 自绘弹窗按钮（BS_OWNERDRAW），和主界面的方块按钮保持一致
+unsafe fn draw_flat_button(item: &DRAWITEMSTRUCT, font: HFONT) {
+    let r = &item.rcItem;
+    let pressed = (item.itemState as u32 & ODS_SELECTED as u32) != 0;
+    fill(item.hDC, r, if pressed { C_BTN_DOWN } else { C_BTN });
+    let mut buf = [0u16; 64];
+    let n = GetWindowTextW(item.hwndItem, buf.as_mut_ptr(), buf.len() as i32);
+    let label = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    let mut tr = *r;
+    text(item.hDC, &label, &mut tr, font, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 unsafe fn paint(app: &App) {
@@ -203,7 +234,7 @@ unsafe fn paint(app: &App) {
     } else {
         msg.clone()
     };
-    let dot_color = if phase == 2 { C_OK } else if phase == 1 { C_WARN } else { 0x00706a63 };
+    let dot_color = if phase == 2 { C_OK } else if phase == 1 { C_WARN } else { 0x00B5B0B0 };
 
     let qr = {
         let g = app.sh.st.lock().unwrap();
@@ -225,7 +256,8 @@ unsafe fn paint(app: &App) {
                 right: ox + side + pad,
                 bottom: oy + side + pad,
             };
-            fill(mem, &bg, 0x00ffffff);
+            fill(mem, &bg, C_QR_BG);
+            frame(mem, &bg, C_LINE);
             for y in 0..n {
                 for x in 0..n {
                     if cells[y * n + x] {
@@ -235,7 +267,7 @@ unsafe fn paint(app: &App) {
                             right: ox + x as i32 * cell + cell,
                             bottom: oy + y as i32 * cell + cell,
                         };
-                        fill(mem, &r, 0x00000000);
+                        fill(mem, &r, C_QR_FG);
                     }
                 }
             }
@@ -291,9 +323,9 @@ unsafe fn paint(app: &App) {
                     right: w - app.sc(24),
                     bottom: y - app.sc(2) + app.sc(24),
                 };
-                fill(mem, &r, C_PANEL);
+                fill(mem, &r, C_BTN);
                 let mut tr = r;
-                text(mem, "更改", &mut tr, app.font_small, 0x00c8c2ba, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                text(mem, "更改", &mut tr, app.font_small, C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 btns.push((idx, r));
             }
             y += vh.max(app.sc(24)) + app.sc(10);
@@ -322,12 +354,12 @@ unsafe fn paint(app: &App) {
     let bar = app.bar_rect(w, h);
     fill(mem, &bar, C_PANEL);
     let bar_line = RECT { left: 0, top: bar.top, right: w, bottom: bar.top + app.sc(1) };
-    fill(mem, &bar_line, 0x00383330);
+    fill(mem, &bar_line, C_LINE);
 
     let (left_text, left_color) = if !tipstr.is_empty() {
         (tipstr, C_DIM)
     } else if !toast.is_empty() {
-        (toast, if ok { C_OK } else { 0x006060f0 })
+        (toast, if ok { C_OK } else { C_ERR })
     } else {
         (String::new(), C_DIM)
     };
@@ -389,9 +421,8 @@ unsafe fn paint(app: &App) {
             br.left = app.sc(10);
             br.right = br.left + pw;
         }
-        fill(mem, &br, 0x000f0e0d);
-        let edge = RECT { left: br.left, top: br.top, right: br.right, bottom: br.top + app.sc(1) };
-        fill(mem, &edge, 0x00403d39);
+        fill(mem, &br, C_PANEL);
+        frame(mem, &br, C_LINE);
         let mut tr = RECT {
             left: br.left + app.sc(11),
             top: br.top + app.sc(8),
@@ -598,7 +629,6 @@ unsafe fn tray_menu(app_ptr: *mut App) {
 
 // ---------------- 手机目录选择窗口 ----------------
 
-const ID_LIST: i32 = 100;
 const ID_UP: i32 = 101;
 const ID_OK: i32 = 102;
 const ID_CANCEL: i32 = 103;
@@ -606,12 +636,34 @@ const ID_EDIT: i32 = 104;
 const ID_NAME_OK: i32 = 105;
 const ID_NAME_CANCEL: i32 = 106;
 
+// ---------------- 自绘弹窗公共部件 ----------------
+
+/// 输入框子类：回车=确定、ESC=取消，其余转给原窗口过程
+unsafe extern "system" fn edit_sub(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_KEYDOWN {
+        let vk = wp as u32;
+        if vk == VK_RETURN as u32 {
+            SendMessageW(GetParent(hwnd), WM_COMMAND, ID_NAME_OK as usize, 0);
+            return 0;
+        }
+        if vk == VK_ESCAPE as u32 {
+            SendMessageW(GetParent(hwnd), WM_COMMAND, ID_NAME_CANCEL as usize, 0);
+            return 0;
+        }
+    }
+    let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    let f: WNDPROC = std::mem::transmute(old);
+    CallWindowProcW(f, hwnd, msg, wp, lp)
+}
+
 // ---------------- 改电脑名 ----------------
 
 struct NameDlg {
-    parent: HWND,
     app: *mut App,
     edit: HWND,
+    font_ui: HFONT,
+    brush: HBRUSH,
+    edit_r: RECT,
 }
 
 unsafe extern "system" fn name_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -628,70 +680,101 @@ unsafe extern "system" fn name_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let cw = cr.right;
             let chh = cr.bottom;
 
-            let mut tip = RECT { left: sc(16), top: sc(14), right: cw - sc(16), bottom: sc(38) };
-            let mut lb = CreateWindowExW(
-                0,
-                wide("STATIC").as_ptr(),
-                wide("手机通知栏和配对列表里显示的电脑名").as_ptr(),
-                WS_CHILD | WS_VISIBLE,
-                tip.left,
-                tip.top,
-                tip.right - tip.left,
-                tip.bottom - tip.top,
-                hwnd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            let _ = &mut lb;
+            p.font_ui = make_font_raw(dpi, 14, FW_NORMAL as i32);
+            p.brush = CreateSolidBrush(C_PANEL);
+            p.edit_r = RECT { left: sc(18), top: sc(46), right: cw - sc(18), bottom: sc(46) + sc(34) };
 
-            let cur = p.app.as_ref().map(|a| a.sh.cfg.lock().unwrap().name.clone()).unwrap_or_default();
+            // 保留真 EDIT 控件（中文输入法要用），只去掉系统立体边框，边框改由父窗口自己画
+            let cur = p
+                .app
+                .as_ref()
+                .map(|a| a.sh.cfg.lock().unwrap().name.clone())
+                .unwrap_or_default();
             p.edit = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
+                0,
                 wide("EDIT").as_ptr(),
                 wide(&cur).as_ptr(),
-                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-                sc(16),
-                sc(44),
-                cw - sc(32),
-                sc(30),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | ES_LEFT as u32,
+                p.edit_r.left + sc(9),
+                p.edit_r.top + sc(7),
+                (p.edit_r.right - p.edit_r.left) - sc(18),
+                (p.edit_r.bottom - p.edit_r.top) - sc(14),
                 hwnd,
                 ID_EDIT as usize as *mut core::ffi::c_void,
                 std::ptr::null_mut(),
                 std::ptr::null(),
             );
+            SendMessageW(p.edit, WM_SETFONT, p.font_ui as usize, 1);
+            let orig = GetWindowLongPtrW(p.edit, GWLP_WNDPROC);
+            SetWindowLongPtrW(p.edit, GWLP_USERDATA, orig);
+            SetWindowLongPtrW(p.edit, GWLP_WNDPROC, edit_sub as *const () as usize as isize);
+
             let mk = |text: &str, id: i32, x: i32, w: i32| {
                 CreateWindowExW(
                     0,
                     wide("BUTTON").as_ptr(),
                     wide(text).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32 | WS_TABSTOP as u32,
                     x,
-                    chh - sc(48),
+                    chh - sc(52),
                     w,
-                    sc(32),
+                    sc(34),
                     hwnd,
                     id as usize as *mut core::ffi::c_void,
                     std::ptr::null_mut(),
                     std::ptr::null(),
                 )
             };
-            mk("确定", ID_NAME_OK, cw - sc(16) - sc(80) - sc(88) - sc(8), sc(80));
-            mk("取消", ID_NAME_CANCEL, cw - sc(16) - sc(80), sc(80));
-            let font = make_font_raw(dpi, 14, FW_NORMAL as i32);
-            for h in [
-                lb,
-                p.edit,
-                GetDlgItem(hwnd, ID_NAME_OK),
-                GetDlgItem(hwnd, ID_NAME_CANCEL),
-            ] {
-                if !h.is_null() {
-                    SendMessageW(h, WM_SETFONT, font as usize, 1);
-                }
-            }
+            let bw = sc(88);
+            mk("确定", ID_NAME_OK, cw - sc(18) - bw * 2 - sc(10), bw);
+            mk("取消", ID_NAME_CANCEL, cw - sc(18) - bw, bw);
+
             SetFocus(p.edit);
             SendMessageW(p.edit, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
             0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(hwnd, &mut cr);
+            fill(hdc, &cr, C_BG);
+            if !ptr.is_null() {
+                let p = &*ptr;
+                let mut t = RECT {
+                    left: p.edit_r.left,
+                    top: p.edit_r.top - 32,
+                    right: p.edit_r.right,
+                    bottom: p.edit_r.top - 8,
+                };
+                text(
+                    hdc,
+                    "手机通知栏和配对列表里显示的电脑名",
+                    &mut t,
+                    p.font_ui,
+                    C_DIM,
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                fill(hdc, &p.edit_r, C_PANEL);
+                frame(hdc, &p.edit_r, C_LINE);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            SetBkColor(wp as HDC, C_PANEL);
+            SetTextColor(wp as HDC, C_TEXT);
+            if ptr.is_null() {
+                return 0;
+            }
+            (*ptr).brush as isize
+        }
+        WM_DRAWITEM => {
+            let item = &*(lp as *const DRAWITEMSTRUCT);
+            let font = if ptr.is_null() { std::ptr::null_mut() } else { (*ptr).font_ui };
+            draw_flat_button(item, font);
+            1
         }
         WM_COMMAND => {
             let id = (wp & 0xffff) as i32;
@@ -716,7 +799,7 @@ unsafe extern "system" fn name_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             c.save();
                         }
                         *app.tip.lock().unwrap() = format!("电脑名已改为 {v}（下次扫码生效）");
-                        InvalidateRect(p.parent, std::ptr::null(), 0);
+                        InvalidateRect(app.hwnd, std::ptr::null(), 0);
                     }
                     DestroyWindow(hwnd);
                 }
@@ -734,7 +817,9 @@ unsafe extern "system" fn name_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DESTROY => {
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
+                let p = Box::from_raw(ptr);
+                DeleteObject(p.font_ui as HGDIOBJ);
+                DeleteObject(p.brush as HGDIOBJ);
             }
             0
         }
@@ -751,7 +836,7 @@ unsafe fn open_name_dialog(app_ptr: *mut App) {
         lpfnWndProc: Some(name_proc),
         hInstance: hinst,
         hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-        hbrBackground: (COLOR_WINDOW + 1) as isize as *mut core::ffi::c_void,
+        hbrBackground: std::ptr::null_mut(),
         lpszClassName: cls.as_ptr(),
         ..std::mem::zeroed()
     };
@@ -760,13 +845,15 @@ unsafe fn open_name_dialog(app_ptr: *mut App) {
     let dpi = GetDpiForWindow(app.hwnd);
     let sc = |v: i32| (v as f32 * (if dpi == 0 { 96 } else { dpi }) as f32 / 96.0).round() as i32;
     let boxed = Box::new(NameDlg {
-        parent: app.hwnd,
         app: app_ptr,
         edit: std::ptr::null_mut(),
+        font_ui: std::ptr::null_mut(),
+        brush: std::ptr::null_mut(),
+        edit_r: RECT { left: 0, top: 0, right: 0, bottom: 0 },
     });
     let p = Box::into_raw(boxed);
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-    let mut wr = RECT { left: 0, top: 0, right: sc(400), bottom: sc(130) };
+    let mut wr = RECT { left: 0, top: 0, right: sc(420), bottom: sc(150) };
     AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_DLGMODALFRAME, if dpi == 0 { 96 } else { dpi });
     let ww = wr.right - wr.left;
     let wh = wr.bottom - wr.top;
@@ -795,18 +882,78 @@ unsafe fn open_name_dialog(app_ptr: *mut App) {
     SetForegroundWindow(hwnd);
 }
 
-struct Picker {
-    parent: HWND,
-    app: *mut App,
-    path: String,
-    list: HWND,
-    label: HWND,
-    dirs: Vec<(String, String)>,
+// ---------------- 选目录（电脑本地 / 手机远程，同一套自绘界面） ----------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum PickMode {
+    Local,
+    Phone,
 }
 
-unsafe fn picker_set_label(p: &Picker, text: &str) {
-    let mut w = wide(text);
-    SetWindowTextW(p.label, w.as_mut_ptr());
+struct Picker {
+    app: *mut App,
+    mode: PickMode,
+    path: String,
+    dirs: Vec<(String, String)>,
+    loading: bool,
+    err: String,
+    scroll: usize,
+    hover: i32,
+    sel: i32,
+    font_ui: HFONT,
+    font_small: HFONT,
+    list_r: RECT,
+    btn_up: RECT,
+    btn_ok: RECT,
+    btn_cancel: RECT,
+    row_h: i32,
+    label_top: i32,
+    line_h: i32,
+}
+
+fn local_parent(path: &str) -> String {
+    let p = Path::new(path);
+    match p.parent() {
+        Some(x) if !x.as_os_str().is_empty() => x.display().to_string(),
+        _ => path.to_string(),
+    }
+}
+
+fn scan_local(path: &str) -> Result<Vec<(String, String)>, String> {
+    let rd = std::fs::read_dir(path).map_err(|e| e.to_string())?;
+    let mut v: Vec<(String, String)> = Vec::new();
+    for e in rd.flatten() {
+        if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        v.push((name, e.path().display().to_string()));
+    }
+    v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    Ok(v)
+}
+
+unsafe fn picker_apply(hwnd: HWND, r: Result<Vec<(String, String)>, String>) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker;
+    if ptr.is_null() {
+        return;
+    }
+    let p = &mut *ptr;
+    p.loading = false;
+    p.scroll = 0;
+    p.sel = -1;
+    p.hover = -1;
+    match r {
+        Ok(d) => {
+            p.dirs = d;
+            p.err.clear();
+        }
+        Err(e) => {
+            p.dirs.clear();
+            p.err = e;
+        }
+    }
+    InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
 unsafe fn picker_reload(hwnd: HWND) {
@@ -815,17 +962,259 @@ unsafe fn picker_reload(hwnd: HWND) {
         return;
     }
     let p = &mut *ptr;
-    picker_set_label(p, &p.path);
-    SendMessageW(p.list, LB_RESETCONTENT, 0, 0);
+    p.loading = true;
     p.dirs.clear();
-    let sh = Arc::clone(&p.app.as_ref().unwrap().sh);
+    p.err.clear();
+    p.scroll = 0;
+    p.sel = -1;
+    p.hover = -1;
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+
     let path = p.path.clone();
-    let target = hwnd as usize;
-    std::thread::spawn(move || {
-        let r = engine::list_dirs(&sh, &path);
-        let boxed = Box::new(r);
-        PostMessageW(target as HWND, WM_DIRS, Box::into_raw(boxed) as usize, 0);
-    });
+    if p.mode == PickMode::Local {
+        let r = scan_local(&path);
+        picker_apply(hwnd, r);
+    } else {
+        let sh = Arc::clone(&p.app.as_ref().unwrap().sh);
+        let target = hwnd as usize;
+        std::thread::spawn(move || {
+            let r = engine::list_dirs(&sh, &path);
+            PostMessageW(target as HWND, WM_DIRS, Box::into_raw(Box::new(r)) as usize, 0);
+        });
+    }
+}
+
+unsafe fn picker_rows(p: &Picker) -> i32 {
+    let inner = p.list_r.bottom - p.list_r.top - 2;
+    (inner / p.row_h.max(1)).max(1)
+}
+
+unsafe fn picker_row_at(p: &Picker, x: i32, y: i32) -> i32 {
+    let r = p.list_r;
+    if x < r.left + 1 || x > r.right - 1 || y < r.top + 1 || y > r.bottom - 1 {
+        return -1;
+    }
+    let idx = p.scroll as i32 + (y - r.top - 1) / p.row_h.max(1);
+    if idx >= 0 && (idx as usize) < p.dirs.len() {
+        idx
+    } else {
+        -1
+    }
+}
+
+unsafe fn picker_scroll_into_view(p: &mut Picker) {
+    if p.sel < 0 {
+        return;
+    }
+    let rows = picker_rows(p);
+    if p.sel < p.scroll as i32 {
+        p.scroll = p.sel as usize;
+    } else if p.sel >= p.scroll as i32 + rows {
+        p.scroll = (p.sel - rows + 1) as usize;
+    }
+}
+
+unsafe fn picker_enter(hwnd: HWND, idx: i32) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker;
+    if ptr.is_null() {
+        return;
+    }
+    let p = &mut *ptr;
+    if idx < 0 {
+        return;
+    }
+    if let Some((_, full)) = p.dirs.get(idx as usize).cloned() {
+        p.path = full;
+        picker_reload(hwnd);
+    }
+}
+
+unsafe fn picker_up(hwnd: HWND) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker;
+    if ptr.is_null() {
+        return;
+    }
+    let p = &mut *ptr;
+    let np = if p.mode == PickMode::Local {
+        local_parent(&p.path)
+    } else {
+        engine::parent_of(&p.path)
+    };
+    if np == p.path {
+        return;
+    }
+    p.path = np;
+    picker_reload(hwnd);
+}
+
+unsafe fn picker_confirm(hwnd: HWND) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker;
+    if ptr.is_null() {
+        return;
+    }
+    let p = &mut *ptr;
+    let app = &mut *p.app;
+    let picked = p.path.clone();
+    match p.mode {
+        PickMode::Local => {
+            if std::fs::create_dir_all(&picked).is_err() {
+                *app.tip.lock().unwrap() = format!("无法使用目录 {picked}");
+                InvalidateRect(app.hwnd, std::ptr::null(), 0);
+                return;
+            }
+            app.recv_dir = PathBuf::from(&picked);
+            {
+                let mut c = app.sh.cfg.lock().unwrap();
+                c.recv_dir = picked.clone();
+                c.save();
+            }
+            *app.tip.lock().unwrap() = format!("接收目录已改为 {picked}");
+        }
+        PickMode::Phone => {
+            {
+                let mut c = app.sh.cfg.lock().unwrap();
+                c.phone_dir = picked.clone();
+                c.save();
+            }
+            *app.sh.phone_dir.lock().unwrap() = picked.clone();
+            *app.tip.lock().unwrap() = format!("手机保存目录已改为 {picked}");
+        }
+    }
+    InvalidateRect(app.hwnd, std::ptr::null(), 0);
+    DestroyWindow(hwnd);
+}
+
+unsafe fn picker_paint(hwnd: HWND) {
+    let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(hwnd, &mut cr);
+    let w = cr.right;
+    fill(hdc, &cr, C_BG);
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Picker;
+    if ptr.is_null() {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    let p = &*ptr;
+
+    // 当前路径，最多两行
+    let lines = wrap_path(hdc, p.font_ui, &p.path, w - p.list_r.left * 2);
+    for (i, ln) in lines.iter().take(2).enumerate() {
+        let top = p.label_top + i as i32 * p.line_h;
+        let mut lr = RECT {
+            left: p.list_r.left,
+            top,
+            right: w - p.list_r.left,
+            bottom: top + p.line_h,
+        };
+        text(hdc, ln, &mut lr, p.font_ui, C_TEXT, DT_LEFT | DT_SINGLELINE);
+    }
+
+    let inner = RECT {
+        left: p.list_r.left + 1,
+        top: p.list_r.top + 1,
+        right: p.list_r.right - 1,
+        bottom: p.list_r.bottom - 1,
+    };
+    fill(hdc, &inner, C_PANEL);
+    frame(hdc, &p.list_r, C_LINE);
+
+    if p.loading {
+        let mut r = inner;
+        text(hdc, "读取中…", &mut r, p.font_ui, C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if !p.err.is_empty() {
+        let mut r = inner;
+        let msg = format!("读取失败：{}", p.err);
+        text(hdc, &msg, &mut r, p.font_ui, C_ERR, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if p.dirs.is_empty() {
+        let mut r = inner;
+        text(
+            hdc,
+            "没有子目录，可直接选当前目录",
+            &mut r,
+            p.font_ui,
+            C_DIM,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else {
+        let rows = picker_rows(p);
+        for i in 0..rows {
+            let idx = p.scroll as i32 + i;
+            if idx as usize >= p.dirs.len() {
+                break;
+            }
+            let top = p.list_r.top + 1 + i * p.row_h;
+            let row = RECT {
+                left: p.list_r.left + 1,
+                top,
+                right: p.list_r.right - 1,
+                bottom: top + p.row_h,
+            };
+            if idx == p.sel {
+                fill(hdc, &row, C_SEL);
+            } else if idx == p.hover {
+                fill(hdc, &row, C_ROW_HOT);
+            }
+            let mut tr = RECT {
+                left: row.left + 10,
+                top,
+                right: row.right - 12,
+                bottom: top + p.row_h,
+            };
+            text(
+                hdc,
+                &p.dirs[idx as usize].0,
+                &mut tr,
+                p.font_ui,
+                C_TEXT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        // 细滚动条，仅指示位置
+        if p.dirs.len() > rows as usize {
+            let track = RECT {
+                left: p.list_r.right - 6,
+                top: p.list_r.top + 2,
+                right: p.list_r.right - 3,
+                bottom: p.list_r.bottom - 2,
+            };
+            fill(hdc, &track, 0x00F0EFEF);
+            let th = (((rows as f32 / p.dirs.len() as f32) * (track.bottom - track.top) as f32) as i32).max(16);
+            let span = (track.bottom - track.top - th).max(0) as f32;
+            let max_scroll = (p.dirs.len() - rows as usize) as f32;
+            let off = if max_scroll > 0.0 {
+                (p.scroll as f32 / max_scroll) * span
+            } else {
+                0.0
+            } as i32;
+            let thumb = RECT {
+                left: track.left,
+                top: track.top + off,
+                right: track.right,
+                bottom: track.top + off + th,
+            };
+            fill(hdc, &thumb, 0x00BDB9B7);
+        }
+    }
+
+    let mut hint = RECT {
+        left: p.list_r.left,
+        top: p.list_r.bottom + p.row_h / 4,
+        right: p.list_r.right,
+        bottom: p.list_r.bottom + p.row_h / 4 + p.line_h,
+    };
+    text(
+        hdc,
+        "双击文件夹进入下一级",
+        &mut hint,
+        p.font_small,
+        C_DIM,
+        DT_LEFT | DT_SINGLELINE,
+    );
+
+    EndPaint(hwnd, &ps);
 }
 
 unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -842,118 +1231,165 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let cw = cr.right;
             let chh = cr.bottom;
 
-            p.label = CreateWindowExW(
-                0,
-                wide("STATIC").as_ptr(),
-                wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE,
-                sc(16),
-                sc(12),
-                cw - sc(32),
-                sc(20),
-                hwnd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            p.list = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
-                wide("LISTBOX").as_ptr(),
-                wide("").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
-                sc(16),
-                sc(40),
-                cw - sc(32),
-                chh - sc(40) - sc(64),
-                hwnd,
-                ID_LIST as usize as *mut core::ffi::c_void,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            let mk = |text: &str, id: i32, x: i32, w: i32| {
+            p.font_ui = make_font_raw(dpi, 14, FW_NORMAL as i32);
+            p.font_small = make_font_raw(dpi, 12, FW_NORMAL as i32);
+            p.row_h = sc(26);
+            p.label_top = sc(12);
+            p.line_h = sc(22);
+
+            let pad = sc(18);
+            p.list_r = RECT { left: pad, top: sc(66), right: cw - pad, bottom: chh - sc(96) };
+            let bh = sc(32);
+            let by = chh - sc(58);
+            p.btn_up = RECT { left: pad, top: by, right: pad + sc(84), bottom: by + bh };
+            p.btn_cancel = RECT { left: cw - pad - sc(84), top: by, right: cw - pad, bottom: by + bh };
+            p.btn_ok = RECT {
+                left: cw - pad - sc(84) - sc(10) - sc(112),
+                top: by,
+                right: cw - pad - sc(84) - sc(10),
+                bottom: by + bh,
+            };
+
+            let up = p.btn_up;
+            let ok = p.btn_ok;
+            let cancel = p.btn_cancel;
+            let mk = |text: &str, id: i32, r: &RECT| {
                 CreateWindowExW(
                     0,
                     wide("BUTTON").as_ptr(),
                     wide(text).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
-                    x,
-                    chh - sc(48),
-                    w,
-                    sc(32),
+                    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32 | WS_TABSTOP as u32,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
                     hwnd,
                     id as usize as *mut core::ffi::c_void,
                     std::ptr::null_mut(),
                     std::ptr::null(),
                 )
             };
-            mk("上一级", ID_UP, sc(16), sc(84));
-            mk("取消", ID_CANCEL, cw - sc(16) - sc(84), sc(84));
-            mk("选择此目录", ID_OK, cw - sc(16) - sc(84) - sc(10) - sc(112), sc(112));
-            let font = (0..1).map(|_| {
-                make_font_raw(dpi, 14, FW_NORMAL as i32)
-            }).next().unwrap_or(std::ptr::null_mut());
-            SendMessageW(p.label, WM_SETFONT, font as usize, 1);
-            SendMessageW(p.list, WM_SETFONT, font as usize, 1);
+            mk("上一级", ID_UP, &up);
+            mk("选择此目录", ID_OK, &ok);
+            mk("取消", ID_CANCEL, &cancel);
             0
         }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            picker_paint(hwnd);
+            0
+        }
+        WM_DRAWITEM => {
+            let item = &*(lp as *const DRAWITEMSTRUCT);
+            let font = if ptr.is_null() { std::ptr::null_mut() } else { (*ptr).font_ui };
+            draw_flat_button(item, font);
+            1
+        }
         WM_DIRS => {
-            if ptr.is_null() {
-                return 0;
-            }
             let r = Box::from_raw(wp as *mut Result<Vec<(String, String)>, String>);
-            let p = &mut *ptr;
-            match &*r {
-                Ok(dirs) => {
-                    p.dirs = dirs.clone();
-                    for (name, _) in dirs {
-                        let mut w = wide(name);
-                        SendMessageW(p.list, LB_ADDSTRING, 0, w.as_mut_ptr() as LPARAM);
-                    }
-                    if dirs.is_empty() {
-                        picker_set_label(p, &format!("{}（无子目录，可点“上一级”往上选）", p.path));
-                    }
-                }
-                Err(e) => picker_set_label(p, &format!("{}（读取失败: {e}）", p.path)),
-            }
+            picker_apply(hwnd, *r);
             0
         }
         WM_COMMAND => {
             let id = (wp & 0xffff) as i32;
-            let code = ((wp >> 16) & 0xffff) as u32;
+            if ptr.is_null() {
+                return 0;
+            }
+            match id {
+                ID_UP => picker_up(hwnd),
+                ID_OK => picker_confirm(hwnd),
+                ID_CANCEL => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_KEYDOWN => {
             if ptr.is_null() {
                 return 0;
             }
             let p = &mut *ptr;
-            match id {
-                ID_UP => {
-                    p.path = engine::parent_of(&p.path);
-                    picker_reload(hwnd);
-                }
-                ID_CANCEL => {
-                    DestroyWindow(hwnd);
-                }
-                ID_OK => {
-                    let app = &*p.app;
-                    {
-                        let mut c = app.sh.cfg.lock().unwrap();
-                        c.phone_dir = p.path.clone();
-                        c.save();
-                    }
-                    *app.sh.phone_dir.lock().unwrap() = p.path.clone();
-                    InvalidateRect(p.parent, std::ptr::null(), 0);
-                    DestroyWindow(hwnd);
-                }
-                ID_LIST if code == LBN_DBLCLK => {
-                    let sel = SendMessageW(p.list, LB_GETCURSEL, 0, 0);
-                    if sel >= 0 {
-                        if let Some((_, full)) = p.dirs.get(sel as usize).cloned() {
-                            p.path = full;
-                            picker_reload(hwnd);
-                        }
-                    }
-                }
-                _ => {}
+            let vk = wp as u32;
+            if vk == VK_ESCAPE as u32 {
+                DestroyWindow(hwnd);
+                return 0;
             }
+            if vk == VK_RETURN as u32 {
+                picker_confirm(hwnd);
+                return 0;
+            }
+            if vk == VK_UP as u32 {
+                if p.sel > 0 {
+                    p.sel -= 1;
+                } else if p.sel < 0 && !p.dirs.is_empty() {
+                    p.sel = 0;
+                }
+                picker_scroll_into_view(p);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            } else if vk == VK_DOWN as u32 {
+                if (p.sel as usize + 1) < p.dirs.len() {
+                    p.sel += 1;
+                }
+                picker_scroll_into_view(p);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if ptr.is_null() {
+                return 0;
+            }
+            let p = &mut *ptr;
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let idx = picker_row_at(p, x, y);
+            if idx != p.hover {
+                p.hover = idx;
+                InvalidateRect(hwnd, &p.list_r as *const RECT, 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if ptr.is_null() {
+                return 0;
+            }
+            let p = &mut *ptr;
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let idx = picker_row_at(p, x, y);
+            if idx >= 0 {
+                p.sel = idx;
+                InvalidateRect(hwnd, &p.list_r as *const RECT, 0);
+            }
+            SetFocus(hwnd);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            if ptr.is_null() {
+                return 0;
+            }
+            let p = &mut *ptr;
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let idx = picker_row_at(p, x, y);
+            if idx >= 0 {
+                picker_enter(hwnd, idx);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            if ptr.is_null() {
+                return 0;
+            }
+            let p = &mut *ptr;
+            let delta = ((wp >> 16) & 0xffff) as i16 as i32;
+            let step = (delta / 120) * 3;
+            let rows = picker_rows(p) as usize;
+            let max = p.dirs.len().saturating_sub(rows);
+            let want = p.scroll as i32 - step;
+            p.scroll = want.clamp(0, max as i32) as usize;
+            InvalidateRect(hwnd, &p.list_r as *const RECT, 0);
             0
         }
         WM_CLOSE => {
@@ -962,14 +1398,96 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_DESTROY => {
             if !ptr.is_null() {
-                
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
+                let p = Box::from_raw(ptr);
+                DeleteObject(p.font_ui as HGDIOBJ);
+                DeleteObject(p.font_small as HGDIOBJ);
             }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+unsafe fn open_picker(app_ptr: *mut App, mode: PickMode) {
+    let app = &*app_ptr;
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let cls = wide("VdropPick");
+    let mut wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        lpfnWndProc: Some(picker_proc),
+        hInstance: hinst,
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: std::ptr::null_mut(),
+        lpszClassName: cls.as_ptr(),
+        ..std::mem::zeroed()
+    };
+    RegisterClassW(&mut wc);
+
+    let dpi = GetDpiForWindow(app.hwnd);
+    let sc = |v: i32| (v as f32 * (if dpi == 0 { 96 } else { dpi }) as f32 / 96.0).round() as i32;
+    let start = if mode == PickMode::Phone {
+        app.sh.cfg.lock().unwrap().phone_dir.clone()
+    } else {
+        app.recv_dir.display().to_string()
+    };
+    let boxed = Box::new(Picker {
+        app: app_ptr,
+        mode,
+        path: start,
+        dirs: Vec::new(),
+        loading: true,
+        err: String::new(),
+        scroll: 0,
+        hover: -1,
+        sel: -1,
+        font_ui: std::ptr::null_mut(),
+        font_small: std::ptr::null_mut(),
+        list_r: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        btn_up: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        btn_ok: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        btn_cancel: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        row_h: 0,
+        label_top: 0,
+        line_h: 0,
+    });
+    let p = Box::into_raw(boxed);
+    // 客户区 520x460（逻辑）→ 按 DPI 换算整窗尺寸，并居中于主窗口
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    let mut wr = RECT { left: 0, top: 0, right: sc(520), bottom: sc(460) };
+    AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_DLGMODALFRAME, if dpi == 0 { 96 } else { dpi });
+    let ww = wr.right - wr.left;
+    let wh = wr.bottom - wr.top;
+    let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetWindowRect(app.hwnd, &mut pr);
+    let px = pr.left + ((pr.right - pr.left) - ww) / 2;
+    let py = pr.top + ((pr.bottom - pr.top) - wh) / 2;
+    let title = if mode == PickMode::Phone {
+        "选择手机保存目录"
+    } else {
+        "选择电脑接收目录"
+    };
+    let hwnd = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        cls.as_ptr(),
+        wide(title).as_ptr(),
+        style,
+        px,
+        py,
+        ww,
+        wh,
+        app.hwnd,
+        std::ptr::null_mut(),
+        hinst,
+        p as *const core::ffi::c_void,
+    );
+    if hwnd.is_null() {
+        drop(Box::from_raw(p));
+        return;
+    }
+
+    picker_reload(hwnd);
+    SetForegroundWindow(hwnd);
 }
 
 unsafe fn make_font_raw(dpi: u32, size: i32, weight: i32) -> HFONT {
@@ -991,96 +1509,6 @@ unsafe fn make_font_raw(dpi: u32, size: i32, weight: i32) -> HFONT {
         DEFAULT_PITCH as u32,
         name.as_ptr(),
     )
-}
-
-unsafe fn choose_recv_dir(app_ptr: *mut App) {
-    let app = &mut *app_ptr;
-    let title = wide("选择电脑接收目录");
-    let mut bi: BROWSEINFOW = std::mem::zeroed();
-    bi.hwndOwner = app.hwnd;
-    bi.lpszTitle = title.as_ptr();
-    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    let pidl = SHBrowseForFolderW(&bi);
-    if pidl.is_null() {
-        return;
-    }
-    let mut buf = [0u16; 1024];
-    if SHGetPathFromIDListW(pidl as *const windows_sys::Win32::UI::Shell::Common::ITEMIDLIST, buf.as_mut_ptr()) != 0 {
-        let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-        let picked = String::from_utf16_lossy(&buf[..n]);
-        if !picked.is_empty() {
-            app.recv_dir = PathBuf::from(&picked);
-            let _ = std::fs::create_dir_all(&app.recv_dir);
-            {
-                let mut c = app.sh.cfg.lock().unwrap();
-                c.recv_dir = picked.clone();
-                c.save();
-            }
-            *app.tip.lock().unwrap() = format!("接收目录已改为 {picked}");
-            InvalidateRect(app.hwnd, std::ptr::null(), 0);
-        }
-    }
-    CoTaskMemFree(pidl as *const core::ffi::c_void);
-}
-
-unsafe fn open_picker(app_ptr: *mut App) {
-    let app = &*app_ptr;
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let cls = wide("VdropPick");
-    let mut wc = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(picker_proc),
-        hInstance: hinst,
-        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-        hbrBackground: (COLOR_WINDOW + 1) as isize as *mut core::ffi::c_void,
-        lpszClassName: cls.as_ptr(),
-        ..std::mem::zeroed()
-    };
-    RegisterClassW(&mut wc);
-
-    let dpi = GetDpiForWindow(app.hwnd);
-    let sc = |v: i32| (v as f32 * (if dpi == 0 { 96 } else { dpi }) as f32 / 96.0).round() as i32;
-    let start = app.sh.cfg.lock().unwrap().phone_dir.clone();
-    let boxed = Box::new(Picker {
-        parent: app.hwnd,
-        app: app_ptr,
-        path: start,
-        list: std::ptr::null_mut(),
-        label: std::ptr::null_mut(),
-        dirs: Vec::new(),
-    });
-    let p = Box::into_raw(boxed);
-    // 客户区 520x430（逻辑）→ 按 DPI 换算整窗尺寸，并居中于主窗口
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
-    let mut wr = RECT { left: 0, top: 0, right: sc(520), bottom: sc(430) };
-    AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_DLGMODALFRAME, if dpi == 0 { 96 } else { dpi });
-    let ww = wr.right - wr.left;
-    let wh = wr.bottom - wr.top;
-    let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    GetWindowRect(app.hwnd, &mut pr);
-    let px = pr.left + ((pr.right - pr.left) - ww) / 2;
-    let py = pr.top + ((pr.bottom - pr.top) - wh) / 2;
-    let hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        cls.as_ptr(),
-        wide("选择手机保存目录").as_ptr(),
-        style,
-        px,
-        py,
-        ww,
-        wh,
-        app.hwnd,
-        std::ptr::null_mut(),
-        hinst,
-        p as *const core::ffi::c_void,
-    );
-    if hwnd.is_null() {
-        drop(Box::from_raw(p));
-        return;
-    }
-
-    picker_reload(hwnd);
-    SetForegroundWindow(hwnd);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1267,8 +1695,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     .map(|(i, _)| *i)
                     .next();
                 match picked {
-                    Some(2) => open_picker(app_ptr),
-                    Some(1) => choose_recv_dir(app_ptr),
+                    Some(2) => open_picker(app_ptr, PickMode::Phone),
+                    Some(1) => open_picker(app_ptr, PickMode::Local),
                     Some(0) => open_name_dialog(app_ptr),
                     _ => {}
                 }
@@ -1456,6 +1884,7 @@ fn main() {
         }
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+
 
         if !files.is_empty() {
             let joined = files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
