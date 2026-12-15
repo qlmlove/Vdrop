@@ -47,20 +47,26 @@ pub struct Shared {
     /// 用户点了“断开连接”，保活线程看到就主动关闭 WS
     pub want_drop: AtomicBool,
     pub stop: AtomicBool,
+    /// 免扫码重连时待尝试的地址（手机换 IP 后由局域网扫描填进来）
+    pub resume_q: Mutex<Vec<String>>,
+    /// 这一轮重连是否已经扫过局域网，避免每次失败都扫
+    pub swept: AtomicBool,
 }
 
 impl Shared {
     pub fn new() -> Arc<Self> {
         let cfg = Config::load();
         let phone_dir = cfg.phone_dir.clone();
+        // 上次连上过的设备：启动直接用旧地址 + 旧 token 试一次，连上就不用扫码
+        let (last_ip, last_token) = (cfg.last_ip.clone(), cfg.last_token.clone());
         Arc::new(Self {
             st: Mutex::new(State {
                 phase: 0,
                 msg: "未连接".into(),
                 qr: None,
             }),
-            token: Mutex::new(String::new()),
-            ip: Mutex::new(String::new()),
+            token: Mutex::new(last_token),
+            ip: Mutex::new(last_ip),
             phone_dir: Mutex::new(phone_dir),
             phone_name: Mutex::new(String::new()),
             phone_user: Mutex::new(String::new()),
@@ -71,7 +77,53 @@ impl Shared {
             want_pair: AtomicBool::new(false),
             want_drop: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            resume_q: Mutex::new(Vec::new()),
+            swept: AtomicBool::new(false),
         })
+    }
+
+    /// 上次的设备还在配置里，就把它拿来先连（返回设备名/IP 供界面提示）
+    pub fn resume(&self) -> Option<String> {
+        let (ip, token, name) = {
+            let c = self.cfg.lock().unwrap();
+            (c.last_ip.clone(), c.last_token.clone(), c.last_name.clone())
+        };
+        if token.trim().is_empty() || ip.trim().is_empty() {
+            return None;
+        }
+        *self.ip.lock().unwrap() = ip.clone();
+        *self.token.lock().unwrap() = token;
+        self.resume_q.lock().unwrap().clear();
+        self.swept.store(false, Ordering::Relaxed);
+        Some(if name.is_empty() { ip } else { name })
+    }
+
+    /// 用户主动断开：忘掉上次的设备，下次老老实实扫码
+    pub fn forget(&self) {
+        let mut c = self.cfg.lock().unwrap();
+        if !c.last_token.is_empty() || !c.last_ip.is_empty() {
+            c.last_ip.clear();
+            c.last_token.clear();
+            c.last_name.clear();
+            c.save();
+        }
+        self.resume_q.lock().unwrap().clear();
+    }
+
+    /// 连上以后把它记进配置，下次启动免扫码
+    pub fn remember(&self, ip: &str) {
+        let token = self.token.lock().map(|t| t.clone()).unwrap_or_default();
+        let pname = self.phone_name.lock().map(|s| s.clone()).unwrap_or_default();
+        if token.is_empty() {
+            return;
+        }
+        let mut c = self.cfg.lock().unwrap();
+        if c.last_ip != ip || c.last_token != token || c.last_name != pname {
+            c.last_ip = ip.to_string();
+            c.last_token = token;
+            c.last_name = pname;
+            c.save();
+        }
     }
 
     pub fn set_state(&self, phase: u8, msg: &str) {
@@ -839,6 +891,46 @@ fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
     format!("SHADOW_LIKE:{body}")
 }
 
+/// 本机所在网段的前三段，例如 192.168.1
+fn lan_prefix() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // 不会真的发包，只是让系统选一条出口路由，从而拿到本机内网地址
+    s.connect("223.5.5.5:80").ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            Some(format!("{}.{}.{}", o[0], o[1], o[2]))
+        }
+        _ => None,
+    }
+}
+
+/// 扫一遍本网段，找出开着 10380 的地址（手机换了 IP 时靠这个找回来）
+fn sweep_phone(skip: &str) -> Vec<String> {
+    let Some(prefix) = lan_prefix() else { return Vec::new() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    for h in 1..255u32 {
+        let ip = format!("{prefix}.{h}");
+        if ip == skip {
+            continue;
+        }
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(addr) = format!("{ip}:10380").parse::<std::net::SocketAddr>() {
+                if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(260)).is_ok() {
+                    let _ = tx.send(ip);
+                }
+            }
+        });
+    }
+    drop(tx);
+    let mut out = Vec::new();
+    while let Ok(ip) = rx.recv_timeout(Duration::from_millis(1200)) {
+        out.push(ip);
+    }
+    out
+}
+
 pub fn spawn(sh: Arc<Shared>) {
     std::thread::spawn(move || {
         while !sh.stop.load(Ordering::Relaxed) {
@@ -856,6 +948,8 @@ pub fn spawn(sh: Arc<Shared>) {
                 Ok(io) => {
                     log("[ws] 握手成功，开始保活");
                     sh.set_state(2, &format!("已连接 {ip}"));
+                    sh.remember(&ip);
+                    sh.resume_q.lock().unwrap().clear();
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
                     if let Ok(mut q) = sh.outbox.lock() {
                         q.push(shadow_like(&sh, &ip));
@@ -865,6 +959,7 @@ pub fn spawn(sh: Arc<Shared>) {
                     // 用户主动点了“断开连接”：不复用旧会话，直接回扫码界面
                     if sh.want_drop.swap(false, Ordering::Relaxed) {
                         log("[ws] 用户主动断开，重新出码");
+                        sh.forget();
                         *sh.ip.lock().unwrap() = String::new();
                         *sh.token.lock().unwrap() = String::new();
                         sh.set_state(1, "已断开，正在重新出码…");
@@ -914,9 +1009,30 @@ pub fn spawn(sh: Arc<Shared>) {
                             }
                         }
                     }
-                    // 手机没开 10380（会话已结束），静默等待用户扫码
-                    sh.set_state(0, "未连接，点“扫码连接”开始");
-                    std::thread::sleep(Duration::from_secs(2));
+                    // 免扫码重连：手机会换 IP，先扫一遍局域网找开着 10380 的地址
+                    let mut next = None;
+                    if !token.is_empty() {
+                        if !sh.swept.swap(true, Ordering::Relaxed) {
+                            let hosts = sweep_phone(&ip);
+                            log(&format!("[ws] 局域网扫到 {} 个开着 10380 的地址", hosts.len()));
+                            sh.resume_q.lock().unwrap().extend(hosts);
+                        }
+                        let mut q = sh.resume_q.lock().unwrap();
+                        if !q.is_empty() {
+                            next = Some(q.remove(0));
+                        }
+                    }
+                    if let Some(nip) = next {
+                        log(&format!("[ws] 换个地址再试: {nip}"));
+                        *sh.ip.lock().unwrap() = nip;
+                        sh.set_state(1, "正在找上次的手机…");
+                        continue;
+                    }
+                    // 实在找不到：回扫码界面，重新出一张码
+                    sh.set_state(0, "未连接，扫码或点“重连上次的设备”");
+                    if !sh.want_pair.swap(true, Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
                 }
             }
         }
@@ -960,6 +1076,10 @@ pub struct Config {
     /// 手机端卡片上可能用来拼名字的账号信息（非登录态，仅展示用）
     pub account_open_id: String,
     pub account_name: String,
+    /// 上次成功连上的手机：地址、会话 token、设备名，用于免扫码重连
+    pub last_ip: String,
+    pub last_token: String,
+    pub last_name: String,
 }
 
 pub fn data_dir() -> std::path::PathBuf {
@@ -1110,6 +1230,9 @@ impl Config {
             recv_dir: String::new(),
             account_open_id: String::new(),
             account_name: String::new(),
+            last_ip: String::new(),
+            last_token: String::new(),
+            last_name: String::new(),
         };
         let mut need_save = false;
         if let Ok(s) = std::fs::read_to_string(data_dir().join("config.json")) {
@@ -1149,6 +1272,15 @@ impl Config {
                 if let Some(x) = v.get("accountName").and_then(|x| x.as_str()) {
                     c.account_name = x.to_string();
                 }
+                if let Some(x) = v.get("lastIp").and_then(|x| x.as_str()) {
+                    c.last_ip = x.to_string();
+                }
+                if let Some(x) = v.get("lastToken").and_then(|x| x.as_str()) {
+                    c.last_token = x.to_string();
+                }
+                if let Some(x) = v.get("lastName").and_then(|x| x.as_str()) {
+                    c.last_name = x.to_string();
+                }
             }
         }
         if c.device.is_empty() {
@@ -1182,6 +1314,9 @@ impl Config {
             "recvDir": self.recv_dir,
             "accountOpenId": self.account_open_id,
             "accountName": self.account_name,
+            "lastIp": self.last_ip,
+            "lastToken": self.last_token,
+            "lastName": self.last_name,
         });
         let _ = std::fs::write(
             data_dir().join("config.json"),

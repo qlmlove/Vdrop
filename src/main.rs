@@ -71,6 +71,7 @@ const H_CHG1: u8 = 9;
 const H_CHG2: u8 = 10;
 const H_QR: u8 = 11;
 const H_DISC: u8 = 12;
+const H_RESUME: u8 = 13;
 
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -100,6 +101,7 @@ struct Hits {
     primary: Rect,
     ghost: Rect,
     qr: Rect,
+    resume: Rect,
     chg: [Rect; 3],
     name_value: Rect,
 }
@@ -132,6 +134,9 @@ impl Hits {
         }
         if self.qr.has(x, y) {
             return H_QR;
+        }
+        if self.resume.has(x, y) {
+            return H_RESUME;
         }
         for (i, r) in self.chg.iter().enumerate() {
             if r.has(x, y) {
@@ -293,8 +298,11 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         false,
     );
     let ip = app.sh.ip.lock().unwrap().clone();
+    let has_qr = app.sh.st.lock().map(|g| g.qr.is_some()).unwrap_or(false);
     let sub = if connected && !ip.is_empty() {
         ip
+    } else if has_qr {
+        "等待手机扫码".to_string()
     } else if phase == 1 {
         "正在连接…".to_string()
     } else {
@@ -348,7 +356,16 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     hits.nav_s = Rect::new(8.0, nav_y + 38.0, 164.0, 34.0);
     nav(c, hits.nav_t, "传输", page == 0, hover == H_NAV_T, 0);
     nav(c, hits.nav_s, "设置", page == 1, hover == H_NAV_S, 1);
-    c.left("vdrop 0.1.2 · x64", 22.0, LOG_H - 32.0, 150.0, 16.0, 10.0, false, C_MUTE);
+    c.left(
+        &format!("vdrop {} · x64", env!("CARGO_PKG_VERSION")),
+        22.0,
+        LOG_H - 32.0,
+        150.0,
+        16.0,
+        10.0,
+        false,
+        C_MUTE,
+    );
 
     // 内容区
     c.fill(SIDE_W, TITLE_H, LOG_W - SIDE_W, LOG_H - TITLE_H, C_CONTENT);
@@ -428,16 +445,16 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             }
         } else {
             // 扫码卡
-            let qcard = Rect::new(SIDE_W + (LOG_W - SIDE_W - 280.0) / 2.0, body_y - 4.0, 280.0, 330.0);
+            let qcard = Rect::new(SIDE_W + (LOG_W - SIDE_W - 280.0) / 2.0, body_y - 12.0, 280.0, 318.0);
             c.round(qcard.x, qcard.y, qcard.w, qcard.h, 12.0, C_WHITE);
             c.round_line(qcard.x + 0.5, qcard.y + 0.5, qcard.w - 1.0, qcard.h - 1.0, 12.0, C_LINE, 1.0);
             let qr = {
                 let g = app.sh.st.lock().unwrap();
                 g.qr.as_ref().map(|q| (q.n, q.cells.clone()))
             };
-            let side = 188.0;
+            let side = 180.0;
             let ox = qcard.x + (qcard.w - side) / 2.0;
-            let oy = qcard.y + 22.0;
+            let oy = qcard.y + 18.0;
             if let Some((n, cells)) = qr {
                 if n > 0 {
                     let cell = side / n as f32;
@@ -463,15 +480,15 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 false,
                 C_DIM,
             );
-            hits.qr = Rect::new(qcard.x + 70.0, oy + side + 42.0, 140.0, 32.0);
+            hits.qr = Rect::new(qcard.x + 70.0, oy + side + 38.0, 140.0, 30.0);
             btn_ghost(c, hits.qr, if phase == 1 { "重新出码" } else { "扫码连接" }, hover == H_QR, true);
 
             c.text(
                 "手机与电脑需在同一 Wi-Fi 下，手机端 vivo 办公套件保持运行。",
                 cx,
-                qcard.y + qcard.h + 16.0,
+                qcard.y + qcard.h + 12.0,
                 cw,
-                36.0,
+                18.0,
                 10.5,
                 false,
                 C_MUTE,
@@ -480,6 +497,33 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 true,
                 false,
             );
+
+            // 有上次连过的设备就给出免扫码入口
+            let (l_ip, l_name, l_tok) = {
+                let cfg = app.sh.cfg.lock().unwrap();
+                (cfg.last_ip.clone(), cfg.last_name.clone(), cfg.last_token.clone())
+            };
+            if !l_tok.is_empty() {
+                let label = if l_name.is_empty() {
+                    l_ip.clone()
+                } else if l_ip.is_empty() {
+                    l_name.clone()
+                } else {
+                    format!("{l_name} · {l_ip}")
+                };
+                c.center(
+                    &format!("上次连接：{label}"),
+                    cx,
+                    qcard.y + qcard.h + 34.0,
+                    cw,
+                    16.0,
+                    10.0,
+                    false,
+                    C_MUTE,
+                );
+                hits.resume = Rect::new(LOG_W / 2.0 - 92.0, qcard.y + qcard.h + 54.0, 184.0, 32.0);
+                btn_ghost(c, hits.resume, "重连上次的设备", hover == H_RESUME, true);
+            }
         }
     } else {
         // 设置页
@@ -1018,7 +1062,7 @@ unsafe fn picker_reload(hwnd: HWND) {
     }
 }
 
-fn picker_rows(p: &Picker) -> i32 {
+fn picker_rows(_p: &Picker) -> i32 {
     let l = pl();
     let inner = l.list.h - 2.0;
     (inner / l.row_h).floor().max(1.0) as i32
@@ -1573,12 +1617,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             add_tray(hwnd);
             DragAcceptFiles(hwnd, 1);
             SetTimer(hwnd, 1, 400, None);
+            let resumed = app.sh.resume();
+            if let Some(ref name) = resumed {
+                // 上次连过的设备：启动直接静默连回去，连不上再出码
+                app.sh.set_state(1, &format!("正在连接 {name}…"));
+            }
             engine::spawn(Arc::clone(&app.sh));
-            let sh2 = Arc::clone(&app.sh);
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                sh2.want_pair.store(true, Ordering::Relaxed);
-            });
+            if resumed.is_none() {
+                let sh2 = Arc::clone(&app.sh);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    sh2.want_pair.store(true, Ordering::Relaxed);
+                });
+            }
             0
         }
         WM_DPICHANGED => {
@@ -1671,13 +1722,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let app = &mut *app_ptr;
-            {
-                let sc = app.dpi as f32 / 96.0;
-                let hx = (lp & 0xffff) as i16 as i32 as f32 / sc;
-                let hy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / sc;
-                let hh = *app.hit.lock().unwrap();
-                let _ = std::fs::write("vdrop_ui.log", format!("click dip=({hx},{hy}) id={} dpi={}\\n", hh.id(hx, hy), app.dpi));
-            }
             if !app.edit.lock().unwrap().is_null() {
                 stop_edit(app, true);
             }
@@ -1722,6 +1766,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         g.msg = "正在申请二维码…".into();
                     }
                     app.sh.want_pair.store(true, Ordering::Relaxed);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_RESUME => {
+                    if let Some(name) = app.sh.resume() {
+                        app.sh.set_state(1, &format!("正在连接 {name}…"));
+                    } else {
+                        app.sh.set_state(0, "没有可重连的设备，扫码连接");
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_CHG0 => start_name_edit(app),
