@@ -733,7 +733,9 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         // 浏览器链接接力已经在跑，其余四项还是空的
         let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
         let brower_on = conn && app.sh.relay_brower.load(std::sync::atomic::Ordering::Relaxed);
+        let clip_on = conn && app.sh.relay_clip.load(std::sync::atomic::Ordering::Relaxed);
         let last_link = app.sh.last_link.lock().map(|s| s.clone()).unwrap_or_default();
+        let last_clip = app.sh.last_clip.lock().map(|s| s.clone()).unwrap_or_default();
         for (i, (glyph, name, desc)) in items.iter().enumerate() {
             let y = list.y + i as f32 * row_h;
             if i > 0 {
@@ -743,9 +745,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.round(badge.x, badge.y, badge.w, badge.h, 8.0, C_SOFT);
             c.center(glyph, badge.x, badge.y, badge.w, badge.h, 12.0, true, C_MUTE);
             c.left(name, list.x + 56.0, y + 9.0, list.w - 160.0, 18.0, 12.0, true, C_TEXT);
-            let on = i == 3 && brower_on;
+            let on = (i == 3 && brower_on) || (i == 0 && clip_on);
             let line = if i == 3 && !last_link.is_empty() {
                 let t: String = last_link.chars().take(44).collect();
+                format!("最近：{t}")
+            } else if i == 0 && !last_clip.is_empty() {
+                let t: String = last_clip.chars().take(40).collect();
                 format!("最近：{t}")
             } else {
                 desc.to_string()

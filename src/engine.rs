@@ -57,6 +57,10 @@ pub struct Shared {
     pub last_link: Mutex<String>,
     /// 这一轮的会话是免扫码直连拿来的（手机侧对应 WLAN），否则是扫码（SCAN）
     pub pair_mode: AtomicBool,
+    /// 手机分享过来的纯文字已经进过电脑剪贴板
+    pub relay_clip: AtomicBool,
+    /// 最近一次接过来的文字（夹到 80 字，给界面显示）
+    pub last_clip: Mutex<String>,
 }
 
 impl Shared {
@@ -89,6 +93,8 @@ impl Shared {
             relay_brower: AtomicBool::new(false),
             last_link: Mutex::new(String::new()),
             pair_mode: AtomicBool::new(false),
+            relay_clip: AtomicBool::new(false),
+            last_clip: Mutex::new(String::new()),
         })
     }
 
@@ -1814,6 +1820,15 @@ fn pull_inner(sh: &Arc<Shared>, items: &[Incoming], id: &str) -> Result<String, 
             n += 1;
         }
         std::fs::write(&target, data).map_err(|e| format!("写 {} 失败: {e}", target.display()))?;
+        // 手机「分享」一段文字过来时就是一个 txt，别当文件处理
+        if let Some(t) = relay_text(&fname, data) {
+            let is_link = as_link(&t).is_some();
+            // 只有链接、或者名字就是手机那边「文本分享」的产物，才按接力内容处理，
+            // 免得用户真传了个 txt 文档被莫名塞进剪贴板
+            if is_link || fname.contains("文本分享") {
+                handle_relay_text(sh, &t);
+            }
+        }
         saved += 1;
     }
     let bytes: usize = files.iter().map(|f| f.1.len()).sum();
@@ -1822,6 +1837,90 @@ fn pull_inner(sh: &Arc<Shared>, items: &[Incoming], id: &str) -> Result<String, 
         saved.max(1),
         human_size(bytes as u64)
     ))
+}
+
+/// 手机上「分享 → 办公助手」一段文字（比如浏览器里的链接）时，落过来的是个 txt，
+/// 里面只有那段文字。这种不是真的文件，按接力内容处理。
+fn relay_text(name: &str, data: &[u8]) -> Option<String> {
+    if data.len() > 256 * 1024 {
+        return None;
+    }
+    if !name.to_ascii_lowercase().ends_with(".txt") {
+        return None;
+    }
+    let s = String::from_utf8_lossy(data).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// 整段就是一个网页链接（中间没有空白）
+fn as_link(text: &str) -> Option<String> {
+    if text.len() > 4096 || text.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    if text.starts_with("http://") || text.starts_with("https://") {
+        Some(text.to_string())
+    } else {
+        None
+    }
+}
+
+/// 把文字放进 Windows 剪贴板（CF_UNICODETEXT）
+fn set_clipboard(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let p = GlobalLock(h) as *mut u16;
+        if p.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+        GlobalUnlock(h);
+        let ok = !SetClipboardData(CF_UNICODETEXT as u32, h).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+/// 分享过来的文字：是链接就直接开，是普通文字就丢进剪贴板
+fn handle_relay_text(sh: &Arc<Shared>, text: &str) -> bool {
+    if let Some(url) = as_link(text) {
+        log(&format!("[relay] 分享过来的链接 {url}"));
+        if open_url(&url) {
+            *sh.last_link.lock().unwrap() = url;
+            sh.relay_brower.store(true, Ordering::Relaxed);
+            *sh.notice.lock().unwrap() = Some(("已打开手机分享过来的链接".into(), 1));
+            return true;
+        }
+        return false;
+    }
+    if set_clipboard(text) {
+        log(&format!("[relay] 文字已进剪贴板，{} 字", text.chars().count()));
+        let brief: String = text.chars().take(80).collect();
+        *sh.last_clip.lock().unwrap() = brief;
+        sh.relay_clip.store(true, Ordering::Relaxed);
+        *sh.notice.lock().unwrap() = Some(("手机分享的文字已放进电脑剪贴板".into(), 1));
+        return true;
+    }
+    false
 }
 
 /// 收到手机分享就开个线程去拉
