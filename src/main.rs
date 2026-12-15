@@ -254,11 +254,18 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
 
     c.fill(0.0, 0.0, LOG_W, LOG_H, C_WHITE);
 
-    // 标题区
+    // 左侧栏：从顶上一直到最下，牌子 + 设备卡 + 导航 + 版本号，整条连在一起
+    c.fill(0.0, 0.0, SIDE_W, LOG_H, C_SIDE);
+    c.fill(SIDE_W - 1.0, 0.0, 1.0, LOG_H, C_LINE);
     c.round(18.0, 13.0, 18.0, 18.0, 5.0, C_ACCENT);
     c.center("V", 18.0, 13.0, 18.0, 18.0, 10.5, true, C_WHITE);
-    c.left("Vdrop", 44.0, 0.0, 200.0, TITLE_H, 13.5, true, C_TEXT);
-    c.fill(0.0, TITLE_H - 1.0, LOG_W, 1.0, C_LINE);
+    c.left("Vdrop", 44.0, 0.0, 130.0, TITLE_H, 13.5, true, C_TEXT);
+    c.fill(12.0, TITLE_H - 1.0, SIDE_W - 24.0, 1.0, C_LINE);
+
+    // 右侧第一行：区域名 + 窗口按钮
+    let section = if page == 1 { "设置" } else { "传输" };
+    c.left(section, SIDE_W + 20.0, 0.0, 260.0, TITLE_H, 12.0, false, C_MUTE);
+    c.fill(SIDE_W, TITLE_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
 
     // 右上角窗口按钮
     hits.min = Rect::new(LOG_W - 92.0, 0.0, 46.0, TITLE_H);
@@ -275,10 +282,6 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let col = if hover == H_CLOSE { C_WHITE } else { C_DIM };
     c.line(xc - 5.0, yc - 5.0, xc + 5.0, yc + 5.0, col, 1.3);
     c.line(xc + 5.0, yc - 5.0, xc - 5.0, yc + 5.0, col, 1.3);
-
-    // 左侧栏
-    c.fill(0.0, TITLE_H, SIDE_W, LOG_H - TITLE_H, C_SIDE);
-    c.fill(SIDE_W - 1.0, TITLE_H, 1.0, LOG_H - TITLE_H, C_LINE);
 
     // 设备卡：名称按宽度自动换行，卡片高度随行数增长
     let dev = app.sh.phone_name.lock().unwrap().clone();
@@ -392,7 +395,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let cx = SIDE_W + 20.0;
     let cw = LOG_W - SIDE_W - 40.0;
     let title = if page != 0 {
-        "设置"
+        "连接与目录"
     } else if connected {
         "发送文件"
     } else {
@@ -485,25 +488,25 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             let acct = app.sh.phone_user.lock().map(|s| s.clone()).unwrap_or_default();
             let area_top = body_y;
             let area_bottom = FOOT_Y - 16.0;
-            let area_h = area_bottom - area_top;
             let two = !last_ip.is_empty();
-            // 主区分左右两栏：左栏扫码，右栏上次连接，中间一条竖线
-            let left_w = if two { 258.0f32 } else { cw };
-            let rx = cx + left_w + 22.0;
-            let rw = cw - left_w - 22.0;
-            if two {
-                c.fill(cx + left_w, area_top, 1.0, area_h, C_LINE);
-            }
+            let card_h = 306.0f32;
+            let card_w = if two { 242.0f32 } else { 260.0f32 };
+            let total_w = if two { card_w * 2.0 + 16.0 } else { card_w };
+            let top = area_top + ((area_bottom - area_top - card_h) / 2.0).max(0.0);
+            let qcard = Rect::new(cx + (cw - total_w) / 2.0, top, card_w, card_h);
+            let rcard = Rect::new(qcard.x + card_w + 16.0, top, card_w, card_h);
+            let btn_y = top + card_h - 22.0 - 36.0;
 
-            // 左栏：二维码（或占位）+ 说明 + 按钮，整块在栏内居中
-            let side = if two { 180.0f32 } else { 200.0f32 };
-            let qx = cx + (left_w - side) / 2.0;
-            let block_h = side + 96.0;
-            let qy = area_top + ((area_h - block_h) / 2.0).max(0.0);
+            // 左卡：二维码
+            c.round(qcard.x, qcard.y, qcard.w, qcard.h, 12.0, C_WHITE);
+            c.round_line(qcard.x + 0.5, qcard.y + 0.5, qcard.w - 1.0, qcard.h - 1.0, 12.0, C_LINE, 1.0);
+            let side = 168.0f32;
+            let qx = qcard.x + (qcard.w - side) / 2.0;
+            let qy = qcard.y + 24.0;
             if let Some((n, cells)) = qr {
                 if n > 0 {
                     let cell = side / n as f32;
-                    c.fill(qx - 8.0, qy - 8.0, side + 16.0, side + 16.0, C_WHITE);
+                    c.fill(qx - 6.0, qy - 6.0, side + 12.0, side + 12.0, C_WHITE);
                     for y in 0..n {
                         for x in 0..n {
                             if cells[y * n + x] {
@@ -514,10 +517,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
                 c.text(
                     "用手机相机或「扫一扫」扫描二维码",
-                    cx,
-                    qy + side + 12.0,
-                    left_w,
-                    36.0,
+                    qcard.x + 14.0,
+                    qy + side + 14.0,
+                    qcard.w - 28.0,
+                    32.0,
                     10.5,
                     false,
                     C_DIM,
@@ -526,17 +529,17 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     true,
                     false,
                 );
-                hits.qr = Rect::new(cx + (left_w - 150.0) / 2.0, qy + side + 56.0, 150.0, 32.0);
+                hits.qr = Rect::new(qcard.x + (qcard.w - 150.0) / 2.0, btn_y, 150.0, 36.0);
                 btn_ghost(c, hits.qr, if phase == 1 { "重新出码" } else { "扫码连接" }, hover == H_QR, true);
             } else {
                 c.round(qx, qy, side, side, 10.0, C_SOFT);
                 c.center("二维码", qx, qy + side / 2.0 - 10.0, side, 20.0, 11.0, false, C_DIM);
                 c.text(
-                    if two { "用手机扫码连接，或直接在右边连上次的设备" } else { "点下面的按钮生成二维码，用手机扫一下就能连上" },
-                    cx,
-                    qy + side + 12.0,
-                    left_w,
-                    36.0,
+                    if two { "扫码连接，或直接在右边连上次的设备" } else { "点下面的按钮生成二维码，用手机扫一下就能连上" },
+                    qcard.x + 14.0,
+                    qy + side + 14.0,
+                    qcard.w - 28.0,
+                    32.0,
                     10.5,
                     false,
                     C_MUTE,
@@ -545,7 +548,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     true,
                     false,
                 );
-                hits.qr = Rect::new(cx + (left_w - 160.0) / 2.0, qy + side + 56.0, 160.0, 34.0);
+                hits.qr = Rect::new(qcard.x + (qcard.w - 160.0) / 2.0, btn_y, 160.0, 36.0);
                 if phase == 1 && msg.contains("二维码") {
                     btn_ghost(c, hits.qr, "正在申请二维码…", hover == H_QR, true);
                 } else {
@@ -553,22 +556,23 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
             }
 
-            // 右栏：上次连接的设备信息 + 一键连回
+            // 右卡：上次连接
             if two {
+                c.round(rcard.x, rcard.y, rcard.w, rcard.h, 12.0, C_WHITE);
+                c.round_line(rcard.x + 0.5, rcard.y + 0.5, rcard.w - 1.0, rcard.h - 1.0, 12.0, C_LINE, 1.0);
                 let label = if last_name.is_empty() { "上次登录的手机" } else { last_name.as_str() };
-                let name_h = c.wrap_h(label, 13.0, true, rw).max(22.0);
-                let acct_h = if acct.is_empty() { 0.0f32 } else { 18.0 };
-                let block = 18.0 + 8.0 + name_h + 12.0 + 16.0 + 20.0 + acct_h + 26.0 + 32.0 + 10.0 + 36.0;
-                let mut ry = area_top + ((area_h - block) / 2.0).max(0.0);
-                c.left("上次连接", rx, ry, rw, 18.0, 10.5, false, C_MUTE);
+                let inner = rcard.w - 36.0;
+                let name_h = c.wrap_h(label, 12.5, true, inner).max(24.0);
+                let mut ry = rcard.y + 24.0;
+                c.left("上次连接", rcard.x + 18.0, ry, inner, 16.0, 10.5, false, C_MUTE);
                 ry += 26.0;
                 c.text(
                     label,
-                    rx,
+                    rcard.x + 18.0,
                     ry,
-                    rw,
+                    inner,
                     name_h + 4.0,
-                    13.0,
+                    12.5,
                     true,
                     C_TEXT,
                     AL_LEFT,
@@ -577,25 +581,27 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     false,
                 );
                 ry += name_h + 12.0;
-                c.left(&format!("地址  {last_ip}"), rx, ry, rw, 16.0, 10.5, false, C_MUTE);
+                c.left(&format!("地址  {last_ip}"), rcard.x + 18.0, ry, inner, 16.0, 10.5, false, C_MUTE);
                 ry += 20.0;
                 if !acct.is_empty() {
-                    c.left(&format!("账号  {acct}"), rx, ry, rw, 16.0, 10.0, false, C_MUTE);
-                    ry += acct_h;
+                    c.left(&format!("账号  {acct}"), rcard.x + 18.0, ry, inner, 16.0, 10.0, false, C_MUTE);
                 }
-                ry += 26.0;
-                c.left(
+                c.fill(rcard.x + 18.0, btn_y - 54.0, inner, 1.0, C_SOFT);
+                c.text(
                     "不用扫码，直接向这台手机发起连接",
-                    rx,
-                    ry,
-                    rw,
+                    rcard.x + 18.0,
+                    btn_y - 40.0,
+                    inner,
                     32.0,
                     10.0,
                     false,
                     C_DIM,
+                    AL_LEFT,
+                    VA_TOP,
+                    true,
+                    false,
                 );
-                ry += 42.0;
-                hits.resume = Rect::new(rx, ry, rw, 36.0);
+                hits.resume = Rect::new(rcard.x + 18.0, btn_y, inner, 36.0);
                 btn_primary(c, hits.resume, "连接这台设备", true, hover == H_RESUME);
             }
         }
@@ -639,7 +645,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         hits.name_value = Rect::new(card.x + 16.0, card.y + 30.0, card.w - 110.0, 32.0);
 
         c.text(
-            "改动会写入程序目录下的 config.json；电脑名需重新扫码后才会在手机上显示。",
+            "改动会写入程序目录下的 config.json；电脑名在下次连接时生效。",
             cx,
             card.y + card.h + 16.0,
             cw,
