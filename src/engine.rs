@@ -853,7 +853,8 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 spawn_pull(sh, items);
                             }
                         }
-                        // 剪贴板接力：手机复制了文字就推这一条过来
+                        // 剪贴板接力：手机复制了文字就推这一条过来。
+                        // 这里只归剪贴板，不动「浏览器链接」那一行——链接接力只认自带浏览器推的 browser: 帧
                         if let Some(rest) = text.strip_prefix("CLIPBOARD_TEXT:") {
                             let t = rest.trim().to_string();
                             if !t.is_empty() {
@@ -861,16 +862,8 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 set_clipboard(&t);
                                 *sh.last_clip.lock().unwrap() = t.chars().take(80).collect();
                                 sh.relay_clip.store(true, Ordering::Relaxed);
-                                // 复制的正好是链接，浏览器链接那一行也跟着更新
-                                if let Some(url) = as_link(&t) {
-                                    *sh.last_link.lock().unwrap() = url;
-                                    sh.relay_brower.store(true, Ordering::Relaxed);
-                                    *sh.notice.lock().unwrap() =
-                                        Some(("手机复制了链接，已放进剪贴板".into(), 1));
-                                } else {
-                                    *sh.notice.lock().unwrap() =
-                                        Some(("手机复制的内容已放进剪贴板".into(), 1));
-                                }
+                                *sh.notice.lock().unwrap() =
+                                    Some(("手机复制的内容已放进剪贴板".into(), 1));
                             }
                         }
                         // 浏览器链接接力：手机那边把链接推过来，电脑这边直接打开
@@ -1847,11 +1840,9 @@ fn pull_inner(sh: &Arc<Shared>, items: &[Incoming], id: &str) -> Result<String, 
         std::fs::write(&target, data).map_err(|e| format!("写 {} 失败: {e}", target.display()))?;
         // 手机「分享」一段文字过来时就是一个 txt，别当文件处理
         if let Some(t) = relay_text(&fname, data) {
-            let is_link = as_link(&t).is_some();
-            // 只有链接、或者名字就是手机那边「文本分享」的产物，才按接力内容处理，
-            // 免得用户真传了个 txt 文档被莫名塞进剪贴板
-            if is_link || fname.contains("文本分享") {
-                handle_relay_text(sh, &t);
+            // 只认手机那边「文本分享」产生的这个文件名，免得用户真传的 txt 文档被塞进剪贴板
+            if fname.contains("文本分享") {
+                handle_share_text(sh, &t);
             }
         }
         saved += 1;
@@ -1882,6 +1873,7 @@ fn relay_text(name: &str, data: &[u8]) -> Option<String> {
 }
 
 /// 整段就是一个网页链接（中间没有空白）
+#[allow(dead_code)]
 fn as_link(text: &str) -> Option<String> {
     if text.len() > 4096 || text.chars().any(|c| c.is_whitespace()) {
         return None;
@@ -1925,20 +1917,11 @@ fn set_clipboard(text: &str) -> bool {
     }
 }
 
-/// 分享过来的文字：是链接就直接开，是普通文字就丢进剪贴板
-fn handle_relay_text(sh: &Arc<Shared>, text: &str) -> bool {
-    if let Some(url) = as_link(text) {
-        log(&format!("[relay] 分享过来的链接 {url}"));
-        if open_url(&url) {
-            *sh.last_link.lock().unwrap() = url;
-            sh.relay_brower.store(true, Ordering::Relaxed);
-            *sh.notice.lock().unwrap() = Some(("已打开手机分享过来的链接".into(), 1));
-            return true;
-        }
-        return false;
-    }
+/// 手机「分享」一段文字过来时（落成一个 txt）就是文字接力：
+/// 内容进电脑剪贴板，不进「浏览器链接」那一行——链接接力只认自带浏览器推的 browser: 帧
+fn handle_share_text(sh: &Arc<Shared>, text: &str) -> bool {
     if set_clipboard(text) {
-        log(&format!("[relay] 文字已进剪贴板，{} 字", text.chars().count()));
+        log(&format!("[relay] 分享的文字已进剪贴板，{} 字", text.chars().count()));
         let brief: String = text.chars().take(80).collect();
         *sh.last_clip.lock().unwrap() = brief;
         sh.relay_clip.store(true, Ordering::Relaxed);
