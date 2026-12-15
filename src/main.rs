@@ -1318,6 +1318,7 @@ unsafe fn open_name_dialog(app_ptr: *mut App) {
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     );
     *app.dlg.lock().unwrap() = hwnd;
+    round_corners(hwnd);
     // 关键：窗口类样式里没有 WS_VISIBLE，必须显式 Show，否则弹窗只创建不显示
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
@@ -1943,6 +1944,7 @@ unsafe fn open_picker(app_ptr: *mut App, mode: PickMode) {
     );
     picker_reload(hwnd);
     *app.pick.lock().unwrap() = hwnd;
+    round_corners(hwnd);
     // 同样要显式显示，缺 WS_VISIBLE 时窗口只创建不出现
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
@@ -1950,6 +1952,20 @@ unsafe fn open_picker(app_ptr: *mut App, mode: PickMode) {
 }
 
 // ---------------- 主窗口过程 ----------------
+
+// 窗口四角走系统圆角：Win11 才支持 DWMWA_WINDOW_CORNER_PREFERENCE，Win10 上属性不存在，忽略即可
+unsafe fn round_corners(hwnd: HWND) {
+    let lib = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+    if lib.is_null() {
+        return;
+    }
+    if let Some(p) = GetProcAddress(lib, b"DwmSetWindowAttribute\0".as_ptr()) {
+        let set: unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32 =
+            std::mem::transmute(p);
+        let pref: i32 = 2; // DWMWCP_ROUND
+        set(hwnd, 33, &pref as *const i32 as *const core::ffi::c_void, 4);
+    }
+}
 
 unsafe fn resize_main_window(hwnd: HWND, dpi: u32) {
     let scale = dpi as f32 / 96.0;
@@ -2375,6 +2391,7 @@ fn main() {
         let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
         let dpi = if app_ptr.is_null() { 96 } else { (*app_ptr).dpi };
         resize_main_window(hwnd, dpi);
+        round_corners(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
