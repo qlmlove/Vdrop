@@ -74,6 +74,7 @@ const H_CHG2: u8 = 10;
 const H_QR: u8 = 11;
 const H_DISC: u8 = 12;
 const H_RESUME: u8 = 13;
+const H_NAV_R: u8 = 14;
 
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -99,6 +100,7 @@ struct Hits {
     device: Rect,
     disc: Rect,
     nav_t: Rect,
+    nav_r: Rect,
     nav_s: Rect,
     primary: Rect,
     ghost: Rect,
@@ -124,6 +126,9 @@ impl Hits {
         }
         if self.nav_t.has(x, y) {
             return H_NAV_T;
+        }
+        if self.nav_r.has(x, y) {
+            return H_NAV_R;
         }
         if self.nav_s.has(x, y) {
             return H_NAV_S;
@@ -264,7 +269,11 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.left("Vdrop", 44.0, 0.0, 130.0, TITLE_H, 13.5, true, C_TEXT);
 
     // 右侧第一行：区域名 + 窗口按钮
-    let section = if page == 1 { "设置" } else { "文件传输" };
+    let section = match page {
+        1 => "设置",
+        2 => "任务接力",
+        _ => "文件传输",
+    };
     c.left(section, SIDE_W + 20.0, 0.0, 260.0, TITLE_H, 12.0, true, C_TEXT);
     c.fill(SIDE_W, TITLE_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
 
@@ -359,6 +368,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.line(ix + 10.0, iy + 5.0, ix + 10.0, iy - 3.0, fg, 1.3);
             c.line(ix + 10.0, iy + 5.0, ix + 7.0, iy + 1.8, fg, 1.3);
             c.line(ix + 10.0, iy + 5.0, ix + 13.0, iy + 1.8, fg, 1.3);
+        } else if kind == 2 {
+            // 接力：左边一个点，一条箭头指向右侧的点
+            c.circle(ix - 1.5, iy, 2.1, fg);
+            c.line(ix + 2.0, iy, ix + 8.5, iy, fg, 1.3);
+            c.line(ix + 8.5, iy, ix + 5.6, iy - 2.4, fg, 1.3);
+            c.line(ix + 8.5, iy, ix + 5.6, iy + 2.4, fg, 1.3);
         } else {
             // 齿轮：外圈 + 八颗齿 + 中间孔
             let bg = if on { C_ACCENT_SOFT } else if hot { C_HOVER } else { C_SIDE };
@@ -384,6 +399,8 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let nav_y = card.y + card.h + 18.0;
     hits.nav_t = Rect::new(8.0, nav_y, SIDE_W - 16.0, 40.0);
     nav(c, hits.nav_t, "文件传输", page == 0, hover == H_NAV_T, 0);
+    hits.nav_r = Rect::new(8.0, nav_y + 44.0, SIDE_W - 16.0, 40.0);
+    nav(c, hits.nav_r, "任务接力", page == 2, hover == H_NAV_R, 2);
 
     // 侧栏底部：设置固定在下方（上方一条分割线），再往下是版本条
     let foot_line = LOG_H - FOOT_BAR_H;
@@ -424,29 +441,34 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.fill(SIDE_W, TITLE_H + BAR_H, LOG_W - SIDE_W, LOG_H - TITLE_H - BAR_H, C_CONTENT);
     let cx = SIDE_W + 20.0;
     let cw = LOG_W - SIDE_W - 40.0;
-    let title = if page != 0 {
-        "连接与目录"
-    } else if connected {
-        "发送文件"
-    } else {
-        "连接手机"
-    };
-    let sub = if page != 0 {
-        "电脑名称、电脑接收目录与手机保存目录"
-    } else if connected {
-        "把文件拖进来，或用右上角「选择文件」发到手机"
-    } else {
-        "手机扫码连接，或直接连上次用过的设备"
+    let (title, sub) = match page {
+        1 => ("连接与目录", "电脑名称、电脑接收目录与手机保存目录"),
+        2 => (
+            "任务接力",
+            "手机上的剪贴板、验证码、通知、链接和图片，接到电脑这边",
+        ),
+        _ => {
+            if connected {
+                ("发送文件", "把文件拖进来，或用右上角「选择文件」发到手机")
+            } else {
+                ("连接手机", "手机扫码连接，或直接连上次用过的设备")
+            }
+        }
     };
     c.left(title, cx, TITLE_H + 8.0, 320.0, 26.0, 15.0, true, C_TEXT);
     c.left(sub, cx, TITLE_H + 32.0, 380.0, 22.0, 10.0, false, C_MUTE);
 
-    // 次级按钮：打开接收目录
-    hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + (BAR_H - 32.0) / 2.0, 108.0, 32.0);
-    btn_ghost(c, hits.ghost, "打开接收目录", hover == H_GHOST, false);
-    // 主按钮：选择文件
-    hits.primary = Rect::new(LOG_W - 20.0 - 96.0, TITLE_H + (BAR_H - 32.0) / 2.0, 96.0, 32.0);
-    btn_primary(c, hits.primary, "选择文件", connected, hover == H_PRIMARY);
+    // 次级按钮：打开接收目录（任务接力页没有文件动作，这一行不给按钮）
+    if page != 2 {
+        hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + (BAR_H - 32.0) / 2.0, 108.0, 32.0);
+        btn_ghost(c, hits.ghost, "打开接收目录", hover == H_GHOST, false);
+        // 主按钮：选择文件
+        hits.primary = Rect::new(LOG_W - 20.0 - 96.0, TITLE_H + (BAR_H - 32.0) / 2.0, 96.0, 32.0);
+        btn_primary(c, hits.primary, "选择文件", connected, hover == H_PRIMARY);
+    } else {
+        hits.ghost = Rect::new(0.0, 0.0, 0.0, 0.0);
+        hits.primary = Rect::new(0.0, 0.0, 0.0, 0.0);
+    }
 
     let body_y = TITLE_H + BAR_H + 16.0;
 
@@ -643,7 +665,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 btn_primary(c, hits.resume, "连接这台设备", true, hover == H_RESUME);
             }
         }
-    } else {
+    } else if page == 1 {
         // 设置页
         let card = Rect::new(cx, body_y - 4.0, cw, 216.0);
         c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
@@ -695,6 +717,44 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             true,
             false,
         );
+    } else {
+        // 任务接力：五项一行，右侧先挂状态位，接上以后再点亮
+        let items: [(&str, &str, &str); 5] = [
+            ("贴", "剪贴板接力", "手机上复制的文字，电脑这边直接粘贴"),
+            ("码", "验证码接力", "手机收到的验证码，电脑这边直接填"),
+            ("铃", "通知接力", "手机的通知在电脑上弹出来"),
+            ("链", "浏览器链接接力", "手机正在看的链接，电脑一键打开"),
+            ("图", "图片接力", "手机的截图和图片，直接落到电脑"),
+        ];
+        let row_h = 56.0;
+        let list = Rect::new(cx, body_y - 4.0, cw, row_h * items.len() as f32);
+        c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
+        c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
+        for (i, (glyph, name, desc)) in items.iter().enumerate() {
+            let y = list.y + i as f32 * row_h;
+            if i > 0 {
+                c.fill(list.x + 16.0, y, list.w - 32.0, 1.0, C_SOFT);
+            }
+            let badge = Rect::new(list.x + 16.0, y + 14.0, 28.0, 28.0);
+            c.round(badge.x, badge.y, badge.w, badge.h, 8.0, C_SOFT);
+            c.center(glyph, badge.x, badge.y, badge.w, badge.h, 12.0, true, C_MUTE);
+            c.left(name, list.x + 56.0, y + 9.0, list.w - 160.0, 18.0, 12.0, true, C_TEXT);
+            c.left(desc, list.x + 56.0, y + 30.0, list.w - 160.0, 16.0, 10.0, false, C_MUTE);
+            c.text(
+                "未接入",
+                list.x + list.w - 88.0,
+                y + 20.0,
+                72.0,
+                16.0,
+                10.0,
+                false,
+                C_MUTE,
+                AL_RIGHT,
+                VA_MID,
+                false,
+                false,
+            );
+        }
     }
 
     // 状态栏
@@ -2173,6 +2233,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 H_NAV_S => {
                     *app.page.lock().unwrap() = 1;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_NAV_R => {
+                    *app.page.lock().unwrap() = 2;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_PRIMARY => {
