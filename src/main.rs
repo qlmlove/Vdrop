@@ -455,6 +455,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             let side = 180.0;
             let ox = qcard.x + (qcard.w - side) / 2.0;
             let oy = qcard.y + 18.0;
+            let has_qr = qr.is_some();
             if let Some((n, cells)) = qr {
                 if n > 0 {
                     let cell = side / n as f32;
@@ -480,20 +481,42 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 hits.qr = Rect::new(qcard.x + 70.0, oy + side + 38.0, 140.0, 30.0);
                 btn_ghost(c, hits.qr, if phase == 1 { "重新出码" } else { "扫码连接" }, hover == H_QR, true);
             } else {
-                // 没有码：说明正在自动重连，别把“扫一扫”摆在这儿误导用户
-                c.center(&msg, qcard.x + 16.0, oy + 56.0, qcard.w - 32.0, 44.0, 12.0, true, C_TEXT);
-                c.center(
-                    "手机恢复后会自动接回来，也可以直接重新出码",
-                    qcard.x + 16.0,
-                    oy + 104.0,
-                    qcard.w - 32.0,
-                    18.0,
-                    10.5,
-                    false,
-                    C_MUTE,
-                );
-                hits.qr = Rect::new(qcard.x + 70.0, qcard.y + qcard.h - 50.0, 140.0, 30.0);
-                btn_ghost(c, hits.qr, "重新出码", hover == H_QR, true);
+                // 没有码：手机断开了，或者还没连过。不自动去敲手机，等用户点一下
+                let (l_ip, l_name) = {
+                    let cfg = app.sh.cfg.lock().unwrap();
+                    (cfg.last_ip.clone(), cfg.last_name.clone())
+                };
+                c.center(&msg, qcard.x + 16.0, oy + 36.0, qcard.w - 32.0, 40.0, 12.5, true, C_TEXT);
+                if !l_ip.is_empty() {
+                    let label = if l_name.is_empty() { l_ip.clone() } else { l_name.clone() };
+                    c.center(
+                        &format!("上次连接：{label}"),
+                        qcard.x + 16.0,
+                        oy + 84.0,
+                        qcard.w - 32.0,
+                        18.0,
+                        10.5,
+                        false,
+                        C_MUTE,
+                    );
+                    hits.resume = Rect::new(qcard.x + 48.0, oy + 112.0, 184.0, 34.0);
+                    btn_primary(c, hits.resume, "连接上次的设备", true, hover == H_RESUME);
+                    hits.qr = Rect::new(qcard.x + 48.0, oy + 158.0, 184.0, 30.0);
+                    btn_ghost(c, hits.qr, "重新出码", hover == H_QR, false);
+                } else {
+                    c.center(
+                        "还没有连接过设备，先扫码连一次",
+                        qcard.x + 16.0,
+                        oy + 104.0,
+                        qcard.w - 32.0,
+                        18.0,
+                        10.5,
+                        false,
+                        C_MUTE,
+                    );
+                    hits.qr = Rect::new(qcard.x + 48.0, oy + 150.0, 184.0, 34.0);
+                    btn_primary(c, hits.qr, "出二维码", true, hover == H_QR);
+                }
             }
 
             c.text(
@@ -516,14 +539,8 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 let cfg = app.sh.cfg.lock().unwrap();
                 (cfg.last_ip.clone(), cfg.last_name.clone())
             };
-            if !l_ip.is_empty() {
-                let label = if l_name.is_empty() {
-                    l_ip.clone()
-                } else if l_ip.is_empty() {
-                    l_name.clone()
-                } else {
-                    format!("{l_name} · {l_ip}")
-                };
+            if has_qr && !l_ip.is_empty() {
+                let label = if l_name.is_empty() { l_ip.clone() } else { l_name.clone() };
                 c.center(
                     &format!("上次连接：{label}"),
                     cx,
@@ -608,7 +625,22 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         (String::new(), C_DIM)
     };
     if !text.is_empty() {
-        c.left(&text, cx, FOOT_Y, cw, 28.0, 10.5, false, col);
+        c.left(&text, cx, FOOT_Y, cw - 170.0, 28.0, 10.5, false, col);
+    }
+    // 状态栏右侧用设备名，不摊 IP
+    if connected {
+        let dev = app.sh.phone_name.lock().unwrap().clone();
+        let right = if dev.is_empty() {
+            let ip = app.sh.ip.lock().unwrap().clone();
+            if ip.is_empty() {
+                "已连接".to_string()
+            } else {
+                format!("已连接 {ip}")
+            }
+        } else {
+            format!("已连接 {dev}")
+        };
+        c.right(&right, cx, FOOT_Y, cw, 28.0, 10.5, false, C_MUTE);
     }
 
     // 设备卡悬浮气泡

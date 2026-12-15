@@ -110,6 +110,20 @@ impl Shared {
         }
     }
 
+    /// 界面上称呼这台手机时用：当前会话的设备名 → 上次连过的设备名 → “手机”
+    pub fn display_name(&self) -> String {
+        let live = self.phone_name.lock().map(|s| s.clone()).unwrap_or_default();
+        if !live.is_empty() {
+            return live;
+        }
+        let last = self.cfg.lock().map(|c| c.last_name.clone()).unwrap_or_default();
+        if last.is_empty() {
+            "手机".to_string()
+        } else {
+            last
+        }
+    }
+
     pub fn set_state(&self, phase: u8, msg: &str) {
         let mut g = self.st.lock().unwrap();
         g.phase = phase;
@@ -1006,17 +1020,14 @@ fn detach_to_qr(sh: &Arc<Shared>, msg: &str) {
 
 pub fn spawn(sh: Arc<Shared>) {
     std::thread::spawn(move || {
-        let mut retries: u32 = 0;
         while !sh.stop.load(Ordering::Relaxed) {
             if sh.want_pair.swap(false, Ordering::Relaxed) {
-                retries = 0;
                 do_pair(&sh);
                 continue;
             }
             // 空闲态点了“断开”：直接回扫码
             if sh.want_drop.swap(false, Ordering::Relaxed) {
                 detach_to_qr(&sh, "已断开，正在重新出码…");
-                retries = 0;
                 continue;
             }
             let (ip, mut token) = sh.snapshot();
@@ -1071,11 +1082,10 @@ pub fn spawn(sh: Arc<Shared>) {
                             sh.set_state(1, "正在找上次的手机…");
                             continue;
                         }
-                        sh.set_state(0, &format!("连不上手机：{e}"));
-                        if !e.contains("别的设备") {
-                            sh.want_pair.store(true, Ordering::Relaxed);
-                        }
-                        std::thread::sleep(Duration::from_millis(400));
+                        let name = sh.display_name();
+                        *sh.ip.lock().unwrap() = String::new();
+                        sh.set_state(1, &format!("连不上 {name}：{e}"));
+                        std::thread::sleep(Duration::from_millis(300));
                         continue;
                     }
                 }
@@ -1084,7 +1094,6 @@ pub fn spawn(sh: Arc<Shared>) {
             match ws_connect(&ip, &token) {
                 Ok(io) => {
                     log("[ws] 握手成功，开始保活");
-                    retries = 0;
                     sh.set_state(2, &format!("已连接 {ip}"));
                     sh.remember(&ip);
                     sh.resume_q.lock().unwrap().clear();
@@ -1093,38 +1102,18 @@ pub fn spawn(sh: Arc<Shared>) {
                         q.push(shadow_like(&sh, &ip));
                     }
                     ws_keepalive(&sh, io);
-                    // 用户主动点了“断开连接”：不复用旧会话，回扫码界面（配置里的上次设备保留）
+                    // 用户主动点了“断开连接”：回扫码界面（配置里的上次设备保留）
                     if sh.want_drop.swap(false, Ordering::Relaxed) {
                         log("[ws] 用户主动断开，回到扫码界面");
                         detach_to_qr(&sh, "已断开，正在重新出码…");
-                        retries = 0;
                         continue;
                     }
-                    // 手机侧断开：可能只是切后台、息屏或换网，先自己接一阵，别急着出码
-                    // 旧 token 随会话一起作废，下一次必须重新向 10191 要许可
+                    // 手机侧断开：不自动去敲手机，停在未连接页等用户点「连接上次的设备」
+                    let name = sh.display_name();
+                    log(&format!("[ws] {name} 断开了连接，停在未连接页"));
                     *sh.token.lock().unwrap() = String::new();
-                    retries += 1;
-                    if retries > 8 {
-                        log("[ws] 重连 8 次仍未恢复，回到扫码界面（手机若还在线会自动重新上报）");
-                        detach_to_qr(&sh, "手机已断开，请重新扫码");
-                        retries = 0;
-                        continue;
-                    }
-                    log(&format!("[ws] 手机断开，重连第 {retries} 次"));
-                    sh.set_state(1, "手机已断开，正在重连…");
-                    std::thread::sleep(Duration::from_millis(1200));
-                    // 每 4 次问一下 sid，手机可能已经换了地址
-                    if retries % 4 == 0 {
-                        let sid = sh.sid.lock().map(|s| s.clone()).unwrap_or_default();
-                        if !sid.is_empty() {
-                            if let Some(nip) = fetch_ip(&sid) {
-                                if !nip.is_empty() && nip != ip {
-                                    log(&format!("[ws] 手机地址变了: {ip} -> {nip}"));
-                                    *sh.ip.lock().unwrap() = nip;
-                                }
-                            }
-                        }
-                    }
+                    *sh.ip.lock().unwrap() = String::new();
+                    sh.set_state(1, &format!("{name} 断开了连接"));
                 }
                 Err(e) => {
                     log(&format!("[ws] 连接失败: {e}"));
@@ -1143,14 +1132,14 @@ pub fn spawn(sh: Arc<Shared>) {
                             }
                         }
                     }
-                    // 免扫码重连：手机会换 IP，先扫一遍局域网找开着 10380 的地址
+                    // 手机换了 IP 时，扫一遍本网段找开着 10191 的设备，换地址再试一次
                     let mut next = None;
-                    if !token.is_empty() {
-                        if !sh.swept.swap(true, Ordering::Relaxed) {
-                            let hosts = sweep_phone(&ip);
-                            log(&format!("[ws] 局域网扫到 {} 个开着 10380 的地址", hosts.len()));
-                            sh.resume_q.lock().unwrap().extend(hosts);
-                        }
+                    if !sh.swept.swap(true, Ordering::Relaxed) {
+                        let hosts = sweep_phone(&ip);
+                        log(&format!("[ws] 局域网扫到 {} 台开着 10191 的设备", hosts.len()));
+                        sh.resume_q.lock().unwrap().extend(hosts);
+                    }
+                    {
                         let mut q = sh.resume_q.lock().unwrap();
                         if !q.is_empty() {
                             next = Some(q.remove(0));
@@ -1162,11 +1151,11 @@ pub fn spawn(sh: Arc<Shared>) {
                         sh.set_state(1, "正在找上次的手机…");
                         continue;
                     }
-                    // 实在找不到：回扫码界面，重新出一张码
-                    sh.set_state(0, "未连接，扫码或点“连接上次的设备”");
-                    if !sh.want_pair.swap(true, Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(300));
-                    }
+                    // 还是不行就停下，等用户再点一次，不要自己反复去敲手机
+                    let name = sh.display_name();
+                    *sh.ip.lock().unwrap() = String::new();
+                    sh.set_state(1, &format!("连不上 {name}：{e}"));
+                    std::thread::sleep(Duration::from_millis(300));
                 }
             }
         }
