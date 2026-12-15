@@ -717,6 +717,25 @@ unsafe fn register_context_menu() {
     }
 }
 
+/// 取 exe 里编进去的图标（资源 id = 1），失败就退回系统默认图标。
+unsafe fn app_icon(small: bool) -> HICON {
+    let idx = if small { SM_CXSMICON } else { SM_CXICON };
+    let cx = GetSystemMetrics(idx);
+    let h = LoadImageW(
+        GetModuleHandleW(std::ptr::null()),
+        1 as *const u16,
+        IMAGE_ICON,
+        cx,
+        cx,
+        LR_DEFAULTCOLOR,
+    );
+    if h.is_null() {
+        LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+    } else {
+        h
+    }
+}
+
 unsafe fn add_tray(hwnd: HWND) {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -724,7 +743,7 @@ unsafe fn add_tray(hwnd: HWND) {
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+    nid.hIcon = app_icon(true);
     let mut i = 0;
     for c in "Vdrop 极简互传".encode_utf16() {
         if i < 127 {
@@ -1882,6 +1901,7 @@ fn main() {
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             hbrBackground: std::ptr::null_mut(),
             lpszClassName: cls.as_ptr(),
+            hIcon: app_icon(false),
             ..std::mem::zeroed()
         };
         RegisterClassW(&wc);
@@ -1903,6 +1923,9 @@ fn main() {
         if hwnd.is_null() {
             return;
         }
+        // 任务栏按钮用的窗口图标
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, app_icon(false) as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, app_icon(true) as isize);
         let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
         let dpi = if app_ptr.is_null() { 96 } else { (*app_ptr).dpi };
         resize_main_window(hwnd, dpi);
