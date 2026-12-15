@@ -30,7 +30,6 @@ const WM_DIRS: u32 = WM_APP + 10;
 
 const ID_NAME_OK: i32 = 201;
 const ID_NAME_CANCEL: i32 = 202;
-const EN_KILLFOCUS_ID: u32 = 0x0200;
 
 // 逻辑尺寸（DIP，96 DPI 基准），渲染层自己按 DPI 放大
 const LOG_W: f32 = 720.0;
@@ -165,7 +164,10 @@ struct App {
     canvas: Option<Canvas>,
     page: Mutex<u8>,
     hover: Mutex<u8>,
-    edit: Mutex<HWND>,
+    /// 改名弹窗
+    dlg: Mutex<HWND>,
+    /// 正在打开的目录选择窗，避免重复弹好几个
+    pick: Mutex<HWND>,
     hit: Mutex<Hits>,
     tip: Mutex<String>,
     toast: Mutex<(String, u8)>,
@@ -251,7 +253,6 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let page = *app.page.lock().unwrap();
     let (phase, msg) = status_of(app);
     let connected = phase == 2;
-    let editing = !app.edit.lock().unwrap().is_null();
 
     c.fill(0.0, 0.0, LOG_W, LOG_H, C_WHITE);
 
@@ -659,22 +660,21 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 c.fill(card.x + 16.0, y, card.w - 32.0, 1.0, C_SOFT);
             }
             c.left(labels[i], card.x + 16.0, y + 12.0, card.w - 100.0, 16.0, 10.0, false, C_MUTE);
-            if !(i == 0 && editing) {
-                c.text(
-                    &values[i],
-                    card.x + 16.0,
-                    y + 30.0,
-                    card.w - 110.0,
-                    34.0,
-                    11.5,
-                    false,
-                    C_TEXT,
-                    AL_LEFT,
-                    VA_TOP,
-                    true,
-                    false,
-                );
-            }
+            // 电脑名一律直接显示，改名走独立弹窗
+            c.text(
+                &values[i],
+                card.x + 16.0,
+                y + 30.0,
+                card.w - 110.0,
+                34.0,
+                11.5,
+                false,
+                C_TEXT,
+                AL_LEFT,
+                VA_TOP,
+                true,
+                false,
+            );
             hits.chg[i] = Rect::new(card.x + card.w - 80.0, y + 22.0, 64.0, 28.0);
             let hot = hover == H_CHG0 + i as u8;
             btn_ghost(c, hits.chg[i], "更改", hot, false);
@@ -1000,10 +1000,8 @@ unsafe extern "system" fn edit_sub(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     CallWindowProcW(f, hwnd, msg, wp, lp)
 }
 
-unsafe fn commit_name(app: &App, hwnd_edit: HWND) {
-    let mut buf = [0u16; 128];
-    let n = GetWindowTextW(hwnd_edit, buf.as_mut_ptr(), buf.len() as i32);
-    let v = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
+unsafe fn commit_name(app: &App, text: &str) {
+    let v = text.trim().to_string();
     let v = if v.is_empty() { engine::default_name() } else { v.chars().take(24).collect::<String>() };
     {
         let mut c = app.sh.cfg.lock().unwrap();
@@ -1014,61 +1012,321 @@ unsafe fn commit_name(app: &App, hwnd_edit: HWND) {
     InvalidateRect(app.hwnd, std::ptr::null(), 0);
 }
 
-unsafe fn stop_edit(app: &mut App, commit: bool) {
-    let h = {
-        let mut slot = app.edit.lock().unwrap();
-        let h = *slot;
-        *slot = std::ptr::null_mut();
-        h
-    };
-    if h.is_null() {
-        return;
-    }
-    if commit {
-        commit_name(app, h);
-    }
-    DestroyWindow(h);
-    SetFocus(app.hwnd);
-    InvalidateRect(app.hwnd, std::ptr::null(), 0);
+// ---------------- 改名弹窗 ----------------
+
+const DW: f32 = 380.0;
+const DH: f32 = 200.0;
+
+struct NameDlg {
+    app: *mut App,
+    edit: HWND,
+    canvas: Option<Canvas>,
+    dpi: u32,
+    hover: u8,
 }
 
-unsafe fn start_name_edit(app: &mut App) {
-    if !app.edit.lock().unwrap().is_null() {
-        return;
+const HD_CLOSE: u8 = 1;
+const HD_OK: u8 = 2;
+const HD_CANCEL: u8 = 3;
+
+fn dlg_layout() -> (Rect, Rect, Rect, Rect) {
+    (
+        Rect::new(DW - 44.0, 0.0, 44.0, TITLE_H),
+        Rect::new(24.0, 74.0, DW - 48.0, 38.0),
+        Rect::new(DW - 24.0 - 88.0, DH - 52.0, 88.0, 32.0),
+        Rect::new(DW - 24.0 - 88.0 - 8.0 - 88.0, DH - 52.0, 88.0, 32.0),
+    )
+}
+
+fn dlg_draw(d: &mut NameDlg, c: &mut Canvas) {
+    let (close, er, ok, cancel) = dlg_layout();
+    c.fill(0.0, 0.0, DW, DH, C_WHITE);
+    c.left("更改电脑名称", 24.0, 0.0, 240.0, TITLE_H, 13.0, true, C_TEXT);
+    if d.hover == HD_CLOSE {
+        c.fill(close.x, close.y, close.w, close.h, C_CLOSE_HOT);
     }
-    let r = app.hit.lock().unwrap().name_value;
-    let scale = app.dpi as f32 / 96.0;
-    let x = (r.x * scale).round() as i32;
-    let y = (r.y * scale).round() as i32;
-    let w = (r.w * scale).round() as i32;
-    let h = (r.h * scale).round() as i32;
-    let cur = app.sh.cfg.lock().unwrap().name.clone();
-    let edit = CreateWindowExW(
-        0,
-        wide("EDIT").as_ptr(),
-        wide(&cur).as_ptr(),
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | ES_LEFT as u32,
-        x,
-        y,
-        w,
-        h,
-        app.hwnd,
-        ID_NAME_OK as usize as *mut core::ffi::c_void,
-        std::ptr::null_mut(),
-        std::ptr::null(),
+    let xc = close.x + 22.0;
+    let yc = 22.0;
+    let cx_col = if d.hover == HD_CLOSE { C_WHITE } else { C_DIM };
+    c.line(xc - 5.0, yc - 5.0, xc + 5.0, yc + 5.0, cx_col, 1.3);
+    c.line(xc + 5.0, yc - 5.0, xc - 5.0, yc + 5.0, cx_col, 1.3);
+    c.fill(0.0, TITLE_H - 1.0, DW, 1.0, C_LINE);
+
+    c.left("电脑名称", 24.0, 46.0, 200.0, 22.0, 10.5, false, C_MUTE);
+    // 输入框由子窗口自己画，这里只描一圈边
+    c.round(er.x - 1.0, er.y - 1.0, er.w + 2.0, er.h + 2.0, 7.0, C_WHITE);
+    c.round_line(er.x - 0.5, er.y - 0.5, er.w + 1.0, er.h + 1.0, 7.0, C_LINE, 1.0);
+    c.left(
+        "手机连接时显示这个名字，最多 24 个字，下次连接生效",
+        24.0,
+        er.y + er.h + 8.0,
+        DW - 48.0,
+        20.0,
+        10.0,
+        false,
+        C_DIM,
     );
-    if edit.is_null() {
+
+    btn_ghost(c, cancel, "取消", d.hover == HD_CANCEL, false);
+    btn_primary(c, ok, "确定", true, d.hover == HD_OK);
+}
+
+unsafe fn dlg_paint(hwnd: HWND) {
+    let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+    let _hdc = BeginPaint(hwnd, &mut ps);
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NameDlg;
+    if !ptr.is_null() {
+        let d = &mut *ptr;
+        let (pw, ph) = client_px(hwnd);
+        let dpi = d.dpi as f32;
+        let mut cv = d.canvas.take();
+        if cv.is_none() {
+            cv = Canvas::new(hwnd as isize, dpi, pw, ph);
+        }
+        if let Some(c) = cv.as_mut() {
+            c.resize(pw, ph);
+            if c.begin(C_WHITE) {
+                dlg_draw(d, c);
+                c.end();
+            }
+        }
+        d.canvas = cv;
+    }
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn dlg_confirm(hwnd: HWND) {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NameDlg;
+    if ptr.is_null() {
         return;
     }
-    let font = make_font_raw(app.dpi, 13, FW_NORMAL as i32);
-    SendMessageW(edit, WM_SETFONT, font as usize, 1);
-    let orig = GetWindowLongPtrW(edit, GWLP_WNDPROC);
-    SetWindowLongPtrW(edit, GWLP_USERDATA, orig);
-    SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_sub as *const () as usize as isize);
-    *app.edit.lock().unwrap() = edit;
-    SetFocus(edit);
-    SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
-    InvalidateRect(app.hwnd, std::ptr::null(), 0);
+    let d = &*ptr;
+    let mut buf = [0u16; 128];
+    let n = GetWindowTextW(d.edit, buf.as_mut_ptr(), buf.len() as i32);
+    let v = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    commit_name(&*d.app, &v);
+    DestroyWindow(hwnd);
+}
+
+unsafe extern "system" fn name_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NameDlg;
+    match msg {
+        WM_NCCALCSIZE => {
+            if wp != 0 {
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_NCHITTEST => {
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x, y };
+            ScreenToClient(hwnd, &mut pt);
+            let dpi = if ptr.is_null() { 96 } else { (*ptr).dpi };
+            let scale = dpi as f32 / 96.0;
+            let dx = pt.x as f32 / scale;
+            let dy = pt.y as f32 / scale;
+            let (close, _, _, _) = dlg_layout();
+            if dy < TITLE_H && !close.has(dx, dy) {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
+        WM_CREATE => {
+            let cs = &*(lp as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            let d = &mut *(cs.lpCreateParams as *mut NameDlg);
+            let dpi = GetDpiForWindow(hwnd);
+            d.dpi = if dpi == 0 { 96 } else { dpi };
+            let (_, er, _, _) = dlg_layout();
+            let scale = d.dpi as f32 / 96.0;
+            let app_ref: &App = &*d.app;
+            let cur = app_ref.sh.cfg.lock().map(|c| c.name.clone()).unwrap_or_default();
+            let e = CreateWindowExW(
+                0,
+                wide("EDIT").as_ptr(),
+                wide(&cur).as_ptr(),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32 | ES_LEFT as u32,
+                (er.x * scale).round() as i32,
+                (er.y * scale).round() as i32,
+                (er.w * scale).round() as i32,
+                (er.h * scale).round() as i32,
+                hwnd,
+                ID_NAME_OK as usize as *mut core::ffi::c_void,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if !e.is_null() {
+                let font = make_font_raw(d.dpi, 13, FW_NORMAL as i32);
+                SendMessageW(e, WM_SETFONT, font as usize, 1);
+                let orig = GetWindowLongPtrW(e, GWLP_WNDPROC);
+                SetWindowLongPtrW(e, GWLP_USERDATA, orig);
+                SetWindowLongPtrW(e, GWLP_WNDPROC, edit_sub as *const () as usize as isize);
+                d.edit = e;
+                SetFocus(e);
+                SendMessageW(e, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            dlg_paint(hwnd);
+            0
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xffff) as i32;
+            let notif = ((wp >> 16) & 0xffff) as u32;
+            // 编辑框自己的通知（获得焦点、内容变化）不能当成确定
+            if notif == 0 {
+                if id == ID_NAME_OK {
+                    dlg_confirm(hwnd);
+                } else if id == ID_NAME_CANCEL {
+                    DestroyWindow(hwnd);
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                let d = &mut *ptr;
+                let scale = d.dpi as f32 / 96.0;
+                let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
+                let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
+                let (close, _, ok, cancel) = dlg_layout();
+                let hv = if close.has(x, y) {
+                    HD_CLOSE
+                } else if ok.has(x, y) {
+                    HD_OK
+                } else if cancel.has(x, y) {
+                    HD_CANCEL
+                } else {
+                    0
+                };
+                if hv != d.hover {
+                    d.hover = hv;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if ptr.is_null() {
+                return 0;
+            }
+            let d = &mut *ptr;
+            let scale = d.dpi as f32 / 96.0;
+            let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
+            let (close, _, ok, cancel) = dlg_layout();
+            if close.has(x, y) {
+                DestroyWindow(hwnd);
+            } else if ok.has(x, y) {
+                dlg_confirm(hwnd);
+            } else if cancel.has(x, y) {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            if !ptr.is_null() {
+                let app = (*ptr).app;
+                if !app.is_null() {
+                    let mut slot = (*app).dlg.lock().unwrap();
+                    if *slot == hwnd {
+                        *slot = std::ptr::null_mut();
+                    }
+                    SetFocus((*app).hwnd);
+                    InvalidateRect((*app).hwnd, std::ptr::null(), 0);
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn open_name_dialog(app_ptr: *mut App) {
+    let app = &*app_ptr;
+    {
+        let cur = *app.dlg.lock().unwrap();
+        if !cur.is_null() && IsWindow(cur) != 0 {
+            SetForegroundWindow(cur);
+            return;
+        }
+    }
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let cls = wide("VdropName");
+    let mut wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(name_proc),
+        hInstance: hinst,
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: std::ptr::null_mut(),
+        lpszClassName: cls.as_ptr(),
+        ..std::mem::zeroed()
+    };
+    RegisterClassW(&mut wc);
+
+    let dpi = GetDpiForWindow(app.hwnd);
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let boxed = Box::new(NameDlg {
+        app: app_ptr,
+        edit: std::ptr::null_mut(),
+        canvas: None,
+        dpi,
+        hover: 0,
+    });
+    let d = Box::into_raw(boxed);
+    let scale = dpi as f32 / 96.0;
+    let ww = (DW * scale).round() as i32;
+    let wh = (DH * scale).round() as i32;
+    let mut pr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetWindowRect(app.hwnd, &mut pr);
+    let px = pr.left + ((pr.right - pr.left) - ww) / 2;
+    let py = pr.top + ((pr.bottom - pr.top) - wh) / 2;
+    let hwnd = CreateWindowExW(
+        0,
+        cls.as_ptr(),
+        wide("更改电脑名称").as_ptr(),
+        WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
+        px,
+        py,
+        ww,
+        wh,
+        app.hwnd,
+        std::ptr::null_mut(),
+        hinst,
+        d as *const core::ffi::c_void,
+    );
+    if hwnd.is_null() {
+        drop(Box::from_raw(d));
+        return;
+    }
+    SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    *app.dlg.lock().unwrap() = hwnd;
+    // 关键：窗口类样式里没有 WS_VISIBLE，必须显式 Show，否则弹窗只创建不显示
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    let ed = GetWindow(hwnd, 5); // GW_CHILD
+    if !ed.is_null() {
+        SetFocus(ed);
+        SendMessageW(ed, windows_sys::Win32::UI::Controls::EM_SETSEL, 0, -1);
+    }
+    SetForegroundWindow(hwnd);
 }
 
 // ---------------- 选目录（电脑本地 / 手机远程，同一套自绘界面） ----------------
@@ -1588,6 +1846,13 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_DESTROY => {
             if !ptr.is_null() {
+                let app = (*ptr).app;
+                if !app.is_null() {
+                    let mut slot = (*app).pick.lock().unwrap();
+                    if *slot == hwnd {
+                        *slot = std::ptr::null_mut();
+                    }
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
             }
@@ -1599,6 +1864,14 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 unsafe fn open_picker(app_ptr: *mut App, mode: PickMode) {
     let app = &*app_ptr;
+    {
+        // 已经开着一个就先把它带到前面，别叠第二层
+        let cur = *app.pick.lock().unwrap();
+        if !cur.is_null() && IsWindow(cur) != 0 {
+            SetForegroundWindow(cur);
+            return;
+        }
+    }
     let hinst = GetModuleHandleW(std::ptr::null());
     let cls = wide("VdropPick");
     let mut wc = WNDCLASSW {
@@ -1669,6 +1942,10 @@ unsafe fn open_picker(app_ptr: *mut App, mode: PickMode) {
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     );
     picker_reload(hwnd);
+    *app.pick.lock().unwrap() = hwnd;
+    // 同样要显式显示，缺 WS_VISIBLE 时窗口只创建不出现
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
     SetForegroundWindow(hwnd);
 }
 
@@ -1721,7 +1998,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 canvas: None,
                 page: Mutex::new(0),
                 hover: Mutex::new(H_NONE),
-                edit: Mutex::new(std::ptr::null_mut()),
+                dlg: Mutex::new(std::ptr::null_mut()),
+                pick: Mutex::new(std::ptr::null_mut()),
                 hit: Mutex::new(Hits::default()),
                 tip: Mutex::new(String::new()),
                 toast: Mutex::new((String::new(), 0)),
@@ -1854,9 +2132,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let app = &mut *app_ptr;
-            if !app.edit.lock().unwrap().is_null() {
-                stop_edit(app, true);
-            }
             let scale = app.dpi as f32 / 96.0;
             let dx = (lp & 0xffff) as i16 as i32 as f32 / scale;
             let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
@@ -1908,7 +2183,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                H_CHG0 => start_name_edit(app),
+                H_CHG0 => open_name_dialog(app_ptr),
                 H_CHG1 => open_picker(app_ptr, PickMode::Local),
                 H_CHG2 => open_picker(app_ptr, PickMode::Phone),
                 _ => {}
@@ -1916,27 +2191,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_COMMAND => {
-            if app_ptr.is_null() {
-                return 0;
-            }
-            let app = &mut *app_ptr;
-            let id = (wp & 0xffff) as i32;
-            let notif = ((wp >> 16) & 0xffff) as u32;
-            let ctl = lp as HWND;
-            let cur = *app.edit.lock().unwrap();
-            if !cur.is_null() && ctl == cur {
-                // 编辑框会发一堆通知（EN_SETFOCUS / EN_CHANGE / EN_KILLFOCUS…），
-                // 只有我们自己发的 0 通知才是「确定 / 取消」，其余不能当成确认
-                if notif == 0 {
-                    if id == ID_NAME_OK {
-                        stop_edit(app, true);
-                    } else if id == ID_NAME_CANCEL {
-                        stop_edit(app, false);
-                    }
-                } else if notif == EN_KILLFOCUS_ID {
-                    stop_edit(app, true);
-                }
-            }
+            // 改名已经改走独立弹窗，主窗口不再处理编辑框通知
+            let _ = (wp, lp);
             0
         }
         WM_DROPFILES => {
