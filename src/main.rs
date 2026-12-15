@@ -39,7 +39,7 @@ const TITLE_H: f32 = 44.0;
 /// 右侧第二行：页面标题 + 功能按钮，独立成一条
 const BAR_H: f32 = 64.0;
 const SIDE_W: f32 = 180.0;
-const FOOT_BAR_H: f32 = 44.0;
+const FOOT_BAR_H: f32 = 30.0;
 const FOOT_Y: f32 = LOG_H - FOOT_BAR_H;
 
 // 浅色主题（0xRRGGBB，直接喂给 Direct2D）
@@ -359,14 +359,24 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.line(ix + 10.0, iy + 5.0, ix + 7.0, iy + 1.8, fg, 1.3);
             c.line(ix + 10.0, iy + 5.0, ix + 13.0, iy + 1.8, fg, 1.3);
         } else {
-            // 齿轮：圆环 + 四个齿
+            // 齿轮：外圈 + 八颗齿 + 中间孔
             let bg = if on { C_ACCENT_SOFT } else if hot { C_HOVER } else { C_SIDE };
-            c.circle(ix + 5.0, iy, 5.0, fg);
-            c.circle(ix + 5.0, iy, 2.0, bg);
-            c.fill(ix + 4.2, iy - 7.0, 1.6, 2.2, fg);
-            c.fill(ix + 4.2, iy + 4.8, 1.6, 2.2, fg);
-            c.fill(ix - 2.0, iy - 0.8, 2.2, 1.6, fg);
-            c.fill(ix + 9.8, iy - 0.8, 2.2, 1.6, fg);
+            let (gx, gy) = (ix + 5.0, iy);
+            let dirs = [
+                (1.0f32, 0.0f32),
+                (0.707, 0.707),
+                (0.0, 1.0),
+                (-0.707, 0.707),
+                (-1.0, 0.0),
+                (-0.707, -0.707),
+                (0.0, -1.0),
+                (0.707, -0.707),
+            ];
+            for (dx, dy) in dirs {
+                c.line(gx + dx * 4.4, gy + dy * 4.4, gx + dx * 6.9, gy + dy * 6.9, fg, 2.2);
+            }
+            c.circle(gx, gy, 4.8, fg);
+            c.circle(gx, gy, 2.2, bg);
         }
         c.left(label, r.x + 38.0, r.y, r.w - 42.0, r.h, 12.5, on, if on { C_ACCENT } else { C_TEXT });
     };
@@ -374,9 +384,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     hits.nav_t = Rect::new(8.0, nav_y, SIDE_W - 16.0, 40.0);
     nav(c, hits.nav_t, "传输", page == 0, hover == H_NAV_T, 0);
 
-    // 侧栏底部：设置固定在下方，再往下是版本条
+    // 侧栏底部：设置固定在下方（上方一条分割线），再往下是版本条
     let foot_line = LOG_H - FOOT_BAR_H;
     hits.nav_s = Rect::new(8.0, foot_line - 52.0, SIDE_W - 16.0, 40.0);
+    c.fill(12.0, hits.nav_s.y - 8.0, SIDE_W - 24.0, 1.0, C_LINE);
     nav(c, hits.nav_s, "设置", page == 1, hover == H_NAV_S, 1);
     c.fill(0.0, foot_line, SIDE_W - 1.0, 1.0, C_LINE);
     c.left(
@@ -1914,10 +1925,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ctl = lp as HWND;
             let cur = *app.edit.lock().unwrap();
             if !cur.is_null() && ctl == cur {
-                if id == ID_NAME_OK {
-                    stop_edit(app, true);
-                } else if id == ID_NAME_CANCEL {
-                    stop_edit(app, false);
+                // 编辑框会发一堆通知（EN_SETFOCUS / EN_CHANGE / EN_KILLFOCUS…），
+                // 只有我们自己发的 0 通知才是「确定 / 取消」，其余不能当成确认
+                if notif == 0 {
+                    if id == ID_NAME_OK {
+                        stop_edit(app, true);
+                    } else if id == ID_NAME_CANCEL {
+                        stop_edit(app, false);
+                    }
                 } else if notif == EN_KILLFOCUS_ID {
                     stop_edit(app, true);
                 }

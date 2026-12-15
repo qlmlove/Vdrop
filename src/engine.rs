@@ -994,7 +994,7 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
         }
         let n = tcp.read(&mut buf[got..]).map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut {
-                "拒绝|手机没有回应，可能拒绝了这次连接".to_string()
+                "拒绝|连接超时，手机没有响应".to_string()
             } else {
                 format!("等手机回应出错（{e}）")
             }
