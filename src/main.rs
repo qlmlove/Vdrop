@@ -17,6 +17,7 @@ use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -1853,6 +1854,21 @@ fn main() {
             .collect();
         if !files.is_empty() && forward_to_existing(&files) {
             return;
+        }
+
+        // 单实例：已经有一份在跑，就把它叫到前面来，不再开第二个窗口
+        let mtx_name = wide("Local\\VdropSingleInstance");
+        let _mtx = CreateMutexW(std::ptr::null(), 0, mtx_name.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let old = FindWindowW(wide("VdropMain").as_ptr(), std::ptr::null());
+            if !old.is_null() {
+                if !files.is_empty() {
+                    forward_to_existing(&files);
+                }
+                ShowWindow(old, SW_RESTORE);
+                SetForegroundWindow(old);
+                return;
+            }
         }
 
         register_context_menu();
