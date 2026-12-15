@@ -625,22 +625,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         (String::new(), C_DIM)
     };
     if !text.is_empty() {
-        c.left(&text, cx, FOOT_Y, cw - 170.0, 28.0, 10.5, false, col);
-    }
-    // 状态栏右侧用设备名，不摊 IP
-    if connected {
-        let dev = app.sh.phone_name.lock().unwrap().clone();
-        let right = if dev.is_empty() {
-            let ip = app.sh.ip.lock().unwrap().clone();
-            if ip.is_empty() {
-                "已连接".to_string()
-            } else {
-                format!("已连接 {ip}")
-            }
-        } else {
-            format!("已连接 {dev}")
-        };
-        c.right(&right, cx, FOOT_Y, cw, 28.0, 10.5, false, C_MUTE);
+        c.left(&text, cx, FOOT_Y, cw, 28.0, 10.5, false, col);
     }
 
     // 设备卡悬浮气泡

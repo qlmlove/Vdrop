@@ -1003,6 +1003,12 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
         serde_json::from_slice(&buf[14..total]).map_err(|e| format!("回应解析失败: {e}"))?;
     let text = String::from_utf8_lossy(&buf[14..total]).to_string();
     log(&format!("[hs] <- {}", text.chars().take(400).collect::<String>()));
+    // 回应里带着手机登录的账号（脱敏形式），气泡里直接用它
+    if let Some(acc) = v.get("account").and_then(|a| a.as_str()) {
+        if !acc.trim().is_empty() {
+            *sh.phone_user.lock().unwrap() = acc.to_string();
+        }
+    }
     match v.get("bytes").and_then(|b| b.as_array()).and_then(|a| a.first()).and_then(|x| x.as_i64()) {
         Some(1) => Ok(token),
         Some(11) => Err("手机正连着别的设备，先在手机上断开".into()),
@@ -1038,7 +1044,7 @@ pub fn spawn(sh: Arc<Shared>) {
             // 手上没有会话 token 时，先向手机的 10191 要一次许可，拿到新 token 再建 WS。
             // 扫码进来的 token 是现成的，直接跳过这一步。
             if token.is_empty() {
-                sh.set_state(1, &format!("正在连接 {ip}…"));
+                sh.set_state(1, &format!("正在连接 {}…", sh.display_name()));
                 match handshake(&sh, &ip) {
                     Ok(t) => {
                         log(&format!("[hs] 手机允许连接，token={}…", &t[..8]));
@@ -1094,7 +1100,7 @@ pub fn spawn(sh: Arc<Shared>) {
             match ws_connect(&ip, &token) {
                 Ok(io) => {
                     log("[ws] 握手成功，开始保活");
-                    sh.set_state(2, &format!("已连接 {ip}"));
+                    sh.set_state(2, "已连接");
                     sh.remember(&ip);
                     sh.resume_q.lock().unwrap().clear();
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
@@ -1127,7 +1133,7 @@ pub fn spawn(sh: Arc<Shared>) {
                             if newip != old {
                                 log(&format!("[ws] 手机地址变了: {old} -> {newip}"));
                                 *sh.ip.lock().unwrap() = newip.clone();
-                                sh.set_state(1, &format!("正在连接 {newip}…"));
+                                sh.set_state(1, &format!("正在连接 {}…", sh.display_name()));
                                 continue;
                             }
                         }
