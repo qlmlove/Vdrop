@@ -1,0 +1,1573 @@
+//! 协议核心：云端配对 → 10380 上的 WebSocket 长连接 → 同一 token 走 HTTPS 传文件。
+//!
+//! 这个模块不碰界面，只负责和手机说话。
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+
+pub const GATEWAY: &str = "psuite.vivo.com.cn";
+const USER_ID: &str = "71f6033b2caa9784";
+pub const DEFAULT_PHONE_DIR: &str = "/storage/emulated/0/Download/vivo办公套件";
+
+pub struct Qr {
+    pub n: usize,
+    pub cells: Vec<bool>,
+}
+
+#[derive(Default)]
+pub struct State {
+    /// 0 未连接  1 等待扫码  2 已连接  3 出错
+    pub phase: u8,
+    pub msg: String,
+    pub qr: Option<Qr>,
+}
+
+pub struct Shared {
+    pub st: Mutex<State>,
+    pub token: Mutex<String>,
+    pub ip: Mutex<String>,
+    pub phone_dir: Mutex<String>,
+    pub phone_name: Mutex<String>,
+    pub phone_user: Mutex<String>,
+    /// 最近一次配对用的 sid，手机换 IP 后靠它重新取地址
+    pub sid: Mutex<String>,
+    pub cfg: Mutex<Config>,
+    /// 界面每轮取一次，取走即清空
+    pub notice: Mutex<Option<(String, bool)>>,
+    /// 要发到手机 WS 上的文本，由保活线程每圈取走发送
+    pub outbox: Mutex<Vec<String>>,
+    pub want_pair: AtomicBool,
+    /// 用户点了“断开连接”，保活线程看到就主动关闭 WS
+    pub want_drop: AtomicBool,
+    pub stop: AtomicBool,
+}
+
+impl Shared {
+    pub fn new() -> Arc<Self> {
+        let cfg = Config::load();
+        let phone_dir = cfg.phone_dir.clone();
+        Arc::new(Self {
+            st: Mutex::new(State {
+                phase: 0,
+                msg: "未连接".into(),
+                qr: None,
+            }),
+            token: Mutex::new(String::new()),
+            ip: Mutex::new(String::new()),
+            phone_dir: Mutex::new(phone_dir),
+            phone_name: Mutex::new(String::new()),
+            phone_user: Mutex::new(String::new()),
+            sid: Mutex::new(String::new()),
+            cfg: Mutex::new(cfg),
+            notice: Mutex::new(None),
+            outbox: Mutex::new(Vec::new()),
+            want_pair: AtomicBool::new(false),
+            want_drop: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set_state(&self, phase: u8, msg: &str) {
+        let mut g = self.st.lock().unwrap();
+        g.phase = phase;
+        g.msg = msg.to_string();
+        if phase != 1 {
+            g.qr = None;
+        }
+    }
+
+    fn snapshot(&self) -> (String, String) {
+        (
+            self.ip.lock().unwrap().clone(),
+            self.token.lock().unwrap().clone(),
+        )
+    }
+}
+
+// ---------------- TLS（接受自签证书） ----------------
+
+#[derive(Debug)]
+struct NoVerify;
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _e: &CertificateDer<'_>,
+        _i: &[CertificateDer<'_>],
+        _n: &ServerName<'_>,
+        _o: &[u8],
+        _t: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _m: &[u8],
+        _c: &CertificateDer<'_>,
+        _d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _m: &[u8],
+        _c: &CertificateDer<'_>,
+        _d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ED25519,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+        ]
+    }
+}
+
+fn cfg() -> Arc<ClientConfig> {
+    Arc::new(
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth(),
+    )
+}
+
+fn tls(host: &str, addr: SocketAddr, timeout: Duration) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("连接 {host} 失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+    let conn = ClientConnection::new(cfg(), name).map_err(|e| e.to_string())?;
+    let mut io = StreamOwned::new(conn, tcp);
+    io.conn.complete_io(&mut io.sock).map_err(|e| format!("TLS 失败: {e}"))?;
+    Ok(io)
+}
+
+fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
+    format!("{host}:{port}")
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or_else(|| "地址解析失败".to_string())
+}
+
+// ---------------- HTTP ----------------
+
+pub struct Resp {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+fn http_round(
+    io: &mut StreamOwned<ClientConnection, TcpStream>,
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    chunked: bool,
+) -> Result<Resp, String> {
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if chunked {
+        req.push_str("Transfer-Encoding: chunked\r\n");
+    } else if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    io.write_all(req.as_bytes()).map_err(|e| format!("发送失败: {e}"))?;
+    if let Some(b) = body {
+        if chunked {
+            for part in b.chunks(64 * 1024) {
+                io.write_all(format!("{:x}\r\n", part.len()).as_bytes())
+                    .map_err(|e| e.to_string())?;
+                io.write_all(part).map_err(|e| e.to_string())?;
+                io.write_all(b"\r\n").map_err(|e| e.to_string())?;
+            }
+            io.write_all(b"0\r\n\r\n").map_err(|e| e.to_string())?;
+        } else {
+            io.write_all(b).map_err(|e| format!("发送失败: {e}"))?;
+        }
+    }
+    let _ = io.flush();
+
+    // 先只读到响应头结束，再按 Content-Length / chunked 判断正文收完没有。
+    // 旧版是一直读到连接关闭，手机不回 FIN 就得干等到超时，发送前后各卡好几秒。
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 32768];
+    let head_end = loop {
+        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        match io.read(&mut buf) {
+            Ok(0) => return Err("连接在响应头之前就关了".into()),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) => return Err(format!("读取失败: {e}")),
+        }
+        if raw.len() > 4 * 1024 * 1024 {
+            return Err("响应头过大".into());
+        }
+    };
+
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+    let lower = head.to_ascii_lowercase();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut body = raw[head_end + 4..].to_vec();
+
+    if lower.contains("transfer-encoding: chunked") {
+        loop {
+            if let Some(done) = dechunk_try(&body) {
+                body = done;
+                break;
+            }
+            match io.read(&mut buf) {
+                Ok(0) => {
+                    body = dechunk(&body);
+                    break;
+                }
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+                Err(e) => return Err(format!("读取失败: {e}")),
+            }
+        }
+    } else if let Some(cl) = content_length(&head) {
+        while body.len() < cl {
+            match io.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+                Err(e) => return Err(format!("读取失败: {e}")),
+            }
+        }
+        body.truncate(cl);
+    } else {
+        loop {
+            match io.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+                Err(e) => return Err(format!("读取失败: {e}")),
+            }
+        }
+    }
+    Ok(Resp { status, body })
+}
+
+fn content_length(head: &str) -> Option<usize> {
+    for line in head.lines() {
+        let l = line.to_ascii_lowercase();
+        if let Some(v) = l.strip_prefix("content-length:") {
+            return v.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// 收到完整的 chunked 正文就返回解包结果，否则 None
+fn dechunk_try(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    loop {
+        let p = rest.windows(2).position(|w| w == b"\r\n")?;
+        let line = String::from_utf8_lossy(&rest[..p]).to_string();
+        let size = usize::from_str_radix(line.trim(), 16).ok()?;
+        rest = &rest[p + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+fn dechunk(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    loop {
+        let Some(p) = rest.windows(2).position(|w| w == b"\r\n") else { break };
+        let line = String::from_utf8_lossy(&rest[..p]).to_string();
+        let size = usize::from_str_radix(line.trim(), 16).unwrap_or(0);
+        rest = &rest[p + 2..];
+        if size == 0 || rest.len() < size {
+            if size != 0 {
+                out.extend_from_slice(rest);
+            }
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        if rest.starts_with(b"\r\n") {
+            rest = &rest[2..];
+        }
+    }
+    out
+}
+
+fn id_hex(n: usize) -> String {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37)
+        ^ ((std::process::id() as u64) << 32);
+    let mut s = String::new();
+    for _ in 0..n {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        let v = seed.wrapping_mul(0x2545F4914F6CDD1D);
+        s.push(b"0123456789abcdef"[(v % 16) as usize] as char);
+    }
+    s
+}
+
+fn uuid() -> String {
+    let h = id_hex(32);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+// ---------------- 日志（只写程序目录） ----------------
+
+static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub fn log(msg: &str) {
+    let p = LOG_PATH.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap_or_default();
+        exe.parent()
+            .map(|d| d.join("Vdrop.log"))
+            .unwrap_or_else(|| std::path::PathBuf::from("Vdrop.log"))
+    });
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+// ---------------- 云端配对 ----------------
+
+fn gw(method: &str, path: &str, headers: &[(&str, String)], body: Option<&[u8]>) -> Result<Resp, String> {
+    let addr = resolve(GATEWAY, 443)?;
+    let mut io = tls(GATEWAY, addr, Duration::from_secs(10))?;
+    http_round(&mut io, method, path, GATEWAY, headers, body, false)
+}
+
+fn get_sid() -> Result<String, String> {
+    let r = gw("GET", "/vbusiness/scan/sid", &[("userId", USER_ID.to_string())], None)?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&r.body).map_err(|e| format!("sid 解析失败: {e}"))?;
+    if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
+        return Err(format!("sid 接口返回异常: {}", String::from_utf8_lossy(&r.body)));
+    }
+    v["data"]["sid"].as_str().map(String::from).ok_or_else(|| "没有 sid".into())
+}
+
+fn poll_phone(sid: &str) -> Result<(String, serde_json::Value), String> {
+    let body = format!("{{\"sid\":\"{sid}\"}}");
+    let mut last = String::new();
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(1500));
+        let r = match gw(
+            "POST",
+            "/vbusiness/scan/getPhone",
+            &[("userId", USER_ID.to_string()), ("Content-Type", "application/json".into())],
+            Some(body.as_bytes()),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        let text = String::from_utf8_lossy(&r.body).to_string();
+        let v: serde_json::Value = match serde_json::from_slice(&r.body) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        match v.get("code").and_then(|c| c.as_i64()) {
+            Some(0) => {
+                let mut data = v["data"].clone();
+                if let Some(s) = data.as_str().map(String::from) {
+                    if let Ok(inner) = serde_json::from_str::<serde_json::Value>(&s) {
+                        data = inner;
+                    }
+                }
+                let ip = match data.get("ip") {
+                    Some(serde_json::Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .find(|s| {
+                            s.starts_with("192.168.") || s.starts_with("10.") || s.starts_with("172.")
+                        })
+                        .unwrap_or("")
+                        .to_string(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                if ip.is_empty() {
+                    return Err("手机没上报局域网地址".into());
+                }
+                return Ok((ip, data));
+            }
+            Some(10003) => continue,
+            _ => {
+                last = text;
+                continue;
+            }
+        }
+    }
+    Err(format!("等待超时 {last}"))
+}
+
+/// 手机换了局域网 IP 之后，用同一个 sid 再问一次当前地址（只问一次）
+fn fetch_ip(sid: &str) -> Option<String> {
+    if sid.is_empty() {
+        return None;
+    }
+    let body = format!("{{\"sid\":\"{sid}\"}}");
+    let r = gw(
+        "POST",
+        "/vbusiness/scan/getPhone",
+        &[("userId", USER_ID.to_string()), ("Content-Type", "application/json".into())],
+        Some(body.as_bytes()),
+    )
+    .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&r.body).ok()?;
+    if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
+        return None;
+    }
+    let mut data = v["data"].clone();
+    if let Some(s) = data.as_str().map(String::from) {
+        if let Ok(inner) = serde_json::from_str::<serde_json::Value>(&s) {
+            data = inner;
+        }
+    }
+    let ip = match data.get("ip") {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| x.as_str())
+            .find(|s| s.starts_with("192.168.") || s.starts_with("10.") || s.starts_with("172."))
+            .unwrap_or("")
+            .to_string(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    if ip.is_empty() {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+/// 生成二维码并等手机扫，成功即写入 ip/token
+fn do_pair(sh: &Arc<Shared>) {
+    sh.set_state(1, "正在生成二维码…");
+    let token = id_hex(64);
+    let (mac, device, name) = {
+        let c = sh.cfg.lock().unwrap();
+        (c.mac.clone(), c.device.clone(), c.name.clone())
+    };
+    let sid = match get_sid() {
+        Ok(s) => s,
+        Err(e) => {
+            sh.set_state(3, &format!("获取会话失败: {e}"));
+            return;
+        }
+    };
+    // mac 留空时不下发这个参数（官方未登录时也是 mac= 空）
+    let url = if mac.trim().is_empty() {
+        format!(
+            "https://{GATEWAY}/vbusiness?s={sid}&f=pc&t={token}&u=&d={name}&mac=&ls=false&pb=0&id={device}"
+        )
+    } else {
+        format!(
+            "https://{GATEWAY}/vbusiness?s={sid}&f=pc&t={token}&u=&d={name}&mac={}&ls=false&pb=0&id={device}",
+            mac.to_lowercase()
+        )
+    };
+    *sh.sid.lock().unwrap() = sid.clone();
+
+    log(&format!("[pair] sid={sid} token={}", &token[..8]));
+    log(&format!("[pair] url={url}"));
+    match qrcode::QrCode::new(url.as_bytes()) {
+        Ok(code) => {
+            let n = code.width();
+            let cells = code
+                .to_colors()
+                .into_iter()
+                .map(|c| c == qrcode::Color::Dark)
+                .collect();
+            {
+                let mut g = sh.st.lock().unwrap();
+                g.phase = 1;
+                g.msg = "请用手机扫描二维码".into();
+                g.qr = Some(Qr { n, cells });
+            }
+        }
+        Err(e) => {
+            sh.set_state(3, &format!("二维码生成失败: {e}"));
+            return;
+        }
+    }
+
+    match poll_phone(&sid) {
+        Ok((ip, data)) => {
+            log(&format!("[pair] 手机上报 ip={ip} data={data}"));
+            *sh.ip.lock().unwrap() = ip.clone();
+            *sh.token.lock().unwrap() = token;
+            if let Some(u) = data.get("userName").and_then(|x| x.as_str()) {
+                *sh.phone_user.lock().unwrap() = u.to_string();
+            }
+            if let Some(d) = data.get("deviceName").and_then(|x| x.as_str()) {
+                *sh.phone_name.lock().unwrap() = d.to_string();
+            }
+            sh.set_state(2, &format!("已连接 {ip}"));
+        }
+        Err(e) => {
+            // 二维码过期就静默换一张，别把用户扔到错误页
+            if e.starts_with("等待超时") {
+                sh.set_state(1, "二维码已过期，正在刷新…");
+                sh.want_pair.store(true, Ordering::Relaxed);
+            } else {
+                sh.set_state(3, &format!("等待手机失败: {e}"));
+            }
+        }
+    }
+}
+
+// ---------------- WebSocket 长连接 ----------------
+
+pub fn ws_connect(ip: &str, token: &str) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+    let addr = resolve(ip, 10380)?;
+    let mut io = tls(ip, addr, Duration::from_secs(6))?;
+    let req = format!(
+        "GET /ws/heart-beat HTTP/1.1\r\nHost: {ip}:10380\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: v1.hc.vivo.com.cn, {token}\r\n\r\n"
+    );
+    io.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = io.flush();
+
+    let mut head = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+        match io.read(&mut one) {
+            Ok(0) => return Err("握手时被关闭".into()),
+            Ok(_) => {
+                head.push(one[0]);
+                if head.len() >= 4 && &head[head.len() - 4..] == b"\r\n\r\n" {
+                    break;
+                }
+                if head.len() > 8192 {
+                    return Err("响应头过长".into());
+                }
+            }
+            Err(e) => return Err(format!("握手读失败: {e}")),
+        }
+    }
+    let first = String::from_utf8_lossy(&head)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if !first.contains("101") {
+        return Err(format!("未升级为 WebSocket: {first}"));
+    }
+    Ok(io)
+}
+
+enum Frame {
+    More,
+    Data(u8, Vec<u8>),
+    Close(u16, String),
+}
+
+/// 从缓冲区里切出一整帧，切不下来就说明还没收全。
+/// 用缓冲解析是为了让读超时不会把帧边界读歪。
+fn parse_frame(buf: &mut Vec<u8>) -> Frame {
+    if buf.len() < 2 {
+        return Frame::More;
+    }
+    let op = buf[0] & 0x0f;
+    let masked = buf[1] & 0x80 != 0;
+    let mut len = (buf[1] & 0x7f) as usize;
+    let mut pos = 2;
+    if len == 126 {
+        if buf.len() < pos + 2 {
+            return Frame::More;
+        }
+        len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        pos += 2;
+    } else if len == 127 {
+        if buf.len() < pos + 8 {
+            return Frame::More;
+        }
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&buf[pos..pos + 8]);
+        len = u64::from_be_bytes(b).min(16 * 1024 * 1024) as usize;
+        pos += 8;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        if buf.len() < pos + 4 {
+            return Frame::More;
+        }
+        mask.copy_from_slice(&buf[pos..pos + 4]);
+        pos += 4;
+    }
+    if buf.len() < pos + len {
+        return Frame::More;
+    }
+    let mut payload = buf[pos..pos + len].to_vec();
+    buf.drain(..pos + len);
+    if masked {
+        for i in 0..payload.len() {
+            payload[i] ^= mask[i % 4];
+        }
+    }
+    if op == 0x8 {
+        let code = if payload.len() >= 2 {
+            u16::from_be_bytes([payload[0], payload[1]])
+        } else {
+            0
+        };
+        let reason = String::from_utf8_lossy(&payload[2.min(payload.len())..]).to_string();
+        return Frame::Close(code, reason);
+    }
+    Frame::Data(op, payload)
+}
+
+fn is_would_block(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn write_frame<S: Write>(io: &mut S, opcode: u8, payload: &[u8]) -> Result<(), String> {
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | opcode);
+    let len = payload.len();
+    if len < 126 {
+        out.push(0x80 | len as u8);
+    } else if len < 65536 {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    out.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i % 4]);
+    }
+    io.write_all(&out).map_err(|e| e.to_string())
+}
+
+/// 官方客户端每 5 秒发一次这个，手机靠它判断电脑还活着
+const HEARTBEAT: &str = "{\"state\":\"normal\"}";
+const HB_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 挂着连接不放，直到出错为止
+fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStream>) {
+    let _ = io.sock.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_hb = std::time::Instant::now() - HB_INTERVAL;
+
+    loop {
+        if sh.stop.load(Ordering::Relaxed) || sh.want_drop.load(Ordering::Relaxed) {
+            let _ = write_frame(&mut io, 0x8, &[0x03, 0xe8]);
+            let _ = io.flush();
+            return;
+        }
+
+        if last_hb.elapsed() >= HB_INTERVAL {
+            if write_frame(&mut io, 0x1, HEARTBEAT.as_bytes()).is_err() {
+                log("[ws] 心跳写入失败，连接已断");
+                return;
+            }
+            let _ = io.flush();
+            last_hb = std::time::Instant::now();
+        }
+
+        // 把别的线程想发给手机的消息发出去（比如接收完成回执）
+        let pending: Vec<String> = {
+            let mut q = sh.outbox.lock().unwrap();
+            if q.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *q)
+            }
+        };
+        for m in pending {
+            log(&format!("[ws] -> {}", m.chars().take(300).collect::<String>()));
+            if write_frame(&mut io, 0x1, m.as_bytes()).is_err() {
+                log("[ws] 发送失败，连接已断");
+                return;
+            }
+            let _ = io.flush();
+        }
+
+        let mut tmp = [0u8; 8192];
+        match io.read(&mut tmp) {
+            Ok(0) => {
+                log("[ws] 手机关闭了连接(EOF)");
+                return;
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if is_would_block(&e) => continue,
+            Err(e) => {
+                log(&format!("[ws] 读取出错: {e}"));
+                return;
+            }
+        }
+
+        loop {
+            match parse_frame(&mut buf) {
+                Frame::More => break,
+                Frame::Close(code, reason) => {
+                    log(&format!("[ws] 收到关闭帧 code={code} reason={reason}"));
+                    return;
+                }
+                Frame::Data(op, payload) => match op {
+                    0x9 => {
+                        if write_frame(&mut io, 0xA, &payload).is_err() {
+                            return;
+                        }
+                        let _ = io.flush();
+                    }
+                    0x1 => {
+                        let text = String::from_utf8_lossy(&payload).to_string();
+                        let brief: String = text.chars().take(2000).collect();
+                        log(&format!("[ws] <- {brief}"));
+                        if text.contains("UPDATE_DEVICE_INFO") {
+                            let name = serde_json::from_str::<serde_json::Value>(
+                                text.split_once("UPDATE_DEVICE_INFO:")
+                                    .map(|x| x.1)
+                                    .unwrap_or("{}"),
+                            )
+                            .ok()
+                            .and_then(|v| {
+                                v.get("mobileDeviceId")
+                                    .and_then(|x| x.as_str())
+                                    .map(String::from)
+                            });
+                            if let Some(n) = name {
+                                if !n.is_empty() {
+                                    *sh.phone_name.lock().unwrap() = n;
+                                }
+                            }
+                        }
+                        if text.contains("FILE_TRANS_TAG") || text.contains("SHARE_TRANS_FILE") {
+                            let items = parse_incoming(&text);
+                            log(&format!("[ws] 识别到手机分享 {} 个文件", items.len()));
+                            if !items.is_empty() {
+                                spawn_pull(sh, items);
+                            }
+                        }
+                        if text.contains("state") && text.contains("normal") {
+                            let mut g = sh.st.lock().unwrap();
+                            if g.phase != 2 {
+                                g.phase = 2;
+                                g.msg = "已连接".into();
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+}
+
+/// 取本机连到手机时会用的那块网卡地址
+fn local_ip(remote: &str) -> String {
+    if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if s.connect((remote, 10380)).is_ok() {
+            if let Ok(a) = s.local_addr() {
+                return a.ip().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 手机界面上显示的电脑名来自这条 SHADOW_LIKE:startup 里的 pcDeviceName。
+/// 官方 pcDeviceId 只取设备号前 6 位，connectType 在扫码模式下是 SCAN。
+fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
+    let (device, name, open_id, account) = {
+        let c = sh.cfg.lock().unwrap();
+        (c.device.clone(), c.name.clone(), c.account_open_id.clone(), c.account_name.clone())
+    };
+    let short: String = device.chars().take(6).collect();
+    let body = serde_json::json!({
+        "type": "startup",
+        "data": {
+            "version": 1,
+            "pcInfo": {
+                "ip": local_ip(remote),
+                "pcDeviceId": short,
+                "pcDeviceName": name,
+                "key": id_hex(32),
+                "iv": id_hex(16),
+                "accountOpenId": open_id,
+                "accountName": account,
+                "connectType": "SCAN",
+            },
+            "appInfo": [],
+        }
+    });
+    format!("SHADOW_LIKE:{body}")
+}
+
+pub fn spawn(sh: Arc<Shared>) {
+    std::thread::spawn(move || {
+        while !sh.stop.load(Ordering::Relaxed) {
+            if sh.want_pair.swap(false, Ordering::Relaxed) {
+                do_pair(&sh);
+                continue;
+            }
+            let (ip, token) = sh.snapshot();
+            if ip.is_empty() || token.is_empty() {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            log(&format!("[ws] 尝试连接 {ip}"));
+            match ws_connect(&ip, &token) {
+                Ok(io) => {
+                    log("[ws] 握手成功，开始保活");
+                    sh.set_state(2, &format!("已连接 {ip}"));
+                    // 告诉手机本机名字，手机界面上的电脑名就取这里
+                    if let Ok(mut q) = sh.outbox.lock() {
+                        q.push(shadow_like(&sh, &ip));
+                    }
+                    ws_keepalive(&sh, io);
+                    log("[ws] 保活结束，尝试重连");
+                    // 用户主动点了“断开连接”：不复用旧会话，直接回扫码界面
+                    if sh.want_drop.swap(false, Ordering::Relaxed) {
+                        log("[ws] 用户主动断开，重新出码");
+                        *sh.ip.lock().unwrap() = String::new();
+                        *sh.token.lock().unwrap() = String::new();
+                        sh.set_state(1, "已断开，正在重新出码…");
+                        sh.want_pair.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    // 手机 10380 在会话存续期内是可连的，先自己接回几次，免得让用户重新扫码
+                    let mut back = false;
+                    for _ in 0..3 {
+                        if sh.stop.load(Ordering::Relaxed) || sh.want_pair.load(Ordering::Relaxed) {
+                            back = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(800));
+                        if let Ok(io2) = ws_connect(&ip, &token) {
+                            log("[ws] 重连成功");
+                            sh.set_state(2, &format!("已连接 {ip}"));
+                            ws_keepalive(&sh, io2);
+                            log("[ws] 重连后再次断开");
+                            if sh.want_drop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+                    if back {
+                        continue;
+                    }
+                    // 自动重连也没成功：直接回到扫码界面重新出码，不用等用户点按钮
+                    log("[ws] 重连失败，自动重新出码");
+                    *sh.ip.lock().unwrap() = String::new();
+                    *sh.token.lock().unwrap() = String::new();
+                    sh.set_state(1, "连接已断开，正在重新出码…");
+                    sh.want_pair.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    log(&format!("[ws] 连接失败: {e}"));
+                    // 手机可能换了 IP（DHCP 续租/路由器重分配），用 sid 再问一次地址
+                    let sid = sh.sid.lock().map(|s| s.clone()).unwrap_or_default();
+                    if !sid.is_empty() {
+                        if let Some(newip) = fetch_ip(&sid) {
+                            let old = sh.ip.lock().map(|s| s.clone()).unwrap_or_default();
+                            if newip != old {
+                                log(&format!("[ws] 手机地址变了: {old} -> {newip}"));
+                                *sh.ip.lock().unwrap() = newip.clone();
+                                sh.set_state(2, &format!("已连接 {newip}"));
+                                continue;
+                            }
+                        }
+                    }
+                    // 手机没开 10380（会话已结束），静默等待用户扫码
+                    sh.set_state(0, "未连接，点“扫码连接”开始");
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        }
+    });
+}
+
+// ---------------- 传文件 ----------------
+
+fn phone_request(
+    ip: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+    chunked: bool,
+) -> Result<Resp, String> {
+    let addr = resolve(ip, 10380)?;
+    let mut io = tls(ip, addr, Duration::from_secs(20))?;
+    let host = format!("{ip}:10380");
+    let mut headers = vec![
+        ("newToken", token.to_string()),
+        ("X-ES-HTTP-VERSION", "1".to_string()),
+    ];
+    if let Some(ct) = content_type {
+        headers.push(("Content-Type", ct.to_string()));
+    }
+    http_round(&mut io, method, path, &host, &headers, body, chunked)
+}
+
+// ---------------- 配置 ----------------
+
+#[derive(Clone)]
+pub struct Config {
+    pub mac: String,
+    pub device: String,
+    /// 显示在手机上的电脑名（二维码里的 d=）
+    pub name: String,
+    pub phone_dir: String,
+    pub recv_dir: String,
+    /// 手机端卡片上可能用来拼名字的账号信息（非登录态，仅展示用）
+    pub account_open_id: String,
+    pub account_name: String,
+}
+
+pub fn data_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// 电脑名默认取本机主机名（官方客户端也是发这个）
+pub fn default_name() -> String {
+    use windows_sys::Win32::System::WindowsProgramming::GetComputerNameW;
+    unsafe {
+        let mut buf = [0u16; 64];
+        let mut n = buf.len() as u32;
+        if GetComputerNameW(buf.as_mut_ptr(), &mut n) != 0 && n > 0 {
+            let s = String::from_utf16_lossy(&buf[..n as usize]);
+            if !s.trim().is_empty() {
+                return s;
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Vdrop".to_string())
+}
+
+/// 本机蓝牙网卡地址（12 位大写十六进制）。
+/// 官方二维码里的 mac= 就是它，手机拿这个地址做 BLE 预连接取设备名。
+pub fn detect_bt_mac() -> Option<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 16 * 1024;
+        let mut buf = vec![0u8; size as usize];
+        let mut rc = GetAdaptersAddresses(
+            2, // AF_INET
+            flags,
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut size,
+        );
+        if rc == 111 {
+            buf = vec![0u8; size as usize];
+            rc = GetAdaptersAddresses(
+                2,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+        }
+        if rc != 0 {
+            return None;
+        }
+        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        let mut bt: Option<String> = None;
+        let mut any: Option<String> = None;
+        while !p.is_null() {
+            let a = &*p;
+            if a.PhysicalAddressLength == 6 {
+                let mac: String = a.PhysicalAddress[..6]
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect();
+                let desc = if a.Description.is_null() {
+                    String::new()
+                } else {
+                    let mut n = 0usize;
+                    while *a.Description.add(n) != 0 {
+                        n += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(a.Description, n))
+                };
+                let d = desc.to_lowercase();
+                if bt.is_none() && (d.contains("bluetooth") || d.contains("蓝牙")) {
+                    bt = Some(mac.clone());
+                }
+                if any.is_none() {
+                    any = Some(mac);
+                }
+            }
+            p = a.Next;
+        }
+        bt.or(any)
+    }
+}
+
+/// 读出所有本机网卡 MAC，用来判断配置里的旧值是否还有效
+fn local_macs() -> Vec<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 16 * 1024;
+        let mut buf = vec![0u8; size as usize];
+        let mut rc = GetAdaptersAddresses(
+            2,
+            flags,
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut size,
+        );
+        if rc == 111 {
+            buf = vec![0u8; size as usize];
+            rc = GetAdaptersAddresses(
+                2,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+        }
+        let mut out = Vec::new();
+        if rc != 0 {
+            return out;
+        }
+        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !p.is_null() {
+            let a = &*p;
+            if a.PhysicalAddressLength == 6 {
+                out.push(
+                    a.PhysicalAddress[..6]
+                        .iter()
+                        .map(|b| format!("{b:02X}"))
+                        .collect::<String>(),
+                );
+            }
+            p = a.Next;
+        }
+        out
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let mut c = Config {
+            mac: "3EB2D1697555".to_string(),
+            device: String::new(),
+            name: default_name(),
+            phone_dir: DEFAULT_PHONE_DIR.to_string(),
+            recv_dir: String::new(),
+            account_open_id: String::new(),
+            account_name: String::new(),
+        };
+        let mut need_save = false;
+        if let Ok(s) = std::fs::read_to_string(data_dir().join("config.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+                // 老版本配置里没有 name/recvDir，补上让配置自解释
+                if v.get("name").is_none() || v.get("recvDir").is_none() {
+                    need_save = true;
+                }
+                if v.get("name").and_then(|x| x.as_str()).map(|x| x.trim().is_empty()).unwrap_or(false) {
+                    need_save = true;
+                }
+                // 允许空值：留空 = 故意不下发 mac
+                if let Some(x) = v.get("mac").and_then(|x| x.as_str()) {
+                    c.mac = x.to_string();
+                }
+                if let Some(x) = v.get("device").and_then(|x| x.as_str()) {
+                    if !x.is_empty() {
+                        c.device = x.to_string();
+                    }
+                }
+                if let Some(x) = v.get("phoneDir").and_then(|x| x.as_str()) {
+                    if !x.is_empty() {
+                        c.phone_dir = x.to_string();
+                    }
+                }
+                if let Some(x) = v.get("recvDir").and_then(|x| x.as_str()) {
+                    c.recv_dir = x.to_string();
+                }
+                if let Some(x) = v.get("name").and_then(|x| x.as_str()) {
+                    if !x.trim().is_empty() {
+                        c.name = x.to_string();
+                    }
+                }
+                if let Some(x) = v.get("accountOpenId").and_then(|x| x.as_str()) {
+                    c.account_open_id = x.to_string();
+                }
+                if let Some(x) = v.get("accountName").and_then(|x| x.as_str()) {
+                    c.account_name = x.to_string();
+                }
+            }
+        }
+        if c.device.is_empty() {
+            c.device = format!("vd7k2m{}", id_hex(19));
+            need_save = true;
+        }
+        // mac 用本机真实网卡地址（优先蓝牙），配置里的旧值对不上就替换；
+        // 配置里留空表示故意不下发 mac，不要自动填回去
+        if !c.mac.trim().is_empty() {
+            if let Some(m) = detect_bt_mac() {
+                let known = local_macs();
+                if !known.iter().any(|x| x.eq_ignore_ascii_case(&c.mac)) {
+                    log(&format!("[cfg] mac {} 不在本机网卡里，改用 {}", c.mac, m));
+                    c.mac = m;
+                    need_save = true;
+                }
+            }
+        }
+        if need_save {
+            c.save();
+        }
+        c
+    }
+
+    pub fn save(&self) {
+        let v = serde_json::json!({
+            "mac": self.mac,
+            "device": self.device,
+            "name": self.name,
+            "phoneDir": self.phone_dir,
+            "recvDir": self.recv_dir,
+            "accountOpenId": self.account_open_id,
+            "accountName": self.account_name,
+        });
+        let _ = std::fs::write(
+            data_dir().join("config.json"),
+            serde_json::to_string_pretty(&v).unwrap_or_default(),
+        );
+    }
+}
+
+// ---------------- 手机目录 ----------------
+
+/// 列出一层子目录，返回 (名字, 绝对路径)
+pub fn list_dirs(sh: &Arc<Shared>, path: &str) -> Result<Vec<(String, String)>, String> {
+    let (ip, token) = sh.snapshot();
+    if ip.is_empty() || token.is_empty() {
+        return Err("还没连接手机".into());
+    }
+    let body = serde_json::json!({
+        "category": "",
+        "data": path,
+        "fileCount": 0,
+        "sortCondition": 0,
+        "groupBy": 0,
+        "type": "REQUEST_POSTS_FILELIST",
+        "pageIndex": 0,
+        "pageNumber": 200,
+        "firstFlag": false,
+    })
+    .to_string();
+    let r = phone_request(
+        &ip,
+        &token,
+        "POST",
+        "/pc_file_manager/channel",
+        Some(body.as_bytes()),
+        Some("application/json"),
+        false,
+    )?;
+    if r.status != 200 {
+        return Err(format!("列目录失败 HTTP {}", r.status));
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&r.body).map_err(|e| format!("返回解析失败: {e}"))?;
+    let mut out = Vec::new();
+    if let Some(list) = v.get("dataList").and_then(|x| x.as_array()) {
+        for item in list {
+            if item.get("isDirectory").and_then(|x| x.as_bool()) != Some(true) {
+                continue;
+            }
+            let name = item
+                .get("fileName")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let full = item
+                .get("savePath")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() && !full.is_empty() {
+                out.push((name, full));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    Ok(out)
+}
+
+pub fn parent_of(path: &str) -> String {
+    let p = path.trim_end_matches('/');
+    match p.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => p[..i].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+// ---------------- 手机 → 电脑 ----------------
+//
+// 手机在 WS 上推一条 FILE_TRANS_TAG: 消息（里面是文件路径和大小），
+// 电脑收到后自己调 /pc_file_manager/download_info + /download 把 tar 拉回来。
+
+pub fn recv_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("接收")))
+        .unwrap_or_else(|| std::path::PathBuf::from("接收"))
+}
+
+#[derive(Clone)]
+pub struct Incoming {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
+fn collect_files(v: &serde_json::Value, out: &mut Vec<Incoming>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            let p = m
+                .get("path")
+                .and_then(|x| x.as_str())
+                .or_else(|| m.get("filePath").and_then(|x| x.as_str()));
+            if let Some(p) = p {
+                if p.starts_with('/') {
+                    let name = m
+                        .get("fileName")
+                        .and_then(|x| x.as_str())
+                        .map(String::from)
+                        .or_else(|| p.rsplit('/').next().map(String::from))
+                        .unwrap_or_default();
+                    let size = m.get("fileSize").and_then(|x| x.as_u64()).unwrap_or(0);
+                    out.push(Incoming {
+                        path: p.to_string(),
+                        name,
+                        size,
+                    });
+                }
+            }
+            for (_, vv) in m {
+                collect_files(vv, out);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for x in a {
+                collect_files(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 从 WS 文本帧里挖出手机要传的文件列表
+pub fn parse_incoming(text: &str) -> Vec<Incoming> {
+    let mut out = Vec::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        collect_files(&v, &mut out);
+    }
+    if out.is_empty() {
+        // 消息可能带前缀，从第一个括号处再试一次
+        if let Some(i) = text.find(['[', '{']) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text[i..]) {
+                collect_files(&v, &mut out);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|i| seen.insert(i.path.clone()));
+    out
+}
+
+fn safe_name(name: &str, index: usize) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name).trim();
+    let base = if base.is_empty() {
+        format!("文件_{index}")
+    } else {
+        base.to_string()
+    };
+    base.chars()
+        .map(|c| if c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            '_'
+        } else {
+            c
+        })
+        .collect()
+}
+
+pub fn pull(sh: &Arc<Shared>, items: &[Incoming]) -> Result<String, String> {
+    let id = uuid();
+    let r = pull_inner(sh, items, &id);
+    // 手机在等这条回执，收不到就卡在 99%
+    let ok = r.is_ok();
+    let msg = serde_json::json!({
+        "successCount": if ok { items.len().max(1) } else { 0 },
+        "id": id,
+    });
+    let cmd = if ok { "TRANS_FILE_SUCCESS:" } else { "TRANS_FILE_FAIL:" };
+    sh.outbox.lock().unwrap().push(format!("{cmd}{msg}"));
+    r
+}
+
+fn pull_inner(sh: &Arc<Shared>, items: &[Incoming], id: &str) -> Result<String, String> {
+    let (ip, token) = sh.snapshot();
+    if ip.is_empty() || token.is_empty() {
+        return Err("还没连接手机".into());
+    }
+    let total: u64 = items.iter().map(|i| i.size).sum();
+    let list: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+    let body = serde_json::json!({
+        "downloadList": list,
+        "type": "FROM_PC_FILE_MANAGER",
+        "total": total,
+    })
+    .to_string();
+    let t0 = std::time::Instant::now();
+    log(&format!("[recv] 登记 {} 个文件，共 {} 字节", items.len(), total));
+
+    let r1 = phone_request(
+        &ip,
+        &token,
+        "POST",
+        &format!("/pc_file_manager/download_info?id={id}"),
+        Some(body.as_bytes()),
+        Some("application/json"),
+        false,
+    )?;
+    log(&format!(
+        "[recv] 登记返回 {} {} ({}ms)",
+        r1.status,
+        String::from_utf8_lossy(&r1.body).chars().take(200).collect::<String>(),
+        t0.elapsed().as_millis()
+    ));
+
+    let r2 = phone_request(
+        &ip,
+        &token,
+        "GET",
+        &format!("/pc_file_manager/download?id={id}"),
+        None,
+        None,
+        false,
+    )?;
+    log(&format!(
+        "[recv] 下载返回 {}，{} 字节 ({}ms)",
+        r2.status,
+        r2.body.len(),
+        t0.elapsed().as_millis()
+    ));
+    if r2.status != 200 {
+        return Err(format!("下载失败 HTTP {}", r2.status));
+    }
+
+    let files = crate::tar::parse(&r2.body);
+    let dir = {
+        let custom = sh.cfg.lock().map(|c| c.recv_dir.clone()).unwrap_or_default();
+        if custom.trim().is_empty() {
+            recv_dir()
+        } else {
+            std::path::PathBuf::from(custom)
+        }
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败: {e}"))?;
+    let mut saved = 0usize;
+    for (idx, (name, data)) in files.iter().enumerate() {
+        let fname = safe_name(name, idx);
+        let mut target = dir.join(&fname);
+        let mut n = 1;
+        while target.exists() {
+            let stem = fname
+                .rsplit_once('.')
+                .map(|(a, b)| (a.to_string(), format!(".{b}")))
+                .unwrap_or((fname.clone(), String::new()));
+            target = dir.join(format!("{}({n}){}", stem.0, stem.1));
+            n += 1;
+        }
+        std::fs::write(&target, data).map_err(|e| format!("写 {} 失败: {e}", target.display()))?;
+        saved += 1;
+    }
+    let bytes: usize = files.iter().map(|f| f.1.len()).sum();
+    Ok(format!(
+        "已接收 {} 个文件，共 {}",
+        saved.max(1),
+        human_size(bytes as u64)
+    ))
+}
+
+/// 收到手机分享就开个线程去拉
+fn spawn_pull(sh: &Arc<Shared>, items: Vec<Incoming>) {
+    let sh2 = Arc::clone(sh);
+    {
+        let mut g = sh.st.lock().unwrap();
+        g.msg = format!("正在接收 {} 个文件…", items.len());
+    }
+    std::thread::spawn(move || {
+        let r = pull(&sh2, &items);
+        let (text, ok) = match r {
+            Ok(s) => (s, true),
+            Err(e) => (format!("接收失败：{e}"), false),
+        };
+        log(&format!("[recv] {text}"));
+        *sh2.notice.lock().unwrap() = Some((text, ok));
+        let mut g = sh2.st.lock().unwrap();
+        let ip = sh2.ip.lock().unwrap().clone();
+        g.msg = if ip.is_empty() {
+            "未连接".into()
+        } else {
+            format!("已连接 {ip}")
+        };
+    });
+}
+
+fn human_size(n: u64) -> String {
+    const K: f64 = 1024.0;
+    let f = n as f64;
+    if f < K {
+        format!("{n} 字节")
+    } else if f < K * K {
+        format!("{:.1} KB", f / K)
+    } else if f < K * K * K {
+        format!("{:.1} MB", f / (K * K))
+    } else {
+        format!("{:.2} GB", f / (K * K * K))
+    }
+}
+
+/// 把一个或多个本地文件推进手机目录
+pub fn upload(sh: &Arc<Shared>, files: &[std::path::PathBuf]) -> Result<String, String> {
+    let (ip, token) = sh.snapshot();
+    if ip.is_empty() || token.is_empty() {
+        return Err("还没连接手机".into());
+    }
+    let dest = sh.phone_dir.lock().unwrap().clone();
+
+    let mut entries = Vec::new();
+    for f in files {
+        if !f.is_file() {
+            return Err(format!("不是文件: {}", f.display()));
+        }
+        let name = f
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .ok_or_else(|| "文件名异常".to_string())?;
+        let data = std::fs::read(f).map_err(|e| format!("读取 {} 失败: {e}", f.display()))?;
+        entries.push(crate::tar::Entry { name, data });
+    }
+    let total: usize = entries.iter().map(|e| e.data.len()).sum();
+    let tar = crate::tar::build(&entries);
+    log(&format!("[upload] {} 个文件，tar {} 字节，目标 {dest}", entries.len(), tar.len()));
+
+    let id = uuid();
+    let t0 = std::time::Instant::now();
+    let items: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "fileName": e.name,
+                "savePath": format!("{dest}"),
+            })
+        })
+        .collect();
+    let reg = serde_json::json!({
+        "id": id,
+        "type": "tar",
+        "totalSize": total,
+        "totalCount": entries.len(),
+        "dropFileItems": items,
+    })
+    .to_string();
+
+    let r1 = phone_request(
+        &ip,
+        &token,
+        "POST",
+        &format!("/pc_file_manager/drop_files_info?id={id}"),
+        Some(reg.as_bytes()),
+        Some("application/json"),
+        false,
+    )?;
+    if r1.status != 200 {
+        return Err(format!("登记失败 HTTP {}", r1.status));
+    }
+    log(&format!("[upload] 登记完成 {}ms", t0.elapsed().as_millis()));
+
+    let r2 = phone_request(
+        &ip,
+        &token,
+        "POST",
+        &format!("/upload/drop_file_to_phone?id={id}&type=tar"),
+        Some(&tar),
+        None,
+        true,
+    )?;
+    let text = String::from_utf8_lossy(&r2.body).to_string();
+    log(&format!(
+        "[upload] 返回 {} {} 总耗时 {}ms",
+        r2.status,
+        text,
+        t0.elapsed().as_millis()
+    ));
+    if r2.status == 200 && text.contains("\"error\":\"success\"") {
+        Ok(format!(
+            "已发送 {} 个文件，共 {}",
+            entries.len(),
+            human_size(total as u64)
+        ))
+    } else {
+        Err(format!("上传返回 HTTP {}: {}", r2.status, text))
+    }
+}
+
