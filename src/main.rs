@@ -272,7 +272,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.circle(card.x + 16.0, card.y + 22.0, 3.5, dot);
     let dev = app.sh.phone_name.lock().unwrap().clone();
     let name = if connected && !dev.is_empty() { dev } else { "未连接手机".to_string() };
-    c.left(&name, card.x + 26.0, card.y + 12.0, card.w - 38.0, 18.0, 11.5, true, C_TEXT);
+    c.left(&name, card.x + 26.0, card.y + 12.0, card.w - 78.0, 18.0, 11.5, true, C_TEXT);
     let ip = app.sh.ip.lock().unwrap().clone();
     let sub = if connected && !ip.is_empty() {
         ip
@@ -284,7 +284,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.left(&sub, card.x + 26.0, card.y + 29.0, card.w - 38.0, 16.0, 10.5, false, C_MUTE);
 
     if connected {
-        hits.disc = Rect::new(card.x + card.w - 50.0, card.y + card.h - 26.0, 40.0, 20.0);
+        hits.disc = Rect::new(card.x + card.w - 48.0, card.y + 7.0, 40.0, 18.0);
         if hover == H_DISC {
             c.round(hits.disc.x, hits.disc.y, hits.disc.w, hits.disc.h, 4.0, C_HOVER);
         }
