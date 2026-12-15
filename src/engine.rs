@@ -1016,12 +1016,12 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
     }
 }
 
-/// 清掉当前会话（保留配置里的“上次设备”），并让主线程重新出码
-fn detach_to_qr(sh: &Arc<Shared>, msg: &str) {
+/// 挂断当前会话，停在未连接页：不自动出码、也不自动去敲手机，等用户选入口。
+/// 电脑端点「断开」和手机侧主动断开都走这里，两边行为保持一致。
+fn detach_idle(sh: &Arc<Shared>, msg: &str) {
     *sh.ip.lock().unwrap() = String::new();
     *sh.token.lock().unwrap() = String::new();
     sh.set_state(1, msg);
-    sh.want_pair.store(true, Ordering::Relaxed);
 }
 
 pub fn spawn(sh: Arc<Shared>) {
@@ -1031,9 +1031,9 @@ pub fn spawn(sh: Arc<Shared>) {
                 do_pair(&sh);
                 continue;
             }
-            // 空闲态点了“断开”：直接回扫码
+            // 空闲态点了“断开”：停在未连接页
             if sh.want_drop.swap(false, Ordering::Relaxed) {
-                detach_to_qr(&sh, "已断开，正在重新出码…");
+                detach_idle(&sh, "已断开连接");
                 continue;
             }
             let (ip, mut token) = sh.snapshot();
@@ -1108,18 +1108,16 @@ pub fn spawn(sh: Arc<Shared>) {
                         q.push(shadow_like(&sh, &ip));
                     }
                     ws_keepalive(&sh, io);
-                    // 用户主动点了“断开连接”：回扫码界面（配置里的上次设备保留）
+                    // 用户主动点了“断开连接”：和手机侧断开一样，停在未连接页
                     if sh.want_drop.swap(false, Ordering::Relaxed) {
-                        log("[ws] 用户主动断开，回到扫码界面");
-                        detach_to_qr(&sh, "已断开，正在重新出码…");
+                        log("[ws] 用户主动断开，停在未连接页");
+                        detach_idle(&sh, "已断开连接");
                         continue;
                     }
-                    // 手机侧断开：不自动去敲手机，停在未连接页等用户点「连接上次的设备」
+                    // 手机侧断开：同样停在未连接页等用户决定
                     let name = sh.display_name();
                     log(&format!("[ws] {name} 断开了连接，停在未连接页"));
-                    *sh.token.lock().unwrap() = String::new();
-                    *sh.ip.lock().unwrap() = String::new();
-                    sh.set_state(1, &format!("{name} 断开了连接"));
+                    detach_idle(&sh, &format!("{name} 断开了连接"));
                 }
                 Err(e) => {
                     log(&format!("[ws] 连接失败: {e}"));
