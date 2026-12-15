@@ -75,6 +75,7 @@ const H_QR: u8 = 11;
 const H_DISC: u8 = 12;
 const H_RESUME: u8 = 13;
 const H_NAV_R: u8 = 14;
+const H_OPENLINK: u8 = 15;
 
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -108,6 +109,8 @@ struct Hits {
     resume: Rect,
     chg: [Rect; 3],
     name_value: Rect,
+    /// 任务接力页「浏览器链接」那一行的打开按钮
+    open_link: Rect,
 }
 
 impl Hits {
@@ -144,6 +147,9 @@ impl Hits {
         }
         if self.resume.has(x, y) {
             return H_RESUME;
+        }
+        if self.open_link.has(x, y) {
+            return H_OPENLINK;
         }
         for (i, r) in self.chg.iter().enumerate() {
             if r.has(x, y) {
@@ -756,6 +762,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 desc.to_string()
             };
             c.left(&line, list.x + 56.0, y + 30.0, list.w - 160.0, 16.0, 10.0, false, C_MUTE);
+            // 浏览器链接那一行：有链接可开的时候，右侧状态位换成「打开」
+            if i == 3 && !last_link.is_empty() {
+                hits.open_link = Rect::new(list.x + list.w - 88.0, y + 16.0, 72.0, 24.0);
+                btn_ghost(c, hits.open_link, "打开", hover == H_OPENLINK, false);
+                continue;
+            }
             c.text(
                 if on { "已接入" } else { "未接入" },
                 list.x + list.w - 88.0,
@@ -2282,6 +2294,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 H_CHG0 => open_name_dialog(app_ptr),
                 H_CHG1 => open_picker(app_ptr, PickMode::Local),
                 H_CHG2 => open_picker(app_ptr, PickMode::Phone),
+                H_OPENLINK => {
+                    let url = app.sh.last_link.lock().map(|s| s.clone()).unwrap_or_default();
+                    if !url.is_empty() {
+                        engine::open_link(&url);
+                    }
+                }
                 _ => {}
             }
             0

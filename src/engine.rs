@@ -853,6 +853,26 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 spawn_pull(sh, items);
                             }
                         }
+                        // 剪贴板接力：手机复制了文字就推这一条过来
+                        if let Some(rest) = text.strip_prefix("CLIPBOARD_TEXT:") {
+                            let t = rest.trim().to_string();
+                            if !t.is_empty() {
+                                log(&format!("[relay] 手机剪贴板 {} 字", t.chars().count()));
+                                set_clipboard(&t);
+                                *sh.last_clip.lock().unwrap() = t.chars().take(80).collect();
+                                sh.relay_clip.store(true, Ordering::Relaxed);
+                                // 复制的正好是链接，浏览器链接那一行也跟着更新
+                                if let Some(url) = as_link(&t) {
+                                    *sh.last_link.lock().unwrap() = url;
+                                    sh.relay_brower.store(true, Ordering::Relaxed);
+                                    *sh.notice.lock().unwrap() =
+                                        Some(("手机复制了链接，已放进剪贴板".into(), 1));
+                                } else {
+                                    *sh.notice.lock().unwrap() =
+                                        Some(("手机复制的内容已放进剪贴板".into(), 1));
+                                }
+                            }
+                        }
                         // 浏览器链接接力：手机那边把链接推过来，电脑这边直接打开
                         if let Some(rest) = text.strip_prefix("browser:") {
                             let url = serde_json::from_str::<serde_json::Value>(rest.trim())
@@ -902,7 +922,7 @@ fn pc_config() -> String {
         "phoneCall": false,
         "verifyCode": false,
         "notifyOn": false,
-        "clipboard_switch": false,
+        "clipboard_switch": true,
     });
     format!("PC_CONFIG:{body}")
 }
@@ -926,6 +946,11 @@ fn open_url(url: &str) -> bool {
         );
         (r as isize) > 32
     }
+}
+
+/// 给界面用的：点「打开」时开链接
+pub fn open_link(url: &str) -> bool {
+    open_url(url)
 }
 
 /// 取本机连到手机时会用的那块网卡地址
