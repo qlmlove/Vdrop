@@ -38,7 +38,7 @@ cd vdrop
 cargo build --release
 ```
 
-产物在 `target\release\vdrop.exe`，约 1.2 MB（含 Direct2D/DirectWrite 绘制层）。想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`vdrop.log`、`接收\`。
+产物在 `target\release\vdrop.exe`，约 1.25 MB（含 Direct2D/DirectWrite 绘制层与图标资源）。想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`vdrop.log`、`接收\`。
 
 ## 使用
 
@@ -58,6 +58,8 @@ cargo build --release
 vdrop/
 ├── Cargo.toml
 ├── Cargo.lock
+├── build.rs        把 assets\vdrop.ico 编成资源塞进 exe（调 Windows SDK 的 rc.exe）
+├── assets/         应用图标 vdrop.ico 与生成脚本 make_icon.ps1
 ├── src/
 │   ├── main.rs     Win32 窗口与布局：标题区、左栏、传输页、设置页、目录选择器、托盘、拖放
 │   ├── gfx.rs      Direct2D + DirectWrite 绘制层：圆角、细线、文字排版、DPI
