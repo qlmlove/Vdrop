@@ -730,6 +730,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         let list = Rect::new(cx, body_y - 4.0, cw, row_h * items.len() as f32);
         c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
         c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
+        // 浏览器链接接力已经在跑，其余四项还是空的
+        let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
+        let brower_on = conn && app.sh.relay_brower.load(std::sync::atomic::Ordering::Relaxed);
+        let last_link = app.sh.last_link.lock().map(|s| s.clone()).unwrap_or_default();
         for (i, (glyph, name, desc)) in items.iter().enumerate() {
             let y = list.y + i as f32 * row_h;
             if i > 0 {
@@ -739,16 +743,23 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.round(badge.x, badge.y, badge.w, badge.h, 8.0, C_SOFT);
             c.center(glyph, badge.x, badge.y, badge.w, badge.h, 12.0, true, C_MUTE);
             c.left(name, list.x + 56.0, y + 9.0, list.w - 160.0, 18.0, 12.0, true, C_TEXT);
-            c.left(desc, list.x + 56.0, y + 30.0, list.w - 160.0, 16.0, 10.0, false, C_MUTE);
+            let on = i == 3 && brower_on;
+            let line = if i == 3 && !last_link.is_empty() {
+                let t: String = last_link.chars().take(44).collect();
+                format!("最近：{t}")
+            } else {
+                desc.to_string()
+            };
+            c.left(&line, list.x + 56.0, y + 30.0, list.w - 160.0, 16.0, 10.0, false, C_MUTE);
             c.text(
-                "未接入",
+                if on { "已接入" } else { "未接入" },
                 list.x + list.w - 88.0,
                 y + 20.0,
                 72.0,
                 16.0,
                 10.0,
                 false,
-                C_MUTE,
+                if on { C_OK } else { C_MUTE },
                 AL_RIGHT,
                 VA_MID,
                 false,

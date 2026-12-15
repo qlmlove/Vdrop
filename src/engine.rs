@@ -51,6 +51,10 @@ pub struct Shared {
     pub resume_q: Mutex<Vec<String>>,
     /// 这一轮重连是否已经扫过局域网，避免每次失败都扫
     pub swept: AtomicBool,
+    /// 本次连接是否已经告诉手机「电脑能接浏览器链接」
+    pub relay_brower: AtomicBool,
+    /// 最近一次从手机接过来的链接
+    pub last_link: Mutex<String>,
 }
 
 impl Shared {
@@ -80,6 +84,8 @@ impl Shared {
             stop: AtomicBool::new(false),
             resume_q: Mutex::new(Vec::new()),
             swept: AtomicBool::new(false),
+            relay_brower: AtomicBool::new(false),
+            last_link: Mutex::new(String::new()),
         })
     }
 
@@ -836,6 +842,27 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 spawn_pull(sh, items);
                             }
                         }
+                        // 浏览器链接接力：手机那边把链接推过来，电脑这边直接打开
+                        if let Some(rest) = text.strip_prefix("browser:") {
+                            let url = serde_json::from_str::<serde_json::Value>(rest.trim())
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("url").and_then(|u| u.as_str()).map(String::from)
+                                })
+                                .unwrap_or_default();
+                            if !url.is_empty() {
+                                log(&format!("[relay] 收到链接 {}", url));
+                                *sh.last_link.lock().unwrap() = url.clone();
+                                let ok = open_url(&url);
+                                let msg = if ok {
+                                    "已打开手机发来的链接"
+                                } else {
+                                    "手机发来链接，这边没能打开"
+                                };
+                                *sh.notice.lock().unwrap() =
+                                    Some((msg.to_string(), if ok { 1 } else { 2 }));
+                            }
+                        }
                         if text.contains("state") && text.contains("normal") {
                             let mut g = sh.st.lock().unwrap();
                             if g.phase != 2 {
@@ -848,6 +875,45 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                 },
             }
         }
+    }
+}
+
+/// 告诉手机这台电脑开了哪些接力能力。手机只推已经打开的那几项。
+/// 现在只开浏览器链接（brower 的拼写是官方报文里就这么写的）。
+fn pc_config() -> String {
+    let body = serde_json::json!({
+        "update_place": "all",
+        "call": false,
+        "notify": false,
+        "brower": true,
+        "picture": false,
+        "note_relay": false,
+        "phoneCall": false,
+        "verifyCode": false,
+        "notifyOn": false,
+        "clipboard_switch": false,
+    });
+    format!("PC_CONFIG:{body}")
+}
+
+/// 只放行 http / https，别让手机那边推个本地协议就把本机点开了
+fn open_url(url: &str) -> bool {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        log(&format!("[relay] 拒绝打开非网页链接: {url}"));
+        return false;
+    }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = format!("{url}\0").encode_utf16().collect();
+    unsafe {
+        let r = windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+        (r as isize) > 32
     }
 }
 
@@ -1130,8 +1196,11 @@ pub fn spawn(sh: Arc<Shared>) {
                     sh.resume_q.lock().unwrap().clear();
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
                     if let Ok(mut q) = sh.outbox.lock() {
+                        // 先声明能力，再报身份，官方的顺序也是这样
+                        q.push(pc_config());
                         q.push(shadow_like(&sh, &ip));
                     }
+                    sh.relay_brower.store(true, Ordering::Relaxed);
                     ws_keepalive(&sh, io);
                     // 用户主动点了“断开连接”：和手机侧断开一样，停在未连接页
                     if sh.want_drop.swap(false, Ordering::Relaxed) {
