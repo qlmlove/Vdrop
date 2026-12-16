@@ -497,36 +497,34 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     );
 
     // 页面标题栏（右侧第二行：标题 + 功能按钮，单独一条，上下都有分隔线）
-    c.fill(SIDE_W, TITLE_H, LOG_W - SIDE_W, BAR_H, C_WHITE);
-    c.fill(SIDE_W, TITLE_H + BAR_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
+    // 设置页不用这一条：上面那行已经写了「设置」，再来一遍就是重复
+    let body_top = if page == 1 { TITLE_H } else { TITLE_H + BAR_H };
+    if page != 1 {
+        c.fill(SIDE_W, TITLE_H, LOG_W - SIDE_W, BAR_H, C_WHITE);
+        c.fill(SIDE_W, TITLE_H + BAR_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
+    }
 
     // 内容区
-    c.fill(SIDE_W, TITLE_H + BAR_H, LOG_W - SIDE_W, LOG_H - TITLE_H - BAR_H, C_CONTENT);
+    c.fill(SIDE_W, body_top, LOG_W - SIDE_W, LOG_H - body_top, C_CONTENT);
     let cx = SIDE_W + 20.0;
     let cw = LOG_W - SIDE_W - 40.0;
-    let (title, sub) = match page {
-        1 => (
-            "设置",
-            if *app.set_sub.lock().unwrap() == 0 {
-                "电脑名称、接收目录与手机保存目录"
-            } else {
-                "手机上的接力能力，开哪一项才推哪一项"
-            },
-        ),
-        2 => (
-            "任务接力",
-            "手机推过来的内容都记在这里，最新的在最上面；能力开关在「设置 → 设备互联」",
-        ),
-        _ => {
-            if connected {
-                ("发送文件", "把文件拖进来，或用右上角「选择文件」发到手机")
-            } else {
-                ("连接手机", "手机扫码连接，或直接连上次用过的设备")
+    if page != 1 {
+        let (title, sub) = match page {
+            2 => (
+                "任务接力",
+                "手机推过来的内容都记在这里，最新的在最上面；能力开关在「设置 → 设备互联」",
+            ),
+            _ => {
+                if connected {
+                    ("发送文件", "把文件拖进来，或用右上角「选择文件」发到手机")
+                } else {
+                    ("连接手机", "手机扫码连接，或直接连上次用过的设备")
+                }
             }
-        }
-    };
-    c.left(title, cx, TITLE_H + 8.0, 320.0, 26.0, 15.0, true, C_TEXT);
-    c.left(sub, cx, TITLE_H + 32.0, 380.0, 22.0, 10.0, false, C_MUTE);
+        };
+        c.left(title, cx, TITLE_H + 8.0, 320.0, 26.0, 15.0, true, C_TEXT);
+        c.left(sub, cx, TITLE_H + 32.0, 380.0, 22.0, 10.0, false, C_MUTE);
+    }
 
     // 次级按钮：打开接收目录（只有文件传输页才有文件动作）
     if page == 0 {
@@ -540,7 +538,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         hits.primary = Rect::new(0.0, 0.0, 0.0, 0.0);
     }
 
-    let body_y = TITLE_H + BAR_H + 16.0;
+    let body_y = body_top + 16.0;
 
     if page == 0 {
         if connected {
@@ -740,7 +738,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         // 左栏是二级导航（常规 / 设备互联），右栏是这一页的标题、介绍和具体配置
         let sub = *app.set_sub.lock().unwrap();
         let col_x = SIDE_W + 150.0;
-        let col_top = TITLE_H + BAR_H;
+        let col_top = body_top;
         // 左栏刷白，跟右栏的内容底色区分开，中缝一条竖线
         c.fill(SIDE_W, col_top, col_x - SIDE_W, FOOT_Y - col_top, C_WHITE);
         c.fill(col_x, col_top, 1.0, FOOT_Y - col_top, C_LINE);
