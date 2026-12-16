@@ -737,9 +737,14 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
         c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
         // 浏览器链接接力已经在跑，其余四项还是空的
+        // 状态以手机回报的能力开关为准：手机说这台电脑开着，就是已接入
         let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
-        let brower_on = conn && app.sh.relay_brower.load(std::sync::atomic::Ordering::Relaxed);
-        let clip_on = conn && app.sh.relay_clip.load(std::sync::atomic::Ordering::Relaxed);
+        let brower_on = conn
+            && (app.sh.feat_brower.load(std::sync::atomic::Ordering::Relaxed)
+                || app.sh.relay_brower.load(std::sync::atomic::Ordering::Relaxed));
+        let clip_on = conn
+            && (app.sh.feat_clip.load(std::sync::atomic::Ordering::Relaxed)
+                || app.sh.relay_clip.load(std::sync::atomic::Ordering::Relaxed));
         let last_link = app.sh.last_link.lock().map(|s| s.clone()).unwrap_or_default();
         let last_clip = app.sh.last_clip.lock().map(|s| s.clone()).unwrap_or_default();
         for (i, (glyph, name, desc)) in items.iter().enumerate() {

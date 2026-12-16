@@ -61,6 +61,10 @@ pub struct Shared {
     pub relay_clip: AtomicBool,
     /// 最近一次接过来的文字（夹到 80 字，给界面显示）
     pub last_clip: Mutex<String>,
+    /// 手机回报的：剪贴板接力这台电脑是开着的
+    pub feat_clip: AtomicBool,
+    /// 手机回报的：浏览器链接接力这台电脑是开着的
+    pub feat_brower: AtomicBool,
 }
 
 impl Shared {
@@ -95,6 +99,8 @@ impl Shared {
             pair_mode: AtomicBool::new(false),
             relay_clip: AtomicBool::new(false),
             last_clip: Mutex::new(String::new()),
+            feat_clip: AtomicBool::new(false),
+            feat_brower: AtomicBool::new(false),
         })
     }
 
@@ -853,6 +859,19 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 spawn_pull(sh, items);
                             }
                         }
+                        // 手机回报各接力能力在这台电脑上开没开，界面上的「已接入」以此为准
+                        if let Some(rest) = text.strip_prefix("FunctionSupported:") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest.trim()) {
+                                let on = |key: &str| {
+                                    v.get(key)
+                                        .and_then(|x| x.get("pc_enable_switch"))
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false)
+                                };
+                                sh.feat_clip.store(on("supper_clipboard"), Ordering::Relaxed);
+                                sh.feat_brower.store(on("browser_relay"), Ordering::Relaxed);
+                            }
+                        }
                         // 剪贴板接力：手机复制了文字就推这一条过来。
                         // 这里只归剪贴板，不动「浏览器链接」那一行——链接接力只认自带浏览器推的 browser: 帧
                         if let Some(rest) = text.strip_prefix("CLIPBOARD_TEXT:") {
@@ -1141,6 +1160,11 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
 fn detach_idle(sh: &Arc<Shared>, msg: &str) {
     *sh.ip.lock().unwrap() = String::new();
     *sh.token.lock().unwrap() = String::new();
+    // 连接没了，接力能力状态跟着清掉
+    sh.relay_clip.store(false, Ordering::Relaxed);
+    sh.relay_brower.store(false, Ordering::Relaxed);
+    sh.feat_clip.store(false, Ordering::Relaxed);
+    sh.feat_brower.store(false, Ordering::Relaxed);
     sh.set_state(1, msg);
     // 断开也是连接状态的一种，同样更新状态栏（中性灰）
     *sh.notice.lock().unwrap() = Some((msg.to_string(), 0));
@@ -1251,7 +1275,10 @@ pub fn spawn(sh: Arc<Shared>) {
                         // 官方在接力通道起来后会补这条，手机侧靠它判断「这台电脑能接接力内容」
                         q.push("RELAY_CONNECT_STATUS:1".to_string());
                     }
-                    sh.relay_brower.store(true, Ordering::Relaxed);
+                    sh.relay_brower.store(false, Ordering::Relaxed);
+                    sh.relay_clip.store(false, Ordering::Relaxed);
+                    sh.feat_clip.store(false, Ordering::Relaxed);
+                    sh.feat_brower.store(false, Ordering::Relaxed);
                     ws_keepalive(&sh, io);
                     // 用户主动点了“断开连接”：和手机侧断开一样，停在未连接页
                     if sh.want_drop.swap(false, Ordering::Relaxed) {
