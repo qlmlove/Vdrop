@@ -85,6 +85,8 @@ pub struct Shared {
     /// 界面上两个开关：剪贴板接力 / 浏览器链接接力，默认都开
     pub on_clip: AtomicBool,
     pub on_brower: AtomicBool,
+    /// 最近一次同步过的剪贴板全文（双向都记），用来防来回推同一条内容
+    pub clip_echo: Mutex<String>,
 }
 
 impl Shared {
@@ -125,6 +127,7 @@ impl Shared {
             popup: Mutex::new(None),
             on_clip: AtomicBool::new(true),
             on_brower: AtomicBool::new(true),
+            clip_echo: Mutex::new(String::new()),
         })
     }
 
@@ -911,16 +914,45 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                         // 剪贴板接力：手机复制了文字就推这一条过来。
                         // 这里只归剪贴板，不动「浏览器链接」那一行——链接接力只认自带浏览器推的 browser: 帧
                         if let Some(rest) = text.strip_prefix("CLIPBOARD_TEXT:") {
-                            let t = rest.trim().to_string();
+                            // 官方发过来的是 {"msgId":..,"currentShard":1,"total":1,"shardValue":".."}，
+                            // 也有手机直接推纯文本的情况，两种都收
+                            let raw = rest.trim();
+                            let t = if raw.starts_with('{') {
+                                serde_json::from_str::<serde_json::Value>(raw)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("shardValue")
+                                            .and_then(|x| x.as_str())
+                                            .map(String::from)
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                raw.to_string()
+                            };
                             if !t.is_empty() {
+                                // 自己刚推过去的内容，手机那边会回显一条一模一样的，
+                                // 这种直接丢掉：不然会再写一遍剪贴板、再记一条历史、再弹一条提示
+                                let echoed = sh
+                                    .clip_echo
+                                    .lock()
+                                    .map(|e| *e == t)
+                                    .unwrap_or(false);
+                                if echoed {
+                                    log("[relay] 手机回显同一段内容，忽略");
+                                } else {
                                 log(&format!("[relay] 手机剪贴板 {} 字", t.chars().count()));
                                 set_clipboard(&t);
+                                // 记下来，电脑那边盯着剪贴板的线程就不会把这条又推回去
+                                if let Ok(mut echo) = sh.clip_echo.lock() {
+                                    *echo = t.clone();
+                                }
                                 let brief: String = t.chars().take(80).collect();
                                 *sh.last_clip.lock().unwrap() = brief.clone();
                                 push_hist(sh, 0, brief, String::new());
                                 sh.relay_clip.store(true, Ordering::Relaxed);
                                 *sh.notice.lock().unwrap() =
                                     Some(("手机复制的内容已放进剪贴板".into(), 1));
+                                }
                             }
                         }
                         // 浏览器链接接力：手机那边从别的 App 点开链接才会推过来。
@@ -1006,6 +1038,134 @@ impl Shared {
         log(&format!("[relay] 开关：剪贴板={clip} 链接={brower}"));
         self.outbox.lock().unwrap().push(pc_config(self));
     }
+}
+
+/// 读 Windows 剪贴板里的文字（CF_UNICODETEXT），没有文字就返回 None
+fn get_clipboard() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 {
+            return None;
+        }
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT as u32);
+        if h.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let p = GlobalLock(h) as *const u16;
+        if p.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let mut len = 0usize;
+        while *p.add(len) != 0 && len < 200_000 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+        GlobalUnlock(h);
+        CloseClipboard();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+/// 电脑这边复制了东西：按官方格式推给手机。
+/// 正文超过 60000 字节就分片，每片带同一个 msgId 和 total
+fn send_clipboard(sh: &Arc<Shared>, text: &str) {
+    let id = id_hex(16);
+    let limit = 60_000usize;
+    let mut shards: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut bytes = 0usize;
+    for ch in text.chars() {
+        let n = ch.len_utf8();
+        if bytes + n > limit && !cur.is_empty() {
+            shards.push(std::mem::take(&mut cur));
+            bytes = 0;
+        }
+        cur.push(ch);
+        bytes += n;
+    }
+    if !cur.is_empty() {
+        shards.push(cur);
+    }
+    let total = shards.len();
+    for (i, part) in shards.iter().enumerate() {
+        let body = serde_json::json!({
+            "msgId": id,
+            "currentShard": i + 1,
+            "total": total,
+            "shardValue": part,
+        });
+        sh.outbox
+            .lock()
+            .unwrap()
+            .push(format!("CLIPBOARD_TEXT:{body}"));
+    }
+    log(&format!(
+        "[relay] 电脑剪贴板推给手机，{} 字，{} 片",
+        text.chars().count(),
+        total
+    ));
+    sh.relay_clip.store(true, Ordering::Relaxed);
+    *sh.notice.lock().unwrap() = Some(("电脑复制的内容已同步到手机".into(), 1));
+}
+
+/// 盯着电脑剪贴板：有变化就推给手机。
+/// 手机推过来的内容会先写进 clip_echo，所以不会被当成电脑这边的新内容推回去
+pub fn spawn_clip_watch(sh: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let mut was_live = false;
+        loop {
+            if sh.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let live = sh.st.lock().map(|g| g.phase == 2).unwrap_or(false)
+                && sh.on_clip.load(Ordering::Relaxed);
+            if !live {
+                was_live = false;
+                std::thread::sleep(Duration::from_millis(700));
+                continue;
+            }
+            // 刚连上：先把电脑当前剪贴板记成基线，不然一连接就把上次的旧内容推过去
+            if !was_live {
+                was_live = true;
+                if let Ok(mut echo) = sh.clip_echo.lock() {
+                    *echo = get_clipboard().unwrap_or_default();
+                }
+                std::thread::sleep(Duration::from_millis(700));
+                continue;
+            }
+            if let Some(t) = get_clipboard() {
+                let changed = {
+                    let mut echo = sh.clip_echo.lock().unwrap();
+                    if *echo == t {
+                        false
+                    } else {
+                        *echo = t.clone();
+                        true
+                    }
+                };
+                if changed {
+                    send_clipboard(&sh, &t);
+                    let brief: String = t.chars().take(80).collect();
+                    *sh.last_clip.lock().unwrap() = brief.clone();
+                    push_hist(&sh, 0, brief, String::new());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(700));
+        }
+    });
 }
 
 /// 只放行 http / https，别让手机那边推个本地协议就把本机点开了
@@ -1257,6 +1417,8 @@ fn detach_idle(sh: &Arc<Shared>, msg: &str) {
 }
 
 pub fn spawn(sh: Arc<Shared>) {
+    // 剪贴板是双向的：这条线程盯电脑这边的剪贴板，变了自己推给手机
+    spawn_clip_watch(Arc::clone(&sh));
     std::thread::spawn(move || {
         while !sh.stop.load(Ordering::Relaxed) {
             if sh.want_pair.swap(false, Ordering::Relaxed) {
