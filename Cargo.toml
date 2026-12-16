@@ -1,6 +1,6 @@
 [package]
 name = "vdrop"
-version = "0.1.36"
+version = "0.1.37"
 edition = "2021"
 
 [dependencies]
@@ -19,6 +19,7 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
+    "Win32_Graphics_Imaging",
     "Win32_System_Com",
 ]
 

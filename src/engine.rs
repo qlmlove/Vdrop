@@ -1229,7 +1229,8 @@ fn spawn_pic(sh: Arc<Shared>, path: String) {
                 *sh.popup.lock().unwrap() = Some(Relay {
                     kind: 4,
                     title: "来自手机图片".into(),
-                    body: brief,
+                    // 图会直接画在通知上，不再报文件名
+                    body: String::new(),
                     payload: staged,
                 });
             }
@@ -1241,40 +1242,6 @@ fn spawn_pic(sh: Arc<Shared>, path: String) {
 /// 图片先落这儿：程序自己目录下的缓存，不算「保存到电脑」
 fn pic_cache_dir() -> std::path::PathBuf {
     data_dir().join("图片接力缓存")
-}
-
-/// 用户点「保存」：从缓存复制一份到接收目录，重名就加序号
-pub fn save_pic(staged: &str) -> Result<std::path::PathBuf, String> {
-    let src = std::path::Path::new(staged);
-    if !src.is_file() {
-        return Err("缓存里的图片不在了".into());
-    }
-    let name = src
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "手机图片".into());
-    let dir = {
-        let c = Config::load();
-        if c.recv_dir.trim().is_empty() {
-            recv_dir()
-        } else {
-            std::path::PathBuf::from(c.recv_dir)
-        }
-    };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败: {e}"))?;
-    let mut target = dir.join(&name);
-    let mut n = 1;
-    while target.exists() {
-        let stem = name
-            .rsplit_once('.')
-            .map(|(a, b)| (a.to_string(), format!(".{b}")))
-            .unwrap_or((name.clone(), String::new()));
-        target = dir.join(format!("{}({n}){}", stem.0, stem.1));
-        n += 1;
-    }
-    std::fs::copy(src, &target).map_err(|e| format!("写文件失败: {e}"))?;
-    log(&format!("[relay] 图片已保存 {}", target.display()));
-    Ok(target)
 }
 
 /// 用户点「复制」：把图片本身放进剪贴板（CF_DIB + CF_BITMAP），

@@ -1129,6 +1129,54 @@ unsafe fn paint_main(app: &mut App) {
 
 // ---------------- 发送 ----------------
 
+/// 图片「保存」：弹另存为，用户自己挑位置；取消就返回 None
+unsafe fn save_pic_as(hwnd: HWND, staged: &str) -> Option<PathBuf> {
+    let src = PathBuf::from(staged);
+    if !src.is_file() {
+        return None;
+    }
+    let name = src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "手机图片.jpg".to_string());
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_else(|| "jpg".to_string());
+    let mut buf = vec![0u16; 1024];
+    for (i, ch) in name.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[i] = ch;
+    }
+    let filter: Vec<u16> = format!("图片文件\0*.{ext}\0所有文件\0*.*\0\0")
+        .encode_utf16()
+        .collect();
+    let def_ext: Vec<u16> = format!("{ext}\0").encode_utf16().collect();
+    let title = wide("保存图片");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: buf.as_mut_ptr(),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        lpstrDefExt: def_ext.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..std::mem::zeroed()
+    };
+    if GetSaveFileNameW(&mut ofn) == 0 {
+        return None;
+    }
+    let mut len = 0;
+    while len < buf.len() && buf[len] != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let target = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    std::fs::copy(&src, &target).ok().map(|_| target)
+}
+
 unsafe fn pick_files(hwnd: HWND) -> Vec<PathBuf> {
     let mut buf = vec![0u16; 32768];
     let filter: Vec<u16> = "所有文件\0*.*\0\0".encode_utf16().collect();
@@ -2343,21 +2391,20 @@ const TW: f32 = 400.0;
 
 const LT_CLOSE: u8 = 1;
 const LT_OPEN: u8 = 2;
-const LT_COPY: u8 = 3;
-const LT_SAVE: u8 = 4;
+const LT_SAVE: u8 = 3;
 
 #[derive(Clone, Copy, Default)]
 struct TLayout {
     close: Rect,
     /// 主按钮：链接的「打开」、验证码的「复制」、图片的「查看」
     b1: Rect,
-    /// 图片专属：「复制」
-    b2: Rect,
     /// 图片专属：「保存」
-    b3: Rect,
+    b2: Rect,
+    /// 图片预览区，点它等同「查看」
+    pic: Rect,
 }
 
-fn t_layout(th: f32, kind: u8) -> TLayout {
+fn t_layout(th: f32, kind: u8, pic: (f32, f32)) -> TLayout {
     let mut l = TLayout {
         close: Rect::new(TW - 40.0, 4.0, 30.0, 28.0),
         ..Default::default()
@@ -2365,11 +2412,11 @@ fn t_layout(th: f32, kind: u8) -> TLayout {
     match kind {
         // 通知没有动作按钮，看一眼就完了
         3 => {}
-        // 图片三个动作，横排排在正文下面
+        // 图片：按真实长宽比居中放，下面并排「查看」「保存」
         4 => {
-            l.b1 = Rect::new(18.0, th - 46.0, 76.0, 32.0);
-            l.b2 = Rect::new(102.0, th - 46.0, 76.0, 32.0);
-            l.b3 = Rect::new(186.0, th - 46.0, 76.0, 32.0);
+            l.pic = Rect::new((TW - pic.0) / 2.0, 28.0, pic.0, pic.1);
+            l.b1 = Rect::new(14.0, th - 42.0, 100.0, 32.0);
+            l.b2 = Rect::new(122.0, th - 42.0, 100.0, 32.0);
         }
         // 链接 / 验证码只有右边一个按钮
         _ => {
@@ -2377,6 +2424,13 @@ fn t_layout(th: f32, kind: u8) -> TLayout {
         }
     }
     l
+}
+
+/// 手机大多是竖图，预览框跟着图的长宽比走：宽最多 372，高最多 300
+fn fit_preview(path: &str) -> (f32, f32) {
+    let (iw, ih) = crate::gfx::image_size(path).unwrap_or((4.0, 3.0));
+    let s = (372.0 / iw).min(300.0 / ih);
+    ((iw * s).round(), (ih * s).round())
 }
 
 /// 手机推过来一条东西时弹的小窗。链接 / 验证码 / 通知 / 图片共用这一套，
@@ -2390,6 +2444,8 @@ struct RelayToast {
     /// 网址 / 验证码 / 图片路径
     payload: String,
     th: f32,
+    /// 图片预览的宽高（按原图比例算好的）
+    pic: (f32, f32),
     dpi: u32,
     canvas: Option<Canvas>,
     hover: u8,
@@ -2398,24 +2454,45 @@ struct RelayToast {
 }
 
 fn toast_draw(t: &mut RelayToast, c: &mut Canvas) {
-    let l = t_layout(t.th, t.kind);
+    let l = t_layout(t.th, t.kind, t.pic);
     c.fill(0.0, 0.0, TW, t.th, C_WHITE);
-    c.left(&t.title, 18.0, 12.0, TW - 140.0, 18.0, 10.5, false, C_MUTE);
+    c.left(&t.title, 18.0, 6.0, TW - 100.0, 18.0, 10.5, false, C_MUTE);
 
-    if t.hover == LT_CLOSE {
-        c.round(l.close.x, l.close.y, l.close.w, l.close.h, 6.0, C_HOVER);
-    }
-    let xc = l.close.x + 15.0;
-    let yc = l.close.y + 14.0;
-    let col = if t.hover == LT_CLOSE { C_TEXT } else { C_MUTE };
-    c.line(xc - 4.5, yc - 4.5, xc + 4.5, yc + 4.5, col, 1.3);
-    c.line(xc + 4.5, yc - 4.5, xc - 4.5, yc + 4.5, col, 1.3);
-
-    let body_h = if t.kind == 4 {
-        28.0
-    } else {
-        t.th - 34.0 - 14.0
+    let close = |c: &mut Canvas, hover: u8| {
+        if hover == LT_CLOSE {
+            c.round(l.close.x, l.close.y, l.close.w, l.close.h, 6.0, C_HOVER);
+        }
+        let xc = l.close.x + 15.0;
+        let yc = l.close.y + 14.0;
+        let col = if hover == LT_CLOSE { C_TEXT } else { C_MUTE };
+        c.line(xc - 4.5, yc - 4.5, xc + 4.5, yc + 4.5, col, 1.3);
+        c.line(xc + 4.5, yc - 4.5, xc - 4.5, yc + 4.5, col, 1.3);
     };
+
+    if t.kind == 4 {
+        // 图在上面，看得见就不需要文件名；不写名字，点图即查看
+        if !c.image(&t.payload, l.pic.x, l.pic.y, l.pic.w, l.pic.h) {
+            c.round(l.pic.x, l.pic.y, l.pic.w, l.pic.h, 8.0, C_SOFT);
+            c.center("图片", l.pic.x, l.pic.y, l.pic.w, l.pic.h, 13.0, false, C_MUTE);
+        }
+        c.round_line(
+            l.pic.x + 0.5,
+            l.pic.y + 0.5,
+            l.pic.w - 1.0,
+            l.pic.h - 1.0,
+            4.0,
+            C_LINE,
+            1.0,
+        );
+        close(c, t.hover);
+        btn_primary(c, l.b1, "查看", true, t.hover == LT_OPEN);
+        btn_ghost(c, l.b2, "保存", t.hover == LT_SAVE, false);
+        return;
+    }
+
+    close(c, t.hover);
+
+    let body_h = t.th - 34.0 - 14.0;
     let right = if t.kind == 0 || t.kind == 2 { 92.0 } else { 0.0 };
     c.text(
         &t.body,
@@ -2432,11 +2509,6 @@ fn toast_draw(t: &mut RelayToast, c: &mut Canvas) {
         true,
     );
     match t.kind {
-        4 => {
-            btn_primary(c, l.b1, "查看", true, t.hover == LT_OPEN);
-            btn_ghost(c, l.b2, "复制", t.hover == LT_COPY, false);
-            btn_ghost(c, l.b3, "保存", t.hover == LT_SAVE, false);
-        }
         3 => {}
         2 => btn_primary(c, l.b1, "复制", true, t.hover == LT_OPEN),
         _ => btn_primary(c, l.b1, "打开", true, t.hover == LT_OPEN),
@@ -2517,15 +2589,15 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let scale = pw as f32 / TW;
                 let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
                 let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
-                let l = t_layout(t.th, t.kind);
+                let l = t_layout(t.th, t.kind, t.pic);
                 let hv = if l.close.has(x, y) {
                     LT_CLOSE
                 } else if l.b1.has(x, y) {
                     LT_OPEN
                 } else if l.b2.has(x, y) {
-                    LT_COPY
-                } else if l.b3.has(x, y) {
                     LT_SAVE
+                } else if t.kind == 4 && l.pic.has(x, y) {
+                    0
                 } else {
                     0
                 };
@@ -2545,15 +2617,16 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let scale = pw as f32 / TW;
             let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
             let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
-            let l = t_layout(t.th, t.kind);
+            let l = t_layout(t.th, t.kind, t.pic);
             let hit = if l.close.has(x, y) {
                 LT_CLOSE
             } else if l.b1.has(x, y) {
                 LT_OPEN
             } else if l.b2.has(x, y) {
-                LT_COPY
-            } else if l.b3.has(x, y) {
                 LT_SAVE
+            } else if t.kind == 4 && l.pic.has(x, y) {
+                // 点图也是查看
+                LT_OPEN
             } else {
                 0
             };
@@ -2580,35 +2653,24 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                     DestroyWindow(hwnd);
                 }
-                LT_COPY if kind == 4 => {
-                    // 复制：图片本身进剪贴板，可以直接粘到聊天窗口
-                    let ok = engine::copy_image(&payload);
-                    if !app.is_null() {
-                        set_tip(
-                            &*app,
-                            if ok {
-                                "图片已复制，去聊天窗口粘贴".to_string()
-                            } else {
-                                "图片没能复制".to_string()
-                            },
-                        );
-                        InvalidateRect((*app).hwnd, std::ptr::null(), 0);
-                    }
-                    // 复制完先把窗口留着，用户可能还要保存
-                    t.hover = 0;
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
                 LT_SAVE if kind == 4 => {
-                    let r = engine::save_pic(&payload);
+                    // 保存 = 另存为：让用户自己挑放哪儿
+                    let r = save_pic_as(hwnd, &payload);
                     if !app.is_null() {
                         let msg = match &r {
-                            Ok(p) => format!("图片已保存到 {}", p.display()),
-                            Err(e) => format!("图片没能保存：{e}"),
+                            Some(p) => format!("图片已保存到 {}", p.display()),
+                            None => String::new(),
                         };
-                        set_tip(&*app, msg);
-                        InvalidateRect((*app).hwnd, std::ptr::null(), 0);
-                    }
-                    if r.is_ok() {
+                        if msg.is_empty() {
+                            // 用户取消：小窗留着，还能再点查看
+                            t.hover = 0;
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        } else {
+                            set_tip(&*app, msg);
+                            InvalidateRect((*app).hwnd, std::ptr::null(), 0);
+                            DestroyWindow(hwnd);
+                        }
+                    } else if r.is_some() {
                         DestroyWindow(hwnd);
                     }
                 }
@@ -2673,11 +2735,12 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
-/// 小窗高度：链接和验证码一行正文就够，通知两三行，图片还要留一排按钮
-fn toast_h(kind: u8) -> f32 {
+/// 小窗高度：链接和验证码一行正文就够，通知两三行，图片按预览图的比例如实算
+fn toast_h(kind: u8, pic: (f32, f32)) -> f32 {
     match kind {
         3 => 104.0,
-        4 => 108.0,
+        // 头 28 + 图 + 间隔 12 + 按钮 32 + 底 10
+        4 => 82.0 + pic.1.max(80.0),
         _ => 84.0,
     }
 }
@@ -2689,7 +2752,8 @@ unsafe fn show_relay_toast(app_ptr: *mut App, r: engine::Relay) {
     let app = &*app_ptr;
     // 已经有一条在显示：换成新的这条，重新计时，不叠窗
     let cur = *app.link_toast.lock().unwrap();
-    let th = toast_h(r.kind);
+    let pic = if r.kind == 4 { fit_preview(&r.payload) } else { (0.0, 0.0) };
+    let th = toast_h(r.kind, pic);
     if !cur.is_null() && IsWindow(cur) != 0 {
         let p = GetWindowLongPtrW(cur, GWLP_USERDATA) as *mut RelayToast;
         if !p.is_null() {
@@ -2698,6 +2762,7 @@ unsafe fn show_relay_toast(app_ptr: *mut App, r: engine::Relay) {
             (*p).body = r.body;
             (*p).payload = r.payload;
             (*p).th = th;
+            (*p).pic = pic;
             (*p).secs = 0;
             place_toast(cur, (*p).dpi, th);
             InvalidateRect(cur, std::ptr::null(), 0);
@@ -2730,6 +2795,7 @@ unsafe fn show_relay_toast(app_ptr: *mut App, r: engine::Relay) {
         body: r.body,
         payload: r.payload,
         th,
+        pic,
         dpi,
         canvas: None,
         hover: 0,
@@ -2899,6 +2965,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // 手机推来一条东西：链接 / 验证码 / 通知 / 图片都走这条，弹小窗由用户决定
                 let popup = app.sh.popup.lock().unwrap().take();
                 if let Some(r) = popup {
+                    // 官方是收到就进剪贴板，不用再点一下；失败也不拦着看图和保存
+                    if r.kind == 4 && !r.payload.is_empty() {
+                        if engine::copy_image(&r.payload) {
+                            set_tip(app, "已收到手机图片，并复制到剪贴板".to_string());
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
                     show_relay_toast(app_ptr, r);
                 }
                 // 鼠标离开时收不到消息，定时重新算一次悬停

@@ -6,14 +6,24 @@
 use windows::core::HSTRING;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_ELLIPSE, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap,
+    D2D1_BITMAP_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_ELLIPSE, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
+use windows::Win32::Foundation::GENERIC_READ;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
@@ -48,6 +58,75 @@ fn round_of(x: f32, y: f32, w: f32, h: f32, r: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: rect_of(x, y, w, h), radiusX: r, radiusY: r }
 }
 
+/// 只读尺寸，不解像素：用来按图片长宽比排版
+pub fn image_size(path: &str) -> Option<(f32, f32)> {
+    unsafe {
+        let fac: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = fac
+            .CreateDecoderFromFilename(
+                &HSTRING::from(path),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let mut iw = 0u32;
+        let mut ih = 0u32;
+        frame.GetSize(&mut iw, &mut ih).ok()?;
+        if iw == 0 || ih == 0 {
+            return None;
+        }
+        Some((iw as f32, ih as f32))
+    }
+}
+
+/// WIC 解一张本地图片，转成 D2D 能吃的 32bpp 预乘位图
+unsafe fn decode(
+    rt: &ID2D1HwndRenderTarget,
+    path: &str,
+) -> Option<(ID2D1Bitmap, f32, f32)> {
+    let fac: IWICImagingFactory =
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    let dec = fac
+        .CreateDecoderFromFilename(
+            &HSTRING::from(path),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+        .ok()?;
+    let frame = dec.GetFrame(0).ok()?;
+    let mut iw = 0u32;
+    let mut ih = 0u32;
+    frame.GetSize(&mut iw, &mut ih).ok()?;
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    // JPEG 出来是 24bpp BGR，D2D 不认，先转 32bpp 预乘
+    let conv = fac.CreateFormatConverter().ok()?;
+    conv.Initialize(
+        &frame,
+        &GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone,
+        None,
+        0.0,
+        WICBitmapPaletteTypeCustom,
+    )
+    .ok()?;
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    let bmp = rt.CreateBitmapFromWicBitmap(&conv, Some(&props)).ok()?;
+    Some((bmp, iw as f32, ih as f32))
+}
+
 struct Fmt {
     key: (u32, u8, u8, u8, bool, bool),
     fmt: IDWriteTextFormat,
@@ -62,6 +141,8 @@ pub struct Canvas {
     px_w: u32,
     px_h: u32,
     fmts: Vec<Fmt>,
+    /// 上一次画过的图：路径 + 位图，避免鼠标一动就重解码整张 JPEG
+    img: Option<(String, ID2D1Bitmap)>,
 }
 
 impl Canvas {
@@ -79,6 +160,7 @@ impl Canvas {
                 px_w: px_w.max(1),
                 px_h: px_h.max(1),
                 fmts: Vec::new(),
+                img: None,
             };
             c.create_target();
             Some(c)
@@ -103,6 +185,8 @@ impl Canvas {
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
         self.rt = self.factory.CreateHwndRenderTarget(&props, &hp).ok();
+        // 换了渲染目标，旧位图就不能用了
+        self.img = None;
     }
 
     pub fn resize(&mut self, px_w: u32, px_h: u32) {
@@ -320,6 +404,50 @@ impl Canvas {
             }
             m.height
         }
+    }
+
+    /// 把一张本地图片等比铺满给定矩形（居中裁切）。解不开就返回 false，调用方自己画占位
+    /// 把一张本地图片等比铺满给定矩形（居中裁切）。解不开就返回 false，调用方自己画占位
+    pub fn image(&mut self, path: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        unsafe {
+            let Some(rt) = self.rt.as_ref() else { return false };
+            // 同一张图反复重绘（鼠标划过就重画）不必重解码
+            let cached = match &self.img {
+                Some((p, b)) if p == path => Some(b.clone()),
+                _ => None,
+            };
+            let (bmp, iw, ih) = match cached {
+                Some(b) => {
+                    let sz = b.GetPixelSize();
+                    (b, sz.width as f32, sz.height as f32)
+                }
+                None => {
+                    let Some((b, iw, ih)) = decode(rt, path) else { return false };
+                    self.img = Some((path.to_string(), b.clone()));
+                    (b, iw, ih)
+                }
+            };
+            let (sw, sh) = (iw as f32, ih as f32);
+            if sw <= 0.0 || sh <= 0.0 {
+                return false;
+            }
+            let scale = (w / sw).max(h / sh);
+            let (cw, ch) = (w / scale, h / scale);
+            let (sx, sy) = ((sw - cw) / 2.0, (sh - ch) / 2.0);
+            let dest = rect_of(x, y, w, h);
+            let src = D2D_RECT_F { left: sx, top: sy, right: sx + cw, bottom: sy + ch };
+            let _ = rt.DrawBitmap(
+                &bmp,
+                Some(&dest),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&src),
+            );
+        }
+        true
     }
 
     pub fn right(&mut self, s: &str, x: f32, y: f32, w: f32, h: f32, size: f32, bold: bool, c: u32) {
