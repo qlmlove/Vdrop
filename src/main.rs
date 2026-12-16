@@ -505,7 +505,14 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let cx = SIDE_W + 20.0;
     let cw = LOG_W - SIDE_W - 40.0;
     let (title, sub) = match page {
-        1 => ("设置", "电脑名称与目录，以及手机上的接力能力"),
+        1 => (
+            "设置",
+            if *app.set_sub.lock().unwrap() == 0 {
+                "电脑名称、接收目录与手机保存目录"
+            } else {
+                "手机上的接力能力，开哪一项才推哪一项"
+            },
+        ),
         2 => (
             "任务接力",
             "手机推过来的内容都记在这里，最新的在最上面；能力开关在「设置 → 设备互联」",
@@ -729,34 +736,47 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             }
         }
     } else if page == 1 {
-        // 设置页：二级导航在左，具体设置项在右
+        // 设置页：标题栏已经写了「设置」，下面直接从侧栏边起分成左右两栏——
+        // 左栏是二级导航（常规 / 设备互联），右栏是这一页的标题、介绍和具体配置
         let sub = *app.set_sub.lock().unwrap();
-        let nav = Rect::new(cx, body_y - 4.0, 128.0, 88.0);
-        c.round(nav.x, nav.y, nav.w, nav.h, 10.0, C_SIDE);
+        let col_x = SIDE_W + 150.0;
+        let col_top = TITLE_H + BAR_H;
+        // 左栏刷白，跟右栏的内容底色区分开，中缝一条竖线
+        c.fill(SIDE_W, col_top, col_x - SIDE_W, FOOT_Y - col_top, C_WHITE);
+        c.fill(col_x, col_top, 1.0, FOOT_Y - col_top, C_LINE);
+
         let subs = ["常规", "设备互联"];
         for (i, label) in subs.iter().enumerate() {
-            let r = Rect::new(nav.x + 4.0, nav.y + 4.0 + i as f32 * 40.0, nav.w - 8.0, 36.0);
+            let r = Rect::new(SIDE_W + 10.0, col_top + 14.0 + i as f32 * 40.0, col_x - SIDE_W - 20.0, 34.0);
             hits.sub[i] = r;
             let sel = sub == i as u8;
             let hot = hover == H_SUB0 + i as u8;
             if sel {
-                c.round(r.x, r.y, r.w, r.h, 8.0, C_WHITE);
-                c.round_line(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 8.0, C_LINE, 1.0);
+                c.round(r.x, r.y, r.w, r.h, 8.0, C_SOFT);
             } else if hot {
-                c.round(r.x, r.y, r.w, r.h, 8.0, C_HOVER);
+                c.round(r.x, r.y, r.w, r.h, 8.0, C_CONTENT);
             }
-            c.left(label, r.x + 14.0, r.y, r.w - 20.0, r.h, 11.5, sel, if sel { C_TEXT } else { C_DIM });
+            c.left(
+                label,
+                r.x + 12.0,
+                r.y,
+                r.w - 16.0,
+                r.h,
+                11.5,
+                sel,
+                if sel { C_TEXT } else { C_DIM },
+            );
         }
 
-        let px = nav.x + nav.w + 16.0;
-        let pw = cw - nav.w - 16.0;
+        let px = col_x + 18.0;
+        let pw = LOG_W - px - 20.0;
 
         if sub == 0 {
             // 常规：电脑名、两个目录，改动都落 config.json
-            c.left("常规", px, body_y - 2.0, pw, 20.0, 12.5, true, C_TEXT);
-            c.left("电脑名字、电脑接收目录、手机保存目录", px, body_y + 20.0, pw, 16.0, 10.0, false, C_MUTE);
+            c.left("常规", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
+            c.left("电脑名字、电脑接收目录、手机保存目录", px, col_top + 32.0, pw, 16.0, 10.0, false, C_MUTE);
 
-            let card = Rect::new(px, body_y + 44.0, pw, 216.0);
+            let card = Rect::new(px, col_top + 56.0, pw, 216.0);
             c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
             c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
 
@@ -807,8 +827,8 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             );
         } else {
             // 设备互联：官方那五项接力能力，开哪项手机才推哪项
-            c.left("设备互联", px, body_y - 2.0, pw, 20.0, 12.5, true, C_TEXT);
-            c.left("只影响这台电脑，拨动开关立刻同步给手机", px, body_y + 20.0, pw, 16.0, 10.0, false, C_MUTE);
+            c.left("设备互联", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
+            c.left("只影响这台电脑，拨动开关立刻同步给手机", px, col_top + 32.0, pw, 16.0, 10.0, false, C_MUTE);
 
             let items: [(&str, &str, &str); 5] = [
                 ("贴", "剪贴板接力", "两边复制的文字互相同步，直接粘贴"),
@@ -818,7 +838,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 ("图", "图片接力", "手机的截图和图片，直接落到电脑"),
             ];
             let row_h = 52.0;
-            let card = Rect::new(px, body_y + 44.0, pw, row_h * 5.0);
+            let card = Rect::new(px, col_top + 56.0, pw, row_h * 5.0);
             c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
             c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
             let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
