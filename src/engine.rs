@@ -1664,14 +1664,14 @@ fn has_uri_scheme(s: &str) -> bool {
     head.is_ascii_alphabetic() && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-/// 从一段文字里挑出能打开的链接：整段就是链接，或者里面夹着一条
+/// 整段去掉左右空白后就是一个链接才返回它。
+/// 不在一句话里挑链接：`git remote add origin http://...` 这种整串不是链接，不给「打开」
 pub fn pick_link(s: &str) -> Option<String> {
     if looks_like_link(s) {
-        return Some(s.trim().to_string());
+        Some(s.trim().to_string())
+    } else {
+        None
     }
-    s.split_whitespace()
-        .find(|w| looks_like_link(w))
-        .map(|w| w.to_string())
 }
 
 /// 打开链接：按 `协议://` 一律交给系统，官方也支持各种协议的跳转
