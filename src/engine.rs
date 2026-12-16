@@ -82,6 +82,9 @@ pub struct Shared {
     pub hist: Mutex<Vec<Hist>>,
     /// 收到 browser: 帧后等着弹窗的链接，界面每圈取走一条
     pub popup: Mutex<Option<String>>,
+    /// 界面上两个开关：剪贴板接力 / 浏览器链接接力，默认都开
+    pub on_clip: AtomicBool,
+    pub on_brower: AtomicBool,
 }
 
 impl Shared {
@@ -120,6 +123,8 @@ impl Shared {
             feat_brower: AtomicBool::new(false),
             hist: Mutex::new(Vec::new()),
             popup: Mutex::new(None),
+            on_clip: AtomicBool::new(true),
+            on_brower: AtomicBool::new(true),
         })
     }
 
@@ -976,20 +981,31 @@ fn push_hist(sh: &Arc<Shared>, kind: u8, text: String, url: String) {
 }
 
 /// 告诉手机这台电脑开了哪些接力能力。手机只推已经打开的那几项。
-/// 现在只开浏览器链接（brower 的拼写是官方报文里就这么写的）。
-fn pc_config() -> String {    let body = serde_json::json!({
+/// 现在只开浏览器链接和剪贴板（brower 的拼写是官方报文里就这么写的）。
+fn pc_config(sh: &Shared) -> String {
+    let body = serde_json::json!({
         "update_place": "all",
         "call": false,
         "notify": false,
-        "brower": true,
+        "brower": sh.on_brower.load(Ordering::Relaxed),
         "picture": false,
         "note_relay": false,
         "phoneCall": false,
         "verifyCode": false,
         "notifyOn": false,
-        "clipboard_switch": true,
+        "clipboard_switch": sh.on_clip.load(Ordering::Relaxed),
     });
     format!("PC_CONFIG:{body}")
+}
+
+impl Shared {
+    /// 界面拨开关：记住状态，再把新的 PC_CONFIG 发给手机，手机按这个决定推不推
+    pub fn set_relay(&self, clip: bool, brower: bool) {
+        self.on_clip.store(clip, Ordering::Relaxed);
+        self.on_brower.store(brower, Ordering::Relaxed);
+        log(&format!("[relay] 开关：剪贴板={clip} 链接={brower}"));
+        self.outbox.lock().unwrap().push(pc_config(self));
+    }
 }
 
 /// 只放行 http / https，别让手机那边推个本地协议就把本机点开了
@@ -1339,7 +1355,7 @@ pub fn spawn(sh: Arc<Shared>) {
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
                     if let Ok(mut q) = sh.outbox.lock() {
                         // 先声明能力，再报身份，官方的顺序也是这样
-                        q.push(pc_config());
+                        q.push(pc_config(&sh));
                         q.push(shadow_like(&sh, &ip));
                         q.push(shadow_ready());
                         // 官方在接力通道起来后会补这条，手机侧靠它判断「这台电脑能接接力内容」

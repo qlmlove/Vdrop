@@ -75,11 +75,15 @@ const H_QR: u8 = 11;
 const H_DISC: u8 = 12;
 const H_RESUME: u8 = 13;
 const H_NAV_R: u8 = 14;
-const H_OPENLINK: u8 = 15;
 const H_OPENH0: u8 = 16; // 接力历史三行的「打开」
 const H_OPENH1: u8 = 17;
 const H_OPENH2: u8 = 18;
 const H_CLEARH: u8 = 19;
+const H_SW0: u8 = 20; // 20..24 任务接力页五个开关
+const H_SW1: u8 = 21;
+const H_SW2: u8 = 22;
+const H_SW3: u8 = 23;
+const H_SW4: u8 = 24;
 
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -113,8 +117,8 @@ struct Hits {
     resume: Rect,
     chg: [Rect; 3],
     name_value: Rect,
-    /// 任务接力页「浏览器链接」那一行的打开按钮
-    open_link: Rect,
+    /// 任务接力页五个能力各自的开关
+    sw: [Rect; 5],
     /// 接力历史每行的「打开」按钮（最多三行）
     open_hist: [Rect; 3],
     /// 接力历史右上角「清空」
@@ -156,8 +160,10 @@ impl Hits {
         if self.resume.has(x, y) {
             return H_RESUME;
         }
-        if self.open_link.has(x, y) {
-            return H_OPENLINK;
+        for (i, r) in self.sw.iter().enumerate() {
+            if r.has(x, y) {
+                return H_SW0 + i as u8;
+            }
         }
         if self.clear_hist.has(x, y) {
             return H_CLEARH;
@@ -275,6 +281,21 @@ fn btn_ghost(c: &mut Canvas, r: Rect, label: &str, hot: bool, accent: bool) {
     c.round_line(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 6.0, C_LINE, 1.0);
     let fg = if accent { C_ACCENT } else { C_TEXT };
     c.center(label, r.x, r.y, r.w, r.h, 11.0, false, fg);
+}
+
+/// 开关：一条胶囊 + 一个白点。关掉和没接入的那几项都是灰的
+fn sw_pill(c: &mut Canvas, r: Rect, on: bool, enabled: bool) {
+    let bg = if !enabled {
+        0xE6E6EA
+    } else if on {
+        C_ACCENT
+    } else {
+        0xC9C9D1
+    };
+    c.round(r.x, r.y, r.w, r.h, r.h / 2.0, bg);
+    let kr = r.h / 2.0 - 3.0;
+    let kx = if on { r.x + r.w - 3.0 - kr } else { r.x + 3.0 + kr };
+    c.circle(kx, r.y + r.h / 2.0, kr, C_WHITE);
 }
 
 fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
@@ -754,17 +775,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         let list = Rect::new(cx, body_y - 4.0, cw, row_h * items.len() as f32);
         c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
         c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
-        // 浏览器链接接力已经在跑，其余四项还是空的
-        // 状态以手机回报的能力开关为准：手机说这台电脑开着，就是已接入
+        // 这一块只管「这项能力开没开」，具体接到什么内容去下面的「最近接力」看
         let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
-        let brower_on = conn
-            && (app.sh.feat_brower.load(std::sync::atomic::Ordering::Relaxed)
-                || app.sh.relay_brower.load(std::sync::atomic::Ordering::Relaxed));
-        let clip_on = conn
-            && (app.sh.feat_clip.load(std::sync::atomic::Ordering::Relaxed)
-                || app.sh.relay_clip.load(std::sync::atomic::Ordering::Relaxed));
-        let last_link = app.sh.last_link.lock().map(|s| s.clone()).unwrap_or_default();
-        let last_clip = app.sh.last_clip.lock().map(|s| s.clone()).unwrap_or_default();
+        let clip_on = app.sh.on_clip.load(std::sync::atomic::Ordering::Relaxed);
+        let brower_on = app.sh.on_brower.load(std::sync::atomic::Ordering::Relaxed);
         for (i, (glyph, name, desc)) in items.iter().enumerate() {
             let y = list.y + i as f32 * row_h;
             if i > 0 {
@@ -774,37 +788,26 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.round(badge.x, badge.y, badge.w, badge.h, 8.0, C_SOFT);
             c.center(glyph, badge.x, badge.y, badge.w, badge.h, 12.0, true, C_MUTE);
             c.left(name, list.x + 56.0, y + 6.0, list.w - 160.0, 18.0, 12.0, true, C_TEXT);
-            let on = (i == 3 && brower_on) || (i == 0 && clip_on);
-            let line = if i == 3 && !last_link.is_empty() {
-                let t: String = last_link.chars().take(44).collect();
-                format!("最近：{t}")
-            } else if i == 0 && !last_clip.is_empty() {
-                let t: String = last_clip.chars().take(40).collect();
-                format!("最近：{t}")
-            } else {
-                desc.to_string()
-            };
-            c.left(&line, list.x + 56.0, y + 26.0, list.w - 160.0, 16.0, 10.0, false, C_MUTE);
-            // 浏览器链接那一行：有链接可开的时候，右侧状态位换成「打开」
-            if i == 3 && !last_link.is_empty() {
-                hits.open_link = Rect::new(list.x + list.w - 88.0, y + 12.0, 72.0, 24.0);
-                btn_ghost(c, hits.open_link, "打开", hover == H_OPENLINK, false);
-                continue;
-            }
             c.text(
-                if on { "已接入" } else { "未接入" },
-                list.x + list.w - 88.0,
-                y + 16.0,
-                72.0,
+                desc,
+                list.x + 56.0,
+                y + 26.0,
+                list.w - 160.0,
                 16.0,
                 10.0,
                 false,
-                if on { C_OK } else { C_MUTE },
-                AL_RIGHT,
+                C_MUTE,
+                AL_LEFT,
                 VA_MID,
                 false,
-                false,
+                true,
             );
+            // 验证码 / 通知 / 图片还没接入，开关摆灰的、拨不动
+            let supported = i == 0 || i == 3;
+            let on = supported && ((i == 0 && clip_on) || (i == 3 && brower_on));
+            let r = Rect::new(list.x + list.w - 56.0, y + 13.0, 40.0, 22.0);
+            hits.sw[i] = r;
+            sw_pill(c, r, on, supported && conn);
         }
 
         // 最近接力：有记录才出现，没记录这块整段不占位
@@ -2663,11 +2666,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 H_CHG0 => open_name_dialog(app_ptr),
                 H_CHG1 => open_picker(app_ptr, PickMode::Local),
                 H_CHG2 => open_picker(app_ptr, PickMode::Phone),
-                H_OPENLINK => {
-                    let url = app.sh.last_link.lock().map(|s| s.clone()).unwrap_or_default();
-                    if !url.is_empty() {
-                        engine::open_link(&url);
+                H_SW0 | H_SW1 | H_SW2 | H_SW3 | H_SW4 => {
+                    let idx = hits_id - H_SW0;
+                    let connected = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
+                    if idx == 0 || idx == 3 {
+                        if !connected {
+                            set_tip(app, "先连上手机再拨开关".into());
+                        } else {
+                            let mut clip = app.sh.on_clip.load(Ordering::Relaxed);
+                            let mut brower = app.sh.on_brower.load(Ordering::Relaxed);
+                            if idx == 0 {
+                                clip = !clip;
+                            } else {
+                                brower = !brower;
+                            }
+                            app.sh.set_relay(clip, brower);
+                            let (name, on) = if idx == 0 {
+                                ("剪贴板接力", clip)
+                            } else {
+                                ("浏览器链接接力", brower)
+                            };
+                            set_tip(
+                                app,
+                                format!("{name}{}", if on { "已打开" } else { "已关闭" }),
+                            );
+                        }
+                    } else {
+                        set_tip(app, "这项还没接入".into());
                     }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_OPENH0 | H_OPENH1 | H_OPENH2 => {
                     let idx = (hits_id - H_OPENH0) as usize;
