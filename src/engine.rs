@@ -1377,9 +1377,19 @@ fn fetch_pic(sh: &Arc<Shared>, path: &str) -> Result<Vec<u8>, String> {
     Ok(r.body)
 }
 
-/// 界面点「复制」时用：把文字放进剪贴板
-pub fn copy_text(t: &str) -> bool {
-    set_clipboard(t)
+/// 界面点「复制」时用：把文字放进剪贴板。
+///
+/// 这是本机自己发起的一次复制（比如把验证码放进剪贴板去粘到别处），
+/// 不该再当成「电脑复制了新内容」推回手机，所以顺手把它记进 `clip_echo`——
+/// 剪贴板监视线程读到一样的内容就不会发出去。
+pub fn copy_text(sh: &Shared, t: &str) -> bool {
+    let ok = set_clipboard(t);
+    if ok {
+        if let Ok(mut echo) = sh.clip_echo.lock() {
+            *echo = t.to_string();
+        }
+    }
+    ok
 }
 
 /// 界面点「打开」时用：图片这类本地文件，不限于 http
@@ -2646,6 +2656,10 @@ fn set_clipboard(text: &str) -> bool {
 /// 内容进电脑剪贴板，不进「浏览器链接」那一行——链接接力只认自带浏览器推的 browser: 帧
 fn handle_share_text(sh: &Arc<Shared>, text: &str) -> bool {
     if set_clipboard(text) {
+        // 手机发来的，别再原样推回手机
+        if let Ok(mut echo) = sh.clip_echo.lock() {
+            *echo = text.to_string();
+        }
         log(&format!("[relay] 分享的文字已进剪贴板，{} 字", text.chars().count()));
         let brief: String = text.chars().take(80).collect();
         *sh.last_clip.lock().unwrap() = brief.clone();

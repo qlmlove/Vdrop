@@ -2678,7 +2678,7 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 LT_OPEN => {
                     let (ok, done) = if kind == 2 {
                         (
-                            engine::copy_text(&payload),
+                            engine::copy_text(&(*app).sh, &payload),
                             "验证码已复制到剪贴板".to_string(),
                         )
                     } else {
