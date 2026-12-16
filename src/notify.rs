@@ -30,6 +30,22 @@ pub fn ensure_aumid() {
         REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
+    // 应用图标必须是一个 .ico 文件：IconUri 指向 exe 时系统取不到，通知左边就空着。
+    // 官方 pcsuite 也是这么干的（IconUri = …\pcsuite\logo.ico）。所以先把 ico 落到程序目录。
+    let icon = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("vdrop.ico")));
+    if let Some(p) = &icon {
+        let want: &[u8] = include_bytes!("../assets/vdrop.ico");
+        let stale = match std::fs::metadata(p) {
+            Ok(m) => m.len() as usize != want.len(),
+            Err(_) => true,
+        };
+        if stale {
+            let _ = std::fs::write(p, want);
+        }
+    }
+
     unsafe {
         let path = wide(&format!("Software\\Classes\\AppUserModelId\\{AUMID}"));
         let mut key = std::ptr::null_mut();
@@ -60,8 +76,8 @@ pub fn ensure_aumid() {
             );
         };
         set("DisplayName", "vdrop");
-        if let Ok(exe) = std::env::current_exe() {
-            set("IconUri", &exe.display().to_string());
+        if let Some(p) = &icon {
+            set("IconUri", &p.display().to_string());
         }
         RegCloseKey(key);
     }
@@ -84,6 +100,9 @@ pub fn enabled() -> bool {
 }
 
 /// 发一条系统通知：标题一行、内容一行。点它不做跳转（手机上也没有对应应用可去）
+///
+/// 这里只放两行文字，不放 `appLogoOverride` —— 那个位置的图会跑到通知标题左边，
+/// 而应用图标（应用名左边那个）由 AUMID 的 IconUri 决定，见 `ensure_aumid`
 pub fn toast(title: &str, body: &str) -> bool {
     let xml = format!(
         "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",

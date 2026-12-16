@@ -67,7 +67,9 @@ cd vdrop
 cargo build --release
 ```
 
-产物在 `target\release\vdrop.exe`，约 1.3 MB。想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`Vdrop.log`、`接收\`、`图片接力缓存\`。
+产物在 `target\release\vdrop.exe`，约 1.4 MB。想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`Vdrop.log`、`vdrop.ico`、`接收\`、`图片接力缓存\`。
+
+其中 `vdrop.ico` 是通知用的应用图标：系统只认 AUMID 的 `IconUri` 指向的图标文件，指向 exe 取不到，所以启动时从 exe 里落一份到程序目录。删掉也没关系，下次启动会重新写。
 
 ## 使用
 
