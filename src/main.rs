@@ -60,9 +60,9 @@ const C_WARN: u32 = 0xE08A00;
 const C_CLOSE_HOT: u32 = 0xE81123;
 
 /// 任务接力页「最近接力」列表一屏能放几行。
-/// 数字跟 page_relay 的排版对得上：列表 120 起、高 240，标题下留 16+22，行高 38
+/// 跟页面排版对得上：标题在 body_y-4，列表从 +22 开始，一直铺到状态栏上方，行高 38
 fn hist_vis() -> usize {
-    let top = 120.0 + 48.0 * 5.0 + 16.0 + 22.0;
+    let top = 124.0 - 4.0 + 22.0;
     (((FOOT_Y - 12.0 - top) / 38.0).floor() as usize).max(1)
 }
 
@@ -82,15 +82,15 @@ const H_QR: u8 = 11;
 const H_DISC: u8 = 12;
 const H_RESUME: u8 = 13;
 const H_NAV_R: u8 = 14;
-const H_OPENH0: u8 = 16; // 接力历史三行的「打开」
-const H_OPENH1: u8 = 17;
-const H_OPENH2: u8 = 18;
 const H_CLEARH: u8 = 19;
-const H_SW0: u8 = 20; // 20..24 任务接力页五个开关
+const H_SW0: u8 = 20; // 20..24 设置→设备互联里的五个开关
 const H_SW1: u8 = 21;
 const H_SW2: u8 = 22;
 const H_SW3: u8 = 23;
 const H_SW4: u8 = 24;
+const H_SUB0: u8 = 25; // 25..26 设置页二级导航：常规 / 设备互联
+const H_SUB1: u8 = 26;
+const H_OPENH0: u8 = 40; // 40..49 接力历史每一行的「打开」，按可视行数算
 
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -124,10 +124,12 @@ struct Hits {
     resume: Rect,
     chg: [Rect; 3],
     name_value: Rect,
-    /// 任务接力页五个能力各自的开关
+    /// 设置→设备互联里五个能力各自的开关
     sw: [Rect; 5],
-    /// 接力历史每行的「打开」按钮（最多三行）
-    open_hist: [Rect; 3],
+    /// 设置页二级导航：常规 / 设备互联
+    sub: [Rect; 2],
+    /// 接力历史每行的「打开」按钮（按可视行数来）
+    open_hist: [Rect; 10],
     /// 接力历史右上角「清空」
     clear_hist: Rect,
 }
@@ -166,6 +168,11 @@ impl Hits {
         }
         if self.resume.has(x, y) {
             return H_RESUME;
+        }
+        for (i, r) in self.sub.iter().enumerate() {
+            if r.has(x, y) {
+                return H_SUB0 + i as u8;
+            }
         }
         for (i, r) in self.sw.iter().enumerate() {
             if r.has(x, y) {
@@ -219,6 +226,8 @@ struct App {
     recv_dir: PathBuf,
     /// 最近接力翻了多远（0 表示停在最新一条）
     hist_off: Mutex<usize>,
+    /// 设置页二级导航选中项：0 常规 / 1 设备互联
+    set_sub: Mutex<u8>,
     last: Mutex<(u8, String, usize, usize, usize, usize)>,
 }
 
@@ -496,10 +505,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let cx = SIDE_W + 20.0;
     let cw = LOG_W - SIDE_W - 40.0;
     let (title, sub) = match page {
-        1 => ("连接与目录", "电脑名称、电脑接收目录与手机保存目录"),
+        1 => ("设置", "电脑名称与目录，以及手机上的接力能力"),
         2 => (
             "任务接力",
-            "手机上的剪贴板、验证码、通知、链接和图片，接到电脑这边",
+            "手机推过来的内容都记在这里，最新的在最上面；能力开关在「设置 → 设备互联」",
         ),
         _ => {
             if connected {
@@ -512,8 +521,8 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.left(title, cx, TITLE_H + 8.0, 320.0, 26.0, 15.0, true, C_TEXT);
     c.left(sub, cx, TITLE_H + 32.0, 380.0, 22.0, 10.0, false, C_MUTE);
 
-    // 次级按钮：打开接收目录（任务接力页没有文件动作，这一行不给按钮）
-    if page != 2 {
+    // 次级按钮：打开接收目录（只有文件传输页才有文件动作）
+    if page == 0 {
         hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + (BAR_H - 32.0) / 2.0, 108.0, 32.0);
         btn_ghost(c, hits.ghost, "打开接收目录", hover == H_GHOST, false);
         // 主按钮：选择文件
@@ -720,123 +729,178 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             }
         }
     } else if page == 1 {
-        // 设置页
-        let card = Rect::new(cx, body_y - 4.0, cw, 216.0);
-        c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
-        c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
-
-        let myname = app.sh.cfg.lock().unwrap().name.clone();
-        let recv = app.recv_dir.display().to_string();
-        let pdir = app.sh.phone_dir.lock().unwrap().clone();
-        let labels = ["电脑名称", "电脑接收目录", "手机保存目录"];
-        let values = [myname, recv, pdir];
-        for i in 0..3 {
-            let y = card.y + i as f32 * 72.0;
-            if i > 0 {
-                c.fill(card.x + 16.0, y, card.w - 32.0, 1.0, C_SOFT);
+        // 设置页：二级导航在左，具体设置项在右
+        let sub = *app.set_sub.lock().unwrap();
+        let nav = Rect::new(cx, body_y - 4.0, 128.0, 88.0);
+        c.round(nav.x, nav.y, nav.w, nav.h, 10.0, C_SIDE);
+        let subs = ["常规", "设备互联"];
+        for (i, label) in subs.iter().enumerate() {
+            let r = Rect::new(nav.x + 4.0, nav.y + 4.0 + i as f32 * 40.0, nav.w - 8.0, 36.0);
+            hits.sub[i] = r;
+            let sel = sub == i as u8;
+            let hot = hover == H_SUB0 + i as u8;
+            if sel {
+                c.round(r.x, r.y, r.w, r.h, 8.0, C_WHITE);
+                c.round_line(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 8.0, C_LINE, 1.0);
+            } else if hot {
+                c.round(r.x, r.y, r.w, r.h, 8.0, C_HOVER);
             }
-            c.left(labels[i], card.x + 16.0, y + 12.0, card.w - 100.0, 16.0, 10.0, false, C_MUTE);
-            // 电脑名一律直接显示，改名走独立弹窗
+            c.left(label, r.x + 14.0, r.y, r.w - 20.0, r.h, 11.5, sel, if sel { C_TEXT } else { C_DIM });
+        }
+
+        let px = nav.x + nav.w + 16.0;
+        let pw = cw - nav.w - 16.0;
+
+        if sub == 0 {
+            // 常规：电脑名、两个目录，改动都落 config.json
+            c.left("常规", px, body_y - 2.0, pw, 20.0, 12.5, true, C_TEXT);
+            c.left("电脑名字、电脑接收目录、手机保存目录", px, body_y + 20.0, pw, 16.0, 10.0, false, C_MUTE);
+
+            let card = Rect::new(px, body_y + 44.0, pw, 216.0);
+            c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
+            c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
+
+            let myname = app.sh.cfg.lock().unwrap().name.clone();
+            let recv = app.recv_dir.display().to_string();
+            let pdir = app.sh.phone_dir.lock().unwrap().clone();
+            let labels = ["电脑名称", "电脑接收目录", "手机保存目录"];
+            let values = [myname, recv, pdir];
+            for i in 0..3 {
+                let y = card.y + i as f32 * 72.0;
+                if i > 0 {
+                    c.fill(card.x + 14.0, y, card.w - 28.0, 1.0, C_SOFT);
+                }
+                c.left(labels[i], card.x + 14.0, y + 12.0, card.w - 90.0, 16.0, 10.0, false, C_MUTE);
+                c.text(
+                    &values[i],
+                    card.x + 14.0,
+                    y + 30.0,
+                    card.w - 92.0,
+                    32.0,
+                    11.5,
+                    false,
+                    C_TEXT,
+                    AL_LEFT,
+                    VA_TOP,
+                    false,
+                    true,
+                );
+                hits.chg[i] = Rect::new(card.x + card.w - 70.0, y + 24.0, 58.0, 26.0);
+                let hot = hover == H_CHG0 + i as u8;
+                btn_ghost(c, hits.chg[i], "更改", hot, false);
+            }
+            hits.name_value = Rect::new(card.x + 14.0, card.y + 30.0, card.w - 92.0, 30.0);
+
             c.text(
-                &values[i],
-                card.x + 16.0,
-                y + 30.0,
-                card.w - 110.0,
+                "改动会写入程序目录下的 config.json；电脑名在下次连接时生效。",
+                px,
+                card.y + card.h + 14.0,
+                pw,
                 34.0,
-                11.5,
+                10.0,
                 false,
-                C_TEXT,
+                C_MUTE,
                 AL_LEFT,
                 VA_TOP,
                 true,
                 false,
             );
-            hits.chg[i] = Rect::new(card.x + card.w - 80.0, y + 22.0, 64.0, 28.0);
-            let hot = hover == H_CHG0 + i as u8;
-            btn_ghost(c, hits.chg[i], "更改", hot, false);
-        }
-        hits.name_value = Rect::new(card.x + 16.0, card.y + 30.0, card.w - 110.0, 32.0);
+        } else {
+            // 设备互联：官方那五项接力能力，开哪项手机才推哪项
+            c.left("设备互联", px, body_y - 2.0, pw, 20.0, 12.5, true, C_TEXT);
+            c.left("只影响这台电脑，拨动开关立刻同步给手机", px, body_y + 20.0, pw, 16.0, 10.0, false, C_MUTE);
 
-        c.text(
-            "改动会写入程序目录下的 config.json；电脑名在下次连接时生效。",
-            cx,
-            card.y + card.h + 16.0,
-            cw,
-            36.0,
-            10.5,
-            false,
-            C_MUTE,
-            AL_LEFT,
-            VA_TOP,
-            true,
-            false,
-        );
-    } else {
-        // 任务接力：五项一行，右侧先挂状态位，接上以后再点亮
-        let items: [(&str, &str, &str); 5] = [
-            ("贴", "剪贴板接力", "两边复制的文字互相同步，直接粘贴"),
-            ("码", "验证码接力", "手机收到的验证码，电脑这边直接填"),
-            ("铃", "通知接力", "手机的通知在电脑上弹出来"),
-            ("链", "浏览器链接接力", "手机从别的 App 打开的链接，这边弹通知"),
-            ("图", "图片接力", "手机的截图和图片，直接落到电脑"),
-        ];
-        let row_h = 48.0;
-        let list = Rect::new(cx, body_y - 4.0, cw, row_h * items.len() as f32);
-        c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
-        c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
-        // 这一块只管「这项能力开没开」，具体接到什么内容去下面的「最近接力」看
-        let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
-        let clip_on = app.sh.on_clip.load(std::sync::atomic::Ordering::Relaxed);
-        let brower_on = app.sh.on_brower.load(std::sync::atomic::Ordering::Relaxed);
-        for (i, (glyph, name, desc)) in items.iter().enumerate() {
-            let y = list.y + i as f32 * row_h;
-            if i > 0 {
-                c.fill(list.x + 16.0, y, list.w - 32.0, 1.0, C_SOFT);
+            let items: [(&str, &str, &str); 5] = [
+                ("贴", "剪贴板接力", "两边复制的文字互相同步，直接粘贴"),
+                ("码", "验证码接力", "手机收到的验证码，电脑这边直接填"),
+                ("铃", "通知接力", "手机的通知在电脑上弹出来"),
+                ("链", "浏览器链接接力", "手机从别的 App 打开的链接，这边弹通知"),
+                ("图", "图片接力", "手机的截图和图片，直接落到电脑"),
+            ];
+            let row_h = 52.0;
+            let card = Rect::new(px, body_y + 44.0, pw, row_h * 5.0);
+            c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
+            c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
+            let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
+            let clip_on = app.sh.on_clip.load(std::sync::atomic::Ordering::Relaxed);
+            let brower_on = app.sh.on_brower.load(std::sync::atomic::Ordering::Relaxed);
+            for (i, (glyph, name, desc)) in items.iter().enumerate() {
+                let y = card.y + i as f32 * row_h;
+                if i > 0 {
+                    c.fill(card.x + 14.0, y, card.w - 28.0, 1.0, C_SOFT);
+                }
+                let badge = Rect::new(card.x + 12.0, y + 13.0, 26.0, 26.0);
+                c.round(badge.x, badge.y, badge.w, badge.h, 8.0, C_SOFT);
+                c.center(glyph, badge.x, badge.y, badge.w, badge.h, 12.0, true, C_MUTE);
+                let tw = card.w - 12.0 - 26.0 - 12.0 - 56.0;
+                c.left(name, badge.x + badge.w + 10.0, y + 9.0, tw, 18.0, 12.0, true, C_TEXT);
+                c.text(
+                    desc,
+                    badge.x + badge.w + 10.0,
+                    y + 28.0,
+                    tw,
+                    16.0,
+                    9.5,
+                    false,
+                    C_MUTE,
+                    AL_LEFT,
+                    VA_MID,
+                    false,
+                    true,
+                );
+                // 验证码 / 通知 / 图片还没接入，开关摆灰的、拨不动
+                let supported = i == 0 || i == 3;
+                let on = supported && ((i == 0 && clip_on) || (i == 3 && brower_on));
+                let r = Rect::new(card.x + card.w - 12.0 - 40.0, y + 15.0, 40.0, 22.0);
+                hits.sw[i] = r;
+                sw_pill(c, r, on, supported && conn);
             }
-            let badge = Rect::new(list.x + 16.0, y + 11.0, 26.0, 26.0);
-            c.round(badge.x, badge.y, badge.w, badge.h, 8.0, C_SOFT);
-            c.center(glyph, badge.x, badge.y, badge.w, badge.h, 12.0, true, C_MUTE);
-            c.left(name, list.x + 56.0, y + 6.0, list.w - 160.0, 18.0, 12.0, true, C_TEXT);
-            c.text(
-                desc,
-                list.x + 56.0,
-                y + 26.0,
-                list.w - 160.0,
-                16.0,
+        }
+    } else {
+        // 任务接力页：只放接力记录，能力开关在「设置 → 设备互联」里
+        let hist = app.sh.hist.lock().map(|h| h.clone()).unwrap_or_default();
+        let hy = body_y - 4.0;
+        let total = hist.len();
+        let title = if total > 1 {
+            format!("最近接力 · 共 {total} 条")
+        } else {
+            "最近接力".to_string()
+        };
+        c.left(&title, cx, hy, 200.0, 18.0, 10.0, false, C_MUTE);
+        if total > 0 {
+            hits.clear_hist = Rect::new(cx + cw - 56.0, hy - 3.0, 56.0, 24.0);
+            btn_ghost(c, hits.clear_hist, "清空", hover == H_CLEARH, false);
+        }
+
+        let hh = 38.0;
+        let top = hy + 22.0;
+        let vis = hist_vis();
+        if total == 0 {
+            // 空的时候给一句说明，别留一大片空白
+            let box_r = Rect::new(cx, top, cw, 96.0);
+            c.round(box_r.x, box_r.y, box_r.w, box_r.h, 10.0, C_WHITE);
+            c.round_line(box_r.x + 0.5, box_r.y + 0.5, box_r.w - 1.0, box_r.h - 1.0, 10.0, C_LINE, 1.0);
+            c.center(
+                "还没有接力记录",
+                box_r.x,
+                box_r.y + 30.0,
+                box_r.w,
+                20.0,
+                11.0,
+                false,
+                C_MUTE,
+            );
+            c.center(
+                "手机复制文字、或从别的 App 打开链接，就会记在这里",
+                box_r.x,
+                box_r.y + 54.0,
+                box_r.w,
+                20.0,
                 10.0,
                 false,
                 C_MUTE,
-                AL_LEFT,
-                VA_MID,
-                false,
-                true,
             );
-            // 验证码 / 通知 / 图片还没接入，开关摆灰的、拨不动
-            let supported = i == 0 || i == 3;
-            let on = supported && ((i == 0 && clip_on) || (i == 3 && brower_on));
-            let r = Rect::new(list.x + list.w - 56.0, y + 13.0, 40.0, 22.0);
-            hits.sw[i] = r;
-            sw_pill(c, r, on, supported && conn);
-        }
-
-        // 最近接力：有记录才出现，没记录这块整段不占位
-        let hist = app.sh.hist.lock().map(|h| h.clone()).unwrap_or_default();
-        if !hist.is_empty() {
-            let hy = list.y + list.h + 16.0;
-            let total = hist.len();
-            let title = if total > 1 {
-                format!("最近接力 · 共 {total} 条")
-            } else {
-                "最近接力".to_string()
-            };
-            c.left(&title, cx, hy, 200.0, 18.0, 10.0, false, C_MUTE);
-            hits.clear_hist = Rect::new(cx + cw - 56.0, hy - 3.0, 56.0, 24.0);
-            btn_ghost(c, hits.clear_hist, "清空", hover == H_CLEARH, false);
-
-            let hh = 38.0;
-            let top = hy + 22.0;
-            // 列表一直铺到状态栏上方，能放几行放几行，多出来的用滚轮翻
-            let vis = (((FOOT_Y - 12.0 - top) / hh).floor() as usize).max(1);
+        } else {
             let max_off = total.saturating_sub(vis);
             let off = (*app.hist_off.lock().unwrap()).min(max_off);
             let n = total.saturating_sub(off).min(vis);
@@ -2510,6 +2574,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
                 hist_off: Mutex::new(0),
+                set_sub: Mutex::new(0),
                 last: Mutex::new((255, String::new(), 0, 0, 0, 0)),
             });
             let leaked = Box::into_raw(app);
@@ -2729,6 +2794,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 H_CHG0 => open_name_dialog(app_ptr),
                 H_CHG1 => open_picker(app_ptr, PickMode::Local),
                 H_CHG2 => open_picker(app_ptr, PickMode::Phone),
+                H_SUB0 | H_SUB1 => {
+                    *app.set_sub.lock().unwrap() = hits_id - H_SUB0;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 H_SW0 | H_SW1 | H_SW2 | H_SW3 | H_SW4 => {
                     let idx = hits_id - H_SW0;
                     let connected = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
@@ -2759,8 +2828,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                H_OPENH0 | H_OPENH1 | H_OPENH2 => {
-                    let idx = (hits_id - H_OPENH0) as usize;
+                id if id >= H_OPENH0 && id < H_OPENH0 + 10 => {
+                    // 列表可能翻过页，行号要加上翻了多少
+                    let idx = (id - H_OPENH0) as usize + *app.hist_off.lock().unwrap();
                     let url = app
                         .sh
                         .hist
