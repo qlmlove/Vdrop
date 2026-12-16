@@ -1196,15 +1196,16 @@ fn pick_code(body: &str) -> Option<String> {
     best
 }
 
-/// 图片接力：手机推来的是它那边的路径，图片本身照官方那样走 https 再取一次
+/// 图片接力：手机推来的是它那边的路径，图片本身照官方那样走 https 再取一次。
+/// 取回来先放程序目录下的缓存里，不直接塞接收目录 —— 存不存、存哪，由用户在通知上决定
 fn spawn_pic(sh: Arc<Shared>, path: String) {
     std::thread::spawn(move || {
         let name = path.rsplit('/').next().unwrap_or("picture.jpg").to_string();
         match fetch_pic(&sh, &path) {
             Ok(data) => {
-                let dir = recv_dir_of(&sh);
+                let dir = pic_cache_dir();
                 if std::fs::create_dir_all(&dir).is_err() {
-                    log("[relay] 建接收目录失败");
+                    log("[relay] 建图片缓存目录失败");
                     return;
                 }
                 let mut target = dir.join(safe_name(&name, 0));
@@ -1218,23 +1219,175 @@ fn spawn_pic(sh: Arc<Shared>, path: String) {
                     n += 1;
                 }
                 if std::fs::write(&target, &data).is_err() {
-                    log("[relay] 图片写盘失败");
+                    log("[relay] 图片写缓存失败");
                     return;
                 }
-                let shown = target.display().to_string();
-                log(&format!("[relay] 图片已保存 {}（{}）", shown, human_size(data.len() as u64)));
+                let staged = target.display().to_string();
                 let brief = format!("{}（{}）", name, human_size(data.len() as u64));
-                push_hist(&sh, 4, 0, brief.clone(), shown.clone());
+                log(&format!("[relay] 收到图片，已缓存 {staged}"));
+                push_hist(&sh, 4, 0, brief.clone(), staged.clone());
                 *sh.popup.lock().unwrap() = Some(Relay {
                     kind: 4,
-                    title: "手机图片已保存".into(),
+                    title: "来自手机图片".into(),
                     body: brief,
-                    payload: shown,
+                    payload: staged,
                 });
             }
             Err(e) => log(&format!("[relay] 取图片失败: {e}")),
         }
     });
+}
+
+/// 图片先落这儿：程序自己目录下的缓存，不算「保存到电脑」
+fn pic_cache_dir() -> std::path::PathBuf {
+    data_dir().join("图片接力缓存")
+}
+
+/// 用户点「保存」：从缓存复制一份到接收目录，重名就加序号
+pub fn save_pic(staged: &str) -> Result<std::path::PathBuf, String> {
+    let src = std::path::Path::new(staged);
+    if !src.is_file() {
+        return Err("缓存里的图片不在了".into());
+    }
+    let name = src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "手机图片".into());
+    let dir = {
+        let c = Config::load();
+        if c.recv_dir.trim().is_empty() {
+            recv_dir()
+        } else {
+            std::path::PathBuf::from(c.recv_dir)
+        }
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建目录失败: {e}"))?;
+    let mut target = dir.join(&name);
+    let mut n = 1;
+    while target.exists() {
+        let stem = name
+            .rsplit_once('.')
+            .map(|(a, b)| (a.to_string(), format!(".{b}")))
+            .unwrap_or((name.clone(), String::new()));
+        target = dir.join(format!("{}({n}){}", stem.0, stem.1));
+        n += 1;
+    }
+    std::fs::copy(src, &target).map_err(|e| format!("写文件失败: {e}"))?;
+    log(&format!("[relay] 图片已保存 {}", target.display()));
+    Ok(target)
+}
+
+/// 用户点「复制」：把图片本身放进剪贴板（CF_DIB + CF_BITMAP），
+/// 这样能直接粘到聊天窗口，不是粘一个文件
+pub fn copy_image(path: &str) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, HGDIOBJ,
+        DIB_RGB_COLORS, HBITMAP,
+    };
+    use windows::Win32::Graphics::GdiPlus::{
+        GdipCreateBitmapFromFile, GdipCreateHBITMAPFromBitmap, GdipDisposeImage, GdiplusShutdown,
+        GdiplusStartup, GdiplusStartupInput, Status,
+    };
+    use windows_sys::Win32::Foundation::HGLOBAL;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Ole::{CF_BITMAP, CF_DIB};
+
+    struct GdiPlus(usize);
+    impl Drop for GdiPlus {
+        fn drop(&mut self) {
+            unsafe { GdiplusShutdown(self.0) }
+        }
+    }
+
+    unsafe {
+        let mut token = 0usize;
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        if GdiplusStartup(&mut token, &input, std::ptr::null_mut()) != Status(0) {
+            log("[relay] GDI+ 起不来，图片复制失败");
+            return false;
+        }
+        let _gp = GdiPlus(token);
+
+        let wide = HSTRING::from(path);
+        let mut bmp: *mut _ = std::ptr::null_mut();
+        if GdipCreateBitmapFromFile(&wide, &mut bmp) != Status(0) || bmp.is_null() {
+            log("[relay] 解不开这张图，复制失败");
+            return false;
+        }
+        let mut hbm = HBITMAP::default();
+        let st = GdipCreateHBITMAPFromBitmap(bmp, &mut hbm, 0x00FFFFFF);
+        let _ = GdipDisposeImage(bmp as *mut _);
+        if st != Status(0) || hbm.is_invalid() {
+            log("[relay] 转位图失败");
+            return false;
+        }
+
+        // 量一下尺寸，顺手做一份 CF_DIB：有些聊天窗口只认 DIB。
+        // 注意 CF_DIB 是「头 + 像素」一整块，头必须自己拷到内存最前面
+        let hdr = std::mem::size_of::<BITMAPINFOHEADER>();
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = hdr as u32;
+        let hdc = GetDC(None);
+        GetDIBits(hdc, hbm, 0, 0, None, &mut bmi, DIB_RGB_COLORS);
+        let (w, h) = (bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight);
+        let mut dib: Option<HGLOBAL> = None;
+        if w > 0 && h > 0 {
+            let size = (w as usize) * (h as usize) * 4;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            bmi.bmiHeader.biSizeImage = size as u32;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, hdr + size);
+            if !mem.is_null() {
+                let p = GlobalLock(mem) as *mut u8;
+                if !p.is_null() {
+                    let bits = p.add(hdr) as *mut core::ffi::c_void;
+                    let n = GetDIBits(hdc, hbm, 0, h as u32, Some(bits), &mut bmi, DIB_RGB_COLORS);
+                    if n > 0 {
+                        std::ptr::copy_nonoverlapping(
+                            &bmi.bmiHeader as *const _ as *const u8,
+                            p,
+                            hdr,
+                        );
+                        dib = Some(mem);
+                    }
+                    GlobalUnlock(mem);
+                }
+            }
+        }
+        ReleaseDC(None, hdc);
+
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            log("[relay] 剪贴板被别的程序占着");
+            let _ = DeleteObject(HGDIOBJ(hbm.0));
+            return false;
+        }
+        EmptyClipboard();
+        // SetClipboardData 成功后句柄归剪贴板管，这里不能再释放
+        let ok_dib = match dib {
+            Some(m) => !SetClipboardData(CF_DIB as u32, m as *mut core::ffi::c_void).is_null(),
+            None => false,
+        };
+        let ok_bmp = !SetClipboardData(
+            CF_BITMAP as u32,
+            hbm.0 as *mut core::ffi::c_void,
+        )
+        .is_null();
+        CloseClipboard();
+        log(&format!("[relay] 剪贴板写入 dib={ok_dib} bmp={ok_bmp}"));
+        if !ok_dib && !ok_bmp {
+            let _ = DeleteObject(HGDIOBJ(hbm.0));
+            return false;
+        }
+    }
+    log("[relay] 图片已放进剪贴板");
+    true
 }
 
 fn fetch_pic(sh: &Arc<Shared>, path: &str) -> Result<Vec<u8>, String> {
@@ -1255,16 +1408,6 @@ fn fetch_pic(sh: &Arc<Shared>, path: &str) -> Result<Vec<u8>, String> {
         return Err(format!("HTTP {}，{} 字节", r.status, r.body.len()));
     }
     Ok(r.body)
-}
-
-/// 接收目录：用户改过就用他的，没改就用 exe 旁边的「接收」
-fn recv_dir_of(sh: &Arc<Shared>) -> std::path::PathBuf {
-    let custom = sh.cfg.lock().map(|c| c.recv_dir.clone()).unwrap_or_default();
-    if custom.trim().is_empty() {
-        recv_dir()
-    } else {
-        std::path::PathBuf::from(custom)
-    }
 }
 
 /// 界面点「复制」时用：把文字放进剪贴板
@@ -1481,6 +1624,11 @@ pub fn spawn_clip_watch(sh: Arc<Shared>) {
                 continue;
             }
             if let Some(t) = get_clipboard() {
+                // 剪贴板里只有图片时取不到文字，别拿空串往手机上推
+                if t.trim().is_empty() {
+                    std::thread::sleep(Duration::from_millis(700));
+                    continue;
+                }
                 let changed = {
                     let mut echo = sh.clip_echo.lock().unwrap();
                     if *echo == t {

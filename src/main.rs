@@ -2343,22 +2343,40 @@ const TW: f32 = 400.0;
 
 const LT_CLOSE: u8 = 1;
 const LT_OPEN: u8 = 2;
+const LT_COPY: u8 = 3;
+const LT_SAVE: u8 = 4;
 
 #[derive(Clone, Copy, Default)]
 struct TLayout {
     close: Rect,
-    open: Rect,
+    /// 主按钮：链接的「打开」、验证码的「复制」、图片的「查看」
+    b1: Rect,
+    /// 图片专属：「复制」
+    b2: Rect,
+    /// 图片专属：「保存」
+    b3: Rect,
 }
 
-fn t_layout(th: f32, has_btn: bool) -> TLayout {
-    TLayout {
+fn t_layout(th: f32, kind: u8) -> TLayout {
+    let mut l = TLayout {
         close: Rect::new(TW - 40.0, 4.0, 30.0, 28.0),
-        open: if has_btn {
-            Rect::new(TW - 16.0 - 84.0, (th - 32.0) / 2.0, 84.0, 32.0)
-        } else {
-            Rect::new(0.0, 0.0, 0.0, 0.0)
-        },
+        ..Default::default()
+    };
+    match kind {
+        // 通知没有动作按钮，看一眼就完了
+        3 => {}
+        // 图片三个动作，横排排在正文下面
+        4 => {
+            l.b1 = Rect::new(18.0, th - 46.0, 76.0, 32.0);
+            l.b2 = Rect::new(102.0, th - 46.0, 76.0, 32.0);
+            l.b3 = Rect::new(186.0, th - 46.0, 76.0, 32.0);
+        }
+        // 链接 / 验证码只有右边一个按钮
+        _ => {
+            l.b1 = Rect::new(TW - 16.0 - 84.0, (th - 32.0) / 2.0, 84.0, 32.0);
+        }
     }
+    l
 }
 
 /// 手机推过来一条东西时弹的小窗。链接 / 验证码 / 通知 / 图片共用这一套，
@@ -2380,8 +2398,7 @@ struct RelayToast {
 }
 
 fn toast_draw(t: &mut RelayToast, c: &mut Canvas) {
-    let has_btn = t.kind != 3;
-    let l = t_layout(t.th, has_btn);
+    let l = t_layout(t.th, t.kind);
     c.fill(0.0, 0.0, TW, t.th, C_WHITE);
     c.left(&t.title, 18.0, 12.0, TW - 140.0, 18.0, 10.5, false, C_MUTE);
 
@@ -2394,13 +2411,18 @@ fn toast_draw(t: &mut RelayToast, c: &mut Canvas) {
     c.line(xc - 4.5, yc - 4.5, xc + 4.5, yc + 4.5, col, 1.3);
     c.line(xc + 4.5, yc - 4.5, xc - 4.5, yc + 4.5, col, 1.3);
 
-    let right = if has_btn { 92.0 } else { 0.0 };
+    let body_h = if t.kind == 4 {
+        28.0
+    } else {
+        t.th - 34.0 - 14.0
+    };
+    let right = if t.kind == 0 || t.kind == 2 { 92.0 } else { 0.0 };
     c.text(
         &t.body,
         18.0,
         34.0,
         TW - 18.0 - 18.0 - right,
-        t.th - 34.0 - 14.0,
+        body_h,
         11.5,
         t.kind != 3,
         C_TEXT,
@@ -2409,9 +2431,15 @@ fn toast_draw(t: &mut RelayToast, c: &mut Canvas) {
         true,
         true,
     );
-    if has_btn {
-        let label = if t.kind == 2 { "复制" } else { "打开" };
-        btn_primary(c, l.open, label, true, t.hover == LT_OPEN);
+    match t.kind {
+        4 => {
+            btn_primary(c, l.b1, "查看", true, t.hover == LT_OPEN);
+            btn_ghost(c, l.b2, "复制", t.hover == LT_COPY, false);
+            btn_ghost(c, l.b3, "保存", t.hover == LT_SAVE, false);
+        }
+        3 => {}
+        2 => btn_primary(c, l.b1, "复制", true, t.hover == LT_OPEN),
+        _ => btn_primary(c, l.b1, "打开", true, t.hover == LT_OPEN),
     }
 }
 
@@ -2469,8 +2497,11 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let cs = &*(lp as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             let t = &mut *(cs.lpCreateParams as *mut RelayToast);
-            let dpi = GetDpiForWindow(hwnd);
-            t.dpi = if dpi == 0 { 96 } else { dpi };
+            // 建窗时 GetDpiForWindow 常常还报 96，别把外面算好的 DPI 覆盖掉
+            if t.dpi == 0 {
+                let dpi = GetDpiForWindow(hwnd);
+                t.dpi = if dpi == 0 { 96 } else { dpi };
+            }
             SetTimer(hwnd, 1, 1000, None);
             0
         }
@@ -2482,14 +2513,19 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_MOUSEMOVE => {
             if !ptr.is_null() {
                 let t = &mut *ptr;
-                let scale = t.dpi as f32 / 96.0;
+                let (pw, _ph) = client_px(hwnd);
+                let scale = pw as f32 / TW;
                 let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
                 let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
-                let l = t_layout(t.th, t.kind != 3);
+                let l = t_layout(t.th, t.kind);
                 let hv = if l.close.has(x, y) {
                     LT_CLOSE
-                } else if l.open.has(x, y) {
+                } else if l.b1.has(x, y) {
                     LT_OPEN
+                } else if l.b2.has(x, y) {
+                    LT_COPY
+                } else if l.b3.has(x, y) {
+                    LT_SAVE
                 } else {
                     0
                 };
@@ -2505,32 +2541,93 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return 0;
             }
             let t = &mut *ptr;
-            let scale = t.dpi as f32 / 96.0;
+            let (pw, _ph) = client_px(hwnd);
+            let scale = pw as f32 / TW;
             let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
             let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
-            let l = t_layout(t.th, t.kind != 3);
-            if l.close.has(x, y) {
-                DestroyWindow(hwnd);
-            } else if l.open.has(x, y) {
-                let kind = t.kind;
-                let payload = t.payload.clone();
-                let app = t.app;
-                let (ok, done) = match kind {
-                    2 => (
-                        engine::copy_text(&payload),
-                        "验证码已复制到剪贴板".to_string(),
-                    ),
-                    4 => (engine::open_file(&payload), format!("已打开 {}", payload)),
-                    _ => (engine::open_link(&payload), "已打开手机发来的链接".to_string()),
-                };
-                if !app.is_null() {
-                    set_tip(
-                        &*app,
-                        if ok { done } else { "这一步没能完成".to_string() },
-                    );
-                    InvalidateRect((*app).hwnd, std::ptr::null(), 0);
+            let l = t_layout(t.th, t.kind);
+            let hit = if l.close.has(x, y) {
+                LT_CLOSE
+            } else if l.b1.has(x, y) {
+                LT_OPEN
+            } else if l.b2.has(x, y) {
+                LT_COPY
+            } else if l.b3.has(x, y) {
+                LT_SAVE
+            } else {
+                0
+            };
+            let kind = t.kind;
+            let payload = t.payload.clone();
+            let app = t.app;
+            match hit {
+                LT_CLOSE => {
+                    DestroyWindow(hwnd);
                 }
-                DestroyWindow(hwnd);
+                LT_OPEN if kind == 4 => {
+                    // 查看：交给系统的看图程序打开，图片仍在缓存里
+                    let ok = engine::open_file(&payload);
+                    if !app.is_null() {
+                        set_tip(
+                            &*app,
+                            if ok {
+                                "已打开这张图".to_string()
+                            } else {
+                                "没能打开这张图".to_string()
+                            },
+                        );
+                        InvalidateRect((*app).hwnd, std::ptr::null(), 0);
+                    }
+                    DestroyWindow(hwnd);
+                }
+                LT_COPY if kind == 4 => {
+                    // 复制：图片本身进剪贴板，可以直接粘到聊天窗口
+                    let ok = engine::copy_image(&payload);
+                    if !app.is_null() {
+                        set_tip(
+                            &*app,
+                            if ok {
+                                "图片已复制，去聊天窗口粘贴".to_string()
+                            } else {
+                                "图片没能复制".to_string()
+                            },
+                        );
+                        InvalidateRect((*app).hwnd, std::ptr::null(), 0);
+                    }
+                    // 复制完先把窗口留着，用户可能还要保存
+                    t.hover = 0;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                LT_SAVE if kind == 4 => {
+                    let r = engine::save_pic(&payload);
+                    if !app.is_null() {
+                        let msg = match &r {
+                            Ok(p) => format!("图片已保存到 {}", p.display()),
+                            Err(e) => format!("图片没能保存：{e}"),
+                        };
+                        set_tip(&*app, msg);
+                        InvalidateRect((*app).hwnd, std::ptr::null(), 0);
+                    }
+                    if r.is_ok() {
+                        DestroyWindow(hwnd);
+                    }
+                }
+                LT_OPEN => {
+                    let (ok, done) = if kind == 2 {
+                        (
+                            engine::copy_text(&payload),
+                            "验证码已复制到剪贴板".to_string(),
+                        )
+                    } else {
+                        (engine::open_link(&payload), "已打开手机发来的链接".to_string())
+                    };
+                    if !app.is_null() {
+                        set_tip(&*app, if ok { done } else { "这一步没能完成".to_string() });
+                        InvalidateRect((*app).hwnd, std::ptr::null(), 0);
+                    }
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
             }
             0
         }
@@ -2576,11 +2673,11 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
-/// 小窗高度：链接和验证码一行正文就够，通知和图片正文可能两三行
+/// 小窗高度：链接和验证码一行正文就够，通知两三行，图片还要留一排按钮
 fn toast_h(kind: u8) -> f32 {
     match kind {
         3 => 104.0,
-        4 => 100.0,
+        4 => 108.0,
         _ => 84.0,
     }
 }
@@ -2622,8 +2719,9 @@ unsafe fn show_relay_toast(app_ptr: *mut App, r: engine::Relay) {
     };
     RegisterClassW(&mut wc);
 
-    let dpi = GetDpiForWindow(app.hwnd);
-    let dpi = if dpi == 0 { 96 } else { dpi };
+    // DPI 直接用主窗算好的那个：弹窗刚建出来时 GetDpiForWindow 还会报 96，
+    // 那样后面按坐标命中就全错位
+    let dpi = if app.dpi == 0 { 96 } else { app.dpi };
     let title_w: Vec<u16> = format!("{}\0", r.title).encode_utf16().collect();
     let boxed = Box::new(RelayToast {
         app: app_ptr,
@@ -2973,19 +3071,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 id if id >= H_OPENH0 && id < H_OPENH0 + 10 => {
                     // 列表可能翻过页，行号要加上翻了多少
                     let idx = (id - H_OPENH0) as usize + *app.hist_off.lock().unwrap();
-                    let url = app
+                    let (url, kind) = app
                         .sh
                         .hist
                         .lock()
                         .ok()
-                        .and_then(|h| h.get(idx).map(|x| x.url.clone()))
+                        .and_then(|h| h.get(idx).map(|x| (x.url.clone(), x.kind)))
                         .unwrap_or_default();
                     if !url.is_empty() {
-                        let ok = engine::open_link(&url);
+                        // 链接开网址，图片开缓存里的那个文件
+                        let ok = if kind == 4 {
+                            engine::open_file(&url)
+                        } else {
+                            engine::open_link(&url)
+                        };
                         set_tip(
                             app,
                             if ok {
                                 format!("已打开：{url}")
+                            } else if kind == 4 {
+                                "这张图的缓存已经清掉了".to_string()
                             } else {
                                 "这条链接没能打开".into()
                             },
