@@ -26,7 +26,7 @@ pub struct Qr {
 pub struct Hist {
     /// HH:MM
     pub t: String,
-    /// 0 剪贴板 / 1 浏览器链接
+    /// 0 剪贴板 / 1 浏览器链接 / 2 验证码 / 3 通知 / 4 图片
     pub kind: u8,
     /// 0 手机→电脑 / 1 电脑→手机
     pub dir: u8,
@@ -34,6 +34,19 @@ pub struct Hist {
     pub text: String,
     /// 链接类才有，点「打开」用
     pub url: String,
+}
+
+/// 手机上推过来、要弹一条通知给用户自己决定的东西
+#[derive(Clone)]
+pub struct Relay {
+    /// 0 链接 / 2 验证码 / 3 通知 / 4 图片
+    pub kind: u8,
+    /// 小窗顶上一行（谁发来的）
+    pub title: String,
+    /// 正文，界面上按一行省略
+    pub body: String,
+    /// 动作要用的东西：网址 / 验证码 / 图片路径
+    pub payload: String,
 }
 
 #[derive(Default)]
@@ -82,11 +95,16 @@ pub struct Shared {
     pub feat_brower: AtomicBool,
     /// 任务接力最近几条记录，新记录插在最前面
     pub hist: Mutex<Vec<Hist>>,
-    /// 收到 browser: 帧后等着弹窗的链接，界面每圈取走一条
-    pub popup: Mutex<Option<String>>,
-    /// 界面上两个开关：剪贴板接力 / 浏览器链接接力，默认都开
+    /// 收到 browser: / 验证码 / 通知 / picture: 帧后等着弹窗的内容，界面每圈取走一条
+    pub popup: Mutex<Option<Relay>>,
+    /// 界面上五个开关：剪贴板 / 浏览器链接 / 验证码 / 通知 / 图片，默认都开
     pub on_clip: AtomicBool,
     pub on_brower: AtomicBool,
+    pub on_code: AtomicBool,
+    pub on_notify: AtomicBool,
+    pub on_pic: AtomicBool,
+    /// 最近一条验证码和它的签名（比如银行名），后面来的通知里含这段就丢掉，免得同一条弹两遍
+    pub last_code: Mutex<(String, String)>,
     /// 最近一次同步过的剪贴板全文（双向都记），用来防来回推同一条内容
     pub clip_echo: Mutex<String>,
 }
@@ -129,6 +147,10 @@ impl Shared {
             popup: Mutex::new(None),
             on_clip: AtomicBool::new(true),
             on_brower: AtomicBool::new(true),
+            on_code: AtomicBool::new(true),
+            on_notify: AtomicBool::new(true),
+            on_pic: AtomicBool::new(true),
+            last_code: Mutex::new((String::new(), String::new())),
             clip_echo: Mutex::new(String::new()),
         })
     }
@@ -970,7 +992,121 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 log(&format!("[relay] 收到链接，等用户确认：{}", url));
                                 *sh.last_link.lock().unwrap() = url.clone();
                                 push_hist(sh, 1, 0, url.chars().take(60).collect(), url.clone());
-                                *sh.popup.lock().unwrap() = Some(url);
+                                *sh.popup.lock().unwrap() = Some(Relay {
+                                    kind: 0,
+                                    title: "来自手机链接".into(),
+                                    body: url.clone(),
+                                    payload: url,
+                                });
+                            }
+                        }
+                        // 验证码接力：手机收到短信就推过来，字段是 smsCode / smsSign
+                        if let Some(rest) = text.strip_prefix("NOTIFY_RECEIVED_SMS_CODE:") {
+                            if sh.on_code.load(Ordering::Relaxed) {
+                                let v = serde_json::from_str::<serde_json::Value>(rest.trim())
+                                    .unwrap_or_else(|_| serde_json::json!({}));
+                                let get = |k: &str| {
+                                    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                                };
+                                let sign = {
+                                    let s = get("smsSign");
+                                    if s.is_empty() { get("title") } else { s }
+                                };
+                                let mut code = get("smsCode");
+                                if code.is_empty() {
+                                    // 有的机型只给整条短信内容，从里面挑出一串 4-8 位数字
+                                    let body = {
+                                        let b = get("content");
+                                        if b.is_empty() { get("smsContent") } else { b }
+                                    };
+                                    code = pick_code(&body).unwrap_or_default();
+                                }
+                                if !code.is_empty() {
+                                    log(&format!("[relay] 验证码 {code}（{sign}）"));
+                                    if let Ok(mut lc) = sh.last_code.lock() {
+                                        *lc = (code.clone(), sign.clone());
+                                    }
+                                    let brief = if sign.is_empty() {
+                                        code.clone()
+                                    } else {
+                                        format!("{sign} {code}")
+                                    };
+                                    push_hist(sh, 2, 0, brief.clone(), code.clone());
+                                    *sh.popup.lock().unwrap() = Some(Relay {
+                                        kind: 2,
+                                        title: "来自手机验证码".into(),
+                                        body: brief,
+                                        payload: code,
+                                    });
+                                } else {
+                                    log("[relay] 验证码帧里没取到数字，忽略");
+                                }
+                            }
+                        }
+                        // 通知接力：手机上的通知原样推过来，标题 + 内容弹一条
+                        if let Some(rest) = text.strip_prefix("NOTIFY_CLIENT_RECEIVED_NOTIFICATION:") {
+                            if sh.on_notify.load(Ordering::Relaxed) {
+                                let v = serde_json::from_str::<serde_json::Value>(rest.trim())
+                                    .unwrap_or_else(|_| serde_json::json!({}));
+                                let get = |k: &str| {
+                                    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                                };
+                                let mut app_name = get("appName");
+                                if app_name.is_empty() {
+                                    app_name = get("packageName");
+                                }
+                                let title = get("title");
+                                let content = get("content");
+                                // 官方这里有一道去重：通知内容里正好含刚才那条验证码就丢掉
+                                let same = {
+                                    let lc = sh.last_code.lock().unwrap();
+                                    (!lc.0.is_empty() && content.contains(&lc.0))
+                                        || (!lc.1.is_empty() && title.contains(&lc.1))
+                                };
+                                if same {
+                                    log("[relay] 这条通知就是刚才的验证码，忽略");
+                                } else if !title.is_empty() || !content.is_empty() {
+                                    let brief = if title.is_empty() {
+                                        content.chars().take(60).collect::<String>()
+                                    } else if content.is_empty() {
+                                        title.chars().take(60).collect::<String>()
+                                    } else {
+                                        format!(
+                                            "{}：{}",
+                                            title.chars().take(24).collect::<String>(),
+                                            content.chars().take(30).collect::<String>()
+                                        )
+                                    };
+                                    log(&format!("[relay] 通知 {app_name} / {brief}"));
+                                    push_hist(sh, 3, 0, brief.clone(), String::new());
+                                    *sh.popup.lock().unwrap() = Some(Relay {
+                                        kind: 3,
+                                        title: if app_name.is_empty() {
+                                            "手机通知".into()
+                                        } else {
+                                            format!("手机通知 · {app_name}")
+                                        },
+                                        body: brief,
+                                        payload: String::new(),
+                                    });
+                                }
+                            }
+                        }
+                        // 图片接力：手机截屏/拍照后推一条 picture:，里面是手机上的路径，
+                        // 图片本身要照官方那样走 https 再取一次
+                        if let Some(rest) = text.strip_prefix("picture:") {
+                            if sh.on_pic.load(Ordering::Relaxed) {
+                                let v = serde_json::from_str::<serde_json::Value>(rest.trim())
+                                    .unwrap_or_else(|_| serde_json::json!({}));
+                                let path = v
+                                    .get("path")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !path.is_empty() {
+                                    log(&format!("[relay] 收到图片 {path}"));
+                                    spawn_pic(Arc::clone(sh), path);
+                                }
                             }
                         }
                         if text.contains("state") && text.contains("normal") {
@@ -1027,6 +1163,132 @@ pub fn clear_hist(sh: &Shared) {
 }
 
 /// 历史落在程序目录下的 relay_history.json，和 config.json 放一起
+/// 从一整条短信里挑验证码：连着的 4-8 位数字，跳过日期、金额这类明显不是的
+fn pick_code(body: &str) -> Option<String> {
+    let cs: Vec<char> = body.chars().collect();
+    let mut best: Option<String> = None;
+    let mut i = 0usize;
+    while i < cs.len() {
+        if cs[i].is_ascii_digit() {
+            let st = i;
+            while i < cs.len() && cs[i].is_ascii_digit() {
+                i += 1;
+            }
+            let run: String = cs[st..i].iter().collect();
+            // 前后紧挨着字母或符号的（如 20:31、¥1999）不算
+            let prev = if st > 0 { Some(cs[st - 1]) } else { None };
+            let next = if i < cs.len() { Some(cs[i]) } else { None };
+            let bare = !matches!(prev, Some(':') | Some('¥') | Some('$') | Some('.'))
+                && !matches!(next, Some(':') | Some('元') | Some('.'));
+            if bare && (4..=8).contains(&run.len()) {
+                // 优先 6 位：国内验证码基本都是 6 位
+                if run.len() == 6 {
+                    return Some(run);
+                }
+                if best.is_none() {
+                    best = Some(run);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
+/// 图片接力：手机推来的是它那边的路径，图片本身照官方那样走 https 再取一次
+fn spawn_pic(sh: Arc<Shared>, path: String) {
+    std::thread::spawn(move || {
+        let name = path.rsplit('/').next().unwrap_or("picture.jpg").to_string();
+        match fetch_pic(&sh, &path) {
+            Ok(data) => {
+                let dir = recv_dir_of(&sh);
+                if std::fs::create_dir_all(&dir).is_err() {
+                    log("[relay] 建接收目录失败");
+                    return;
+                }
+                let mut target = dir.join(safe_name(&name, 0));
+                let mut n = 1;
+                while target.exists() {
+                    let stem = name
+                        .rsplit_once('.')
+                        .map(|(a, b)| (a.to_string(), format!(".{b}")))
+                        .unwrap_or((name.clone(), String::new()));
+                    target = dir.join(format!("{}({n}){}", stem.0, stem.1));
+                    n += 1;
+                }
+                if std::fs::write(&target, &data).is_err() {
+                    log("[relay] 图片写盘失败");
+                    return;
+                }
+                let shown = target.display().to_string();
+                log(&format!("[relay] 图片已保存 {}（{}）", shown, human_size(data.len() as u64)));
+                let brief = format!("{}（{}）", name, human_size(data.len() as u64));
+                push_hist(&sh, 4, 0, brief.clone(), shown.clone());
+                *sh.popup.lock().unwrap() = Some(Relay {
+                    kind: 4,
+                    title: "手机图片已保存".into(),
+                    body: brief,
+                    payload: shown,
+                });
+            }
+            Err(e) => log(&format!("[relay] 取图片失败: {e}")),
+        }
+    });
+}
+
+fn fetch_pic(sh: &Arc<Shared>, path: &str) -> Result<Vec<u8>, String> {
+    let (ip, token) = sh.snapshot();
+    if ip.is_empty() || token.is_empty() {
+        return Err("还没连接手机".into());
+    }
+    let r = phone_request(
+        &ip,
+        &token,
+        "GET",
+        &format!("/download/down_files?path={}", path.replace(' ', "%20")),
+        None,
+        None,
+        false,
+    )?;
+    if r.status != 200 || r.body.is_empty() {
+        return Err(format!("HTTP {}，{} 字节", r.status, r.body.len()));
+    }
+    Ok(r.body)
+}
+
+/// 接收目录：用户改过就用他的，没改就用 exe 旁边的「接收」
+fn recv_dir_of(sh: &Arc<Shared>) -> std::path::PathBuf {
+    let custom = sh.cfg.lock().map(|c| c.recv_dir.clone()).unwrap_or_default();
+    if custom.trim().is_empty() {
+        recv_dir()
+    } else {
+        std::path::PathBuf::from(custom)
+    }
+}
+
+/// 界面点「复制」时用：把文字放进剪贴板
+pub fn copy_text(t: &str) -> bool {
+    set_clipboard(t)
+}
+
+/// 界面点「打开」时用：图片这类本地文件，不限于 http
+pub fn open_file(path: &str) -> bool {
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = format!("{path}\0").encode_utf16().collect();
+    unsafe {
+        let r = windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+        (r as isize) > 32
+    }
+}
+
 fn hist_path() -> std::path::PathBuf {
     data_dir().join("relay_history.json")
 }
@@ -1074,29 +1336,40 @@ fn load_hist() -> Vec<Hist> {
 }
 
 /// 告诉手机这台电脑开了哪些接力能力。手机只推已经打开的那几项。
-/// 现在只开浏览器链接和剪贴板（brower 的拼写是官方报文里就这么写的）。
+/// 字段名照官方的报文写（brower 少个 s 也是官方原样）。
 fn pc_config(sh: &Shared) -> String {
+    let clip = sh.on_clip.load(Ordering::Relaxed);
+    let brower = sh.on_brower.load(Ordering::Relaxed);
+    let code = sh.on_code.load(Ordering::Relaxed);
+    let notify = sh.on_notify.load(Ordering::Relaxed);
+    let pic = sh.on_pic.load(Ordering::Relaxed);
     let body = serde_json::json!({
         "update_place": "all",
+        // 电话接力和原子笔记接力不做：一个常年静音用不上，一个要整套笔记同步
         "call": false,
-        "notify": false,
-        "brower": sh.on_brower.load(Ordering::Relaxed),
-        "picture": false,
-        "note_relay": false,
         "phoneCall": false,
-        "verifyCode": false,
-        "notifyOn": false,
-        "clipboard_switch": sh.on_clip.load(Ordering::Relaxed),
+        "note_relay": false,
+        "notify": notify,
+        "notifyOn": notify,
+        "brower": brower,
+        "picture": pic,
+        "verifyCode": code,
+        "clipboard_switch": clip,
     });
     format!("PC_CONFIG:{body}")
 }
 
 impl Shared {
     /// 界面拨开关：记住状态，再把新的 PC_CONFIG 发给手机，手机按这个决定推不推
-    pub fn set_relay(&self, clip: bool, brower: bool) {
+    pub fn set_relay(&self, clip: bool, brower: bool, code: bool, notify: bool, pic: bool) {
         self.on_clip.store(clip, Ordering::Relaxed);
         self.on_brower.store(brower, Ordering::Relaxed);
-        log(&format!("[relay] 开关：剪贴板={clip} 链接={brower}"));
+        self.on_code.store(code, Ordering::Relaxed);
+        self.on_notify.store(notify, Ordering::Relaxed);
+        self.on_pic.store(pic, Ordering::Relaxed);
+        log(&format!(
+            "[relay] 开关：剪贴板={clip} 链接={brower} 验证码={code} 通知={notify} 图片={pic}"
+        ));
         self.outbox.lock().unwrap().push(pc_config(self));
     }
 }

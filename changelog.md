@@ -412,3 +412,20 @@
 **说明**
 - 两栏起点用同一个 `body_top` 变量算：设置页是 `TITLE_H`，其余页是 `TITLE_H + BAR_H`，避免标题栏和内容区错位
 - 实测：设置页第一行只有「设置」+ 最小化/关闭，下面紧接左右两栏；设备互联子页五项开关位置随之上移，仍可正常拨动
+
+## 0.1.35
+
+**变更**
+- 设备互联五项的介绍文案全部换成官方客户端的原话（含通知那行「前往系统设置」蓝色链接，点了开 Windows 通知设置）
+- 五项开关全部能拨：验证码 / 通知 / 图片不再固定灰，拨动后重发 PC_CONFIG，手机按新的开关决定推不推
+- PC_CONFIG 里 notify / notifyOn / verifyCode / picture 三个字段改为按开关上报（电话接力、原子笔记接力仍然恒 false）
+- 接入验证码接力：收 `NOTIFY_RECEIVED_SMS_CODE:`，取 smsCode / smsSign；没有 smsCode 时从短信正文里挑 6 位数字。弹小窗显示「渠道 + 验证码」，按钮是「复制」，同时记一条接力历史
+- 接入通知接力：收 `NOTIFY_CLIENT_RECEIVED_NOTIFICATION:`，取 appName / title / content 弹小窗并记历史；内容里含刚收到的验证码时丢弃（官方也是这样去重）
+- 接入图片接力：收 `picture:` 后按官方路径 `GET https://<手机>:10380/download/down_files?path=<手机路径>` 取图，落到接收目录，弹「手机图片已保存」，按钮「打开」
+- 通知小窗统一成一套（原来的「来自手机链接」小窗扩展）：标题、正文、右侧按钮（打开 / 复制），高度按类型调整；通知类没有按钮
+- 接力历史类型列多了验证码 / 通知 / 图片三种，图片那条带「打开」
+
+**说明**
+- 实测 PC_CONFIG 发出去后手机回 `notify_relay.pc_enable_switch:true`、`photo_relay:true`、`verifyCode:true`，说明这三项手机已经认了
+- 图片下载沿用文件传输那条 https 通道（10380 + newToken 头 + 自签证书），和官方 `download/down_files` 一致
+- 剪贴板接力目前仍然只同步文字，官方那句「复制图片（含GIF）」对应的图片剪贴板通道（cliborad / dragfile）还没做

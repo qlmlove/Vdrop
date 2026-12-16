@@ -90,6 +90,7 @@ const H_SW3: u8 = 23;
 const H_SW4: u8 = 24;
 const H_SUB0: u8 = 25; // 25..26 设置页二级导航：常规 / 设备互联
 const H_SUB1: u8 = 26;
+const H_NOTI_SET: u8 = 27; // 设备互联里通知那一行的「前往系统设置」
 const H_OPENH0: u8 = 40; // 40..49 接力历史每一行的「打开」，按可视行数算
 
 #[derive(Clone, Copy, Default)]
@@ -126,6 +127,8 @@ struct Hits {
     name_value: Rect,
     /// 设置→设备互联里五个能力各自的开关
     sw: [Rect; 5],
+    /// 通知接力那一行的「前往系统设置」
+    noti_set: Rect,
     /// 设置页二级导航：常规 / 设备互联
     sub: [Rect; 2],
     /// 接力历史每行的「打开」按钮（按可视行数来）
@@ -178,6 +181,9 @@ impl Hits {
             if r.has(x, y) {
                 return H_SW0 + i as u8;
             }
+        }
+        if self.noti_set.has(x, y) {
+            return H_NOTI_SET;
         }
         if self.clear_hist.has(x, y) {
             return H_CLEARH;
@@ -824,54 +830,119 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 false,
             );
         } else {
-            // 设备互联：官方那五项接力能力，开哪项手机才推哪项
+            // 设备互联：官方那五项接力能力，开哪项手机才推哪项。文案照官方客户端写
             c.left("设备互联", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
             c.left("只影响这台电脑，拨动开关立刻同步给手机", px, col_top + 32.0, pw, 16.0, 10.0, false, C_MUTE);
 
-            let items: [(&str, &str, &str); 5] = [
-                ("贴", "剪贴板接力", "两边复制的文字互相同步，直接粘贴"),
-                ("码", "验证码接力", "手机收到的验证码，电脑这边直接填"),
-                ("铃", "通知接力", "手机的通知在电脑上弹出来"),
-                ("链", "浏览器链接接力", "手机从别的 App 打开的链接，这边弹通知"),
-                ("图", "图片接力", "手机的截图和图片，直接落到电脑"),
+            let items: [(&str, &str, &str, &str, bool); 5] = [
+                (
+                    "贴",
+                    "剪贴板接力",
+                    "在手机或电脑上复制图片（含GIF）和文字，可粘贴到已连接的设备（一次仅能粘贴9张图片）。",
+                    "",
+                    false,
+                ),
+                ("码", "验证码接力", "允许在电脑端查看、复制手机接收的短信验证码。", "", false),
+                (
+                    "铃",
+                    "通知接力",
+                    "允许在电脑端实时接收和处理手机的通知（手机投屏、电脑模式、屏幕扩展时不接力）。",
+                    "为了您能看到通知，请在系统设置中允许 vivo 办公套件通知。",
+                    true,
+                ),
+                ("链", "浏览器链接接力", "允许在电脑端打开手机的链接。", "", false),
+                ("图", "图片接力", "允许在电脑端查看、复制和保存手机截屏、拍摄的图片。", "", false),
             ];
-            let row_h = 52.0;
-            let card = Rect::new(px, col_top + 56.0, pw, row_h * 5.0);
+            let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
+            let ons = [
+                app.sh.on_clip.load(std::sync::atomic::Ordering::Relaxed),
+                app.sh.on_code.load(std::sync::atomic::Ordering::Relaxed),
+                app.sh.on_notify.load(std::sync::atomic::Ordering::Relaxed),
+                app.sh.on_brower.load(std::sync::atomic::Ordering::Relaxed),
+                app.sh.on_pic.load(std::sync::atomic::Ordering::Relaxed),
+            ];
+            let tx = px + 12.0 + 26.0 + 10.0;
+            let tw = pw - 12.0 - 26.0 - 10.0 - 12.0 - 46.0;
+            // 行高按介绍文字折几行现算，官方那些话长短差得多
+            let mut hs = [0f32; 5];
+            for i in 0..5 {
+                let mut h = 12.0 + 18.0 + 3.0;
+                h += c.wrap_h(items[i].2, 9.5, false, tw).max(13.0);
+                if !items[i].3.is_empty() {
+                    h += c.wrap_h(items[i].3, 9.5, false, tw).max(13.0);
+                }
+                if items[i].4 {
+                    h += 17.0;
+                }
+                hs[i] = h + 12.0;
+            }
+            let total_h: f32 = hs.iter().sum();
+            let card = Rect::new(px, col_top + 56.0, pw, total_h);
             c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
             c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
-            let conn = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
-            let clip_on = app.sh.on_clip.load(std::sync::atomic::Ordering::Relaxed);
-            let brower_on = app.sh.on_brower.load(std::sync::atomic::Ordering::Relaxed);
-            for (i, (glyph, name, desc)) in items.iter().enumerate() {
-                let y = card.y + i as f32 * row_h;
+            let mut y = card.y;
+            for (i, (glyph, name, desc, desc2, link)) in items.iter().enumerate() {
                 if i > 0 {
                     c.fill(card.x + 14.0, y, card.w - 28.0, 1.0, C_SOFT);
                 }
-                let badge = Rect::new(card.x + 12.0, y + 13.0, 26.0, 26.0);
+                let badge = Rect::new(card.x + 12.0, y + 12.0, 26.0, 26.0);
                 c.round(badge.x, badge.y, badge.w, badge.h, 8.0, C_SOFT);
                 c.center(glyph, badge.x, badge.y, badge.w, badge.h, 12.0, true, C_MUTE);
-                let tw = card.w - 12.0 - 26.0 - 12.0 - 56.0;
-                c.left(name, badge.x + badge.w + 10.0, y + 9.0, tw, 18.0, 12.0, true, C_TEXT);
+                c.left(name, tx, y + 10.0, tw, 18.0, 12.0, true, C_TEXT);
+                let mut dy = y + 31.0;
+                let dh = c.wrap_h(desc, 9.5, false, tw).max(13.0);
                 c.text(
                     desc,
-                    badge.x + badge.w + 10.0,
-                    y + 28.0,
+                    tx,
+                    dy,
                     tw,
-                    16.0,
+                    dh,
                     9.5,
                     false,
                     C_MUTE,
                     AL_LEFT,
-                    VA_MID,
-                    false,
+                    VA_TOP,
                     true,
+                    false,
                 );
-                // 验证码 / 通知 / 图片还没接入，开关摆灰的、拨不动
-                let supported = i == 0 || i == 3;
-                let on = supported && ((i == 0 && clip_on) || (i == 3 && brower_on));
-                let r = Rect::new(card.x + card.w - 12.0 - 40.0, y + 15.0, 40.0, 22.0);
+                dy += dh;
+                if !desc2.is_empty() {
+                    let d2 = c.wrap_h(desc2, 9.5, false, tw).max(13.0);
+                    c.text(
+                        desc2,
+                        tx,
+                        dy,
+                        tw,
+                        d2,
+                        9.5,
+                        false,
+                        C_MUTE,
+                        AL_LEFT,
+                        VA_TOP,
+                        true,
+                        false,
+                    );
+                    dy += d2;
+                }
+                if *link {
+                    // 官方原话下面那条蓝字，点了直接开 Windows 的通知设置
+                    let lr = Rect::new(tx, dy, 68.0, 17.0);
+                    hits.noti_set = lr;
+                    c.left(
+                        "前往系统设置",
+                        lr.x,
+                        lr.y,
+                        lr.w,
+                        lr.h,
+                        9.5,
+                        false,
+                        if hover == H_NOTI_SET { C_ACCENT_DOWN } else { C_ACCENT },
+                    );
+                }
+                let r = Rect::new(card.x + card.w - 12.0 - 40.0, y + 14.0, 40.0, 22.0);
                 hits.sw[i] = r;
-                sw_pill(c, r, on, supported && conn);
+                sw_pill(c, r, ons[i], conn);
+                y += hs[i];
             }
         }
     } else {
@@ -931,11 +1002,18 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     c.fill(hl.x + 14.0, y, hl.w - 28.0, 1.0, C_SOFT);
                 }
                 c.left(&h.t, hl.x + 16.0, y, 40.0, hh, 10.0, false, C_MUTE);
-                let kind = if h.kind == 1 { "链接" } else { "剪贴板" };
+                let kind = match h.kind {
+                    1 => "链接",
+                    2 => "验证码",
+                    3 => "通知",
+                    4 => "图片",
+                    _ => "剪贴板",
+                };
                 c.left(kind, hl.x + 58.0, y, 44.0, hh, 10.0, false, C_DIM);
                 let dir = if h.dir == 1 { "电脑→手机" } else { "手机→电脑" };
                 c.left(dir, hl.x + 102.0, y, 66.0, hh, 10.0, false, C_MUTE);
-                let can_open = h.kind == 1 && !h.url.is_empty();
+                // 链接点开就是网页，图片点开是本地文件，其余类型没有可打开的东西
+                let can_open = !h.url.is_empty() && (h.kind == 1 || h.kind == 4);
                 let tw = if can_open {
                     hl.w - 172.0 - 92.0
                 } else {
@@ -2261,8 +2339,7 @@ unsafe fn resize_main_window(hwnd: HWND, dpi: u32) {
 
 // ---------------- 「来自手机链接」通知小窗 ----------------
 
-const TW: f32 = 380.0;
-const TH: f32 = 84.0;
+const TW: f32 = 400.0;
 
 const LT_CLOSE: u8 = 1;
 const LT_OPEN: u8 = 2;
@@ -2273,16 +2350,28 @@ struct TLayout {
     open: Rect,
 }
 
-fn t_layout() -> TLayout {
+fn t_layout(th: f32, has_btn: bool) -> TLayout {
     TLayout {
         close: Rect::new(TW - 40.0, 4.0, 30.0, 28.0),
-        open: Rect::new(TW - 16.0 - 84.0, (TH - 32.0) / 2.0, 84.0, 32.0),
+        open: if has_btn {
+            Rect::new(TW - 16.0 - 84.0, (th - 32.0) / 2.0, 84.0, 32.0)
+        } else {
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        },
     }
 }
 
-struct LinkToast {
+/// 手机推过来一条东西时弹的小窗。链接 / 验证码 / 通知 / 图片共用这一套，
+/// 差别只在标题、正文和右边那个按钮（打开还是复制）
+struct RelayToast {
     app: *mut App,
-    url: String,
+    /// 0 链接 / 2 验证码 / 3 通知 / 4 图片
+    kind: u8,
+    title: String,
+    body: String,
+    /// 网址 / 验证码 / 图片路径
+    payload: String,
+    th: f32,
     dpi: u32,
     canvas: Option<Canvas>,
     hover: u8,
@@ -2290,10 +2379,11 @@ struct LinkToast {
     secs: u32,
 }
 
-fn toast_draw(t: &mut LinkToast, c: &mut Canvas) {
-    let l = t_layout();
-    c.fill(0.0, 0.0, TW, TH, C_WHITE);
-    c.left("来自手机链接", 18.0, 12.0, TW - 120.0, 18.0, 10.5, false, C_MUTE);
+fn toast_draw(t: &mut RelayToast, c: &mut Canvas) {
+    let has_btn = t.kind != 3;
+    let l = t_layout(t.th, has_btn);
+    c.fill(0.0, 0.0, TW, t.th, C_WHITE);
+    c.left(&t.title, 18.0, 12.0, TW - 140.0, 18.0, 10.5, false, C_MUTE);
 
     if t.hover == LT_CLOSE {
         c.round(l.close.x, l.close.y, l.close.w, l.close.h, 6.0, C_HOVER);
@@ -2304,28 +2394,31 @@ fn toast_draw(t: &mut LinkToast, c: &mut Canvas) {
     c.line(xc - 4.5, yc - 4.5, xc + 4.5, yc + 4.5, col, 1.3);
     c.line(xc + 4.5, yc - 4.5, xc - 4.5, yc + 4.5, col, 1.3);
 
-    // 链接太长就省略，完整地址在任务接力的历史里能点开
+    let right = if has_btn { 92.0 } else { 0.0 };
     c.text(
-        &t.url,
+        &t.body,
         18.0,
         34.0,
-        TW - 18.0 - 18.0 - 92.0,
-        22.0,
+        TW - 18.0 - 18.0 - right,
+        t.th - 34.0 - 14.0,
         11.5,
-        true,
+        t.kind != 3,
         C_TEXT,
         AL_LEFT,
-        VA_MID,
-        false,
+        VA_TOP,
+        true,
         true,
     );
-    btn_primary(c, l.open, "打开", true, t.hover == LT_OPEN);
+    if has_btn {
+        let label = if t.kind == 2 { "复制" } else { "打开" };
+        btn_primary(c, l.open, label, true, t.hover == LT_OPEN);
+    }
 }
 
 unsafe fn toast_paint(hwnd: HWND) {
     let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
     let _hdc = BeginPaint(hwnd, &mut ps);
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LinkToast;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RelayToast;
     if !ptr.is_null() {
         let t = &mut *ptr;
         let (pw, ph) = client_px(hwnd);
@@ -2347,10 +2440,10 @@ unsafe fn toast_paint(hwnd: HWND) {
 }
 
 /// 右下角贴着工作区放，不挡任务栏
-unsafe fn place_toast(hwnd: HWND, dpi: u32) {
+unsafe fn place_toast(hwnd: HWND, dpi: u32, th: f32) {
     let scale = dpi as f32 / 96.0;
     let w = (TW * scale).round() as i32;
-    let h = (TH * scale).round() as i32;
+    let h = (th * scale).round() as i32;
     let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut core::ffi::c_void, 0);
     let m = (24.0 * scale).round() as i32;
@@ -2370,12 +2463,12 @@ unsafe fn place_toast(hwnd: HWND, dpi: u32) {
 }
 
 unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LinkToast;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RelayToast;
     match msg {
         WM_CREATE => {
             let cs = &*(lp as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            let t = &mut *(cs.lpCreateParams as *mut LinkToast);
+            let t = &mut *(cs.lpCreateParams as *mut RelayToast);
             let dpi = GetDpiForWindow(hwnd);
             t.dpi = if dpi == 0 { 96 } else { dpi };
             SetTimer(hwnd, 1, 1000, None);
@@ -2392,7 +2485,7 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let scale = t.dpi as f32 / 96.0;
                 let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
                 let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
-                let l = t_layout();
+                let l = t_layout(t.th, t.kind != 3);
                 let hv = if l.close.has(x, y) {
                     LT_CLOSE
                 } else if l.open.has(x, y) {
@@ -2415,21 +2508,25 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let scale = t.dpi as f32 / 96.0;
             let x = (lp & 0xffff) as i16 as i32 as f32 / scale;
             let y = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
-            let l = t_layout();
+            let l = t_layout(t.th, t.kind != 3);
             if l.close.has(x, y) {
                 DestroyWindow(hwnd);
             } else if l.open.has(x, y) {
-                let url = t.url.clone();
+                let kind = t.kind;
+                let payload = t.payload.clone();
                 let app = t.app;
-                let ok = engine::open_link(&url);
+                let (ok, done) = match kind {
+                    2 => (
+                        engine::copy_text(&payload),
+                        "验证码已复制到剪贴板".to_string(),
+                    ),
+                    4 => (engine::open_file(&payload), format!("已打开 {}", payload)),
+                    _ => (engine::open_link(&payload), "已打开手机发来的链接".to_string()),
+                };
                 if !app.is_null() {
                     set_tip(
                         &*app,
-                        if ok {
-                            "已打开手机发来的链接".to_string()
-                        } else {
-                            "这条链接没能打开".to_string()
-                        },
+                        if ok { done } else { "这一步没能完成".to_string() },
                     );
                     InvalidateRect((*app).hwnd, std::ptr::null(), 0);
                 }
@@ -2479,19 +2576,33 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
-unsafe fn show_link_toast(app_ptr: *mut App, url: String) {
+/// 小窗高度：链接和验证码一行正文就够，通知和图片正文可能两三行
+fn toast_h(kind: u8) -> f32 {
+    match kind {
+        3 => 104.0,
+        4 => 100.0,
+        _ => 84.0,
+    }
+}
+
+unsafe fn show_relay_toast(app_ptr: *mut App, r: engine::Relay) {
     if app_ptr.is_null() {
         return;
     }
     let app = &*app_ptr;
-    // 已经有一条在显示：换成新的链接，重新计时，不叠窗
+    // 已经有一条在显示：换成新的这条，重新计时，不叠窗
     let cur = *app.link_toast.lock().unwrap();
+    let th = toast_h(r.kind);
     if !cur.is_null() && IsWindow(cur) != 0 {
-        let p = GetWindowLongPtrW(cur, GWLP_USERDATA) as *mut LinkToast;
+        let p = GetWindowLongPtrW(cur, GWLP_USERDATA) as *mut RelayToast;
         if !p.is_null() {
-            (*p).url = url;
+            (*p).kind = r.kind;
+            (*p).title = r.title;
+            (*p).body = r.body;
+            (*p).payload = r.payload;
+            (*p).th = th;
             (*p).secs = 0;
-            place_toast(cur, (*p).dpi);
+            place_toast(cur, (*p).dpi, th);
             InvalidateRect(cur, std::ptr::null(), 0);
             ShowWindow(cur, SW_SHOWNOACTIVATE);
             return;
@@ -2513,9 +2624,14 @@ unsafe fn show_link_toast(app_ptr: *mut App, url: String) {
 
     let dpi = GetDpiForWindow(app.hwnd);
     let dpi = if dpi == 0 { 96 } else { dpi };
-    let boxed = Box::new(LinkToast {
+    let title_w: Vec<u16> = format!("{}\0", r.title).encode_utf16().collect();
+    let boxed = Box::new(RelayToast {
         app: app_ptr,
-        url,
+        kind: r.kind,
+        title: r.title,
+        body: r.body,
+        payload: r.payload,
+        th,
         dpi,
         canvas: None,
         hover: 0,
@@ -2527,12 +2643,12 @@ unsafe fn show_link_toast(app_ptr: *mut App, url: String) {
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         cls.as_ptr(),
-        wide("来自手机链接").as_ptr(),
+        title_w.as_ptr(),
         WS_POPUP,
         0,
         0,
         (TW * scale).round() as i32,
-        (TH * scale).round() as i32,
+        (th * scale).round() as i32,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         hinst,
@@ -2543,7 +2659,7 @@ unsafe fn show_link_toast(app_ptr: *mut App, url: String) {
         return;
     }
     *app.link_toast.lock().unwrap() = hwnd;
-    place_toast(hwnd, dpi);
+    place_toast(hwnd, dpi, th);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     UpdateWindow(hwnd);
 }
@@ -2682,10 +2798,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                // 手机推来链接：像官方一样弹一条通知，由用户自己决定点不点打开
+                // 手机推来一条东西：链接 / 验证码 / 通知 / 图片都走这条，弹小窗由用户决定
                 let popup = app.sh.popup.lock().unwrap().take();
-                if let Some(url) = popup {
-                    show_link_toast(app_ptr, url);
+                if let Some(r) = popup {
+                    show_relay_toast(app_ptr, r);
                 }
                 // 鼠标离开时收不到消息，定时重新算一次悬停
                 let mut p = POINT { x: 0, y: 0 };
@@ -2819,30 +2935,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 H_SW0 | H_SW1 | H_SW2 | H_SW3 | H_SW4 => {
                     let idx = hits_id - H_SW0;
                     let connected = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
-                    if idx == 0 || idx == 3 {
-                        if !connected {
-                            set_tip(app, "先连上手机再拨开关".into());
-                        } else {
-                            let mut clip = app.sh.on_clip.load(Ordering::Relaxed);
-                            let mut brower = app.sh.on_brower.load(Ordering::Relaxed);
-                            if idx == 0 {
-                                clip = !clip;
-                            } else {
-                                brower = !brower;
-                            }
-                            app.sh.set_relay(clip, brower);
-                            let (name, on) = if idx == 0 {
-                                ("剪贴板接力", clip)
-                            } else {
-                                ("浏览器链接接力", brower)
-                            };
-                            set_tip(
-                                app,
-                                format!("{name}{}", if on { "已打开" } else { "已关闭" }),
-                            );
-                        }
+                    if !connected {
+                        set_tip(app, "先连上手机再拨开关".into());
                     } else {
-                        set_tip(app, "这项还没接入".into());
+                        let mut st = [
+                            app.sh.on_clip.load(Ordering::Relaxed),
+                            app.sh.on_code.load(Ordering::Relaxed),
+                            app.sh.on_notify.load(Ordering::Relaxed),
+                            app.sh.on_brower.load(Ordering::Relaxed),
+                            app.sh.on_pic.load(Ordering::Relaxed),
+                        ];
+                        st[idx as usize] = !st[idx as usize];
+                        app.sh.set_relay(st[0], st[3], st[1], st[2], st[4]);
+                        let name = [
+                            "剪贴板接力",
+                            "验证码接力",
+                            "通知接力",
+                            "浏览器链接接力",
+                            "图片接力",
+                        ][idx as usize];
+                        set_tip(
+                            app,
+                            format!("{name}{}", if st[idx as usize] { "已打开" } else { "已关闭" }),
+                        );
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_NOTI_SET => {
+                    // 官方那个「前往系统设置」：直接开 Windows 的通知设置页
+                    if engine::open_file("ms-settings:notifications") {
+                        set_tip(app, "已打开系统通知设置".into());
+                    } else {
+                        set_tip(app, "没能打开系统设置".into());
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
