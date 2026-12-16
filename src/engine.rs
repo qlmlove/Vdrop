@@ -1520,8 +1520,9 @@ pub fn spawn(sh: Arc<Shared>) {
                         q.push(pc_config(&sh));
                         q.push(shadow_like(&sh, &ip));
                         q.push(shadow_ready());
-                        // 官方在接力通道起来后会补这条，手机侧靠它判断「这台电脑能接接力内容」
-                        q.push("RELAY_CONNECT_STATUS:1".to_string());
+                        // 我们没有官方的 vivorelay（8904 那条接力通道），所以这里如实说 0：
+                        // 报 1 的话手机以为接力通道已连上，剪贴板就不走 ws 了，两边都收不到
+                        q.push("RELAY_CONNECT_STATUS:0".to_string());
                     }
                     sh.relay_brower.store(false, Ordering::Relaxed);
                     sh.relay_clip.store(false, Ordering::Relaxed);
