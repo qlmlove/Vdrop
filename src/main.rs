@@ -93,6 +93,7 @@ const H_SUB0: u8 = 25; // 25..26 设置页二级导航：常规 / 设备互联
 const H_SUB1: u8 = 26;
 const H_NOTI_SET: u8 = 27; // 设备互联里通知那一行的「前往系统设置」
 const H_OPENH0: u8 = 40; // 40..49 接力历史每一行的「打开」，按可视行数算
+const H_COPYH0: u8 = 60; // 60..69 接力历史每一行的「复制」
 
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -134,6 +135,8 @@ struct Hits {
     sub: [Rect; 2],
     /// 接力历史每行的「打开」按钮（按可视行数来）
     open_hist: [Rect; 10],
+    /// 接力历史每行的「复制」按钮（文字类才有）
+    copy_hist: [Rect; 10],
     /// 接力历史右上角「清空」
     clear_hist: Rect,
 }
@@ -192,6 +195,11 @@ impl Hits {
         for (i, r) in self.open_hist.iter().enumerate() {
             if r.has(x, y) {
                 return H_OPENH0 + i as u8;
+            }
+        }
+        for (i, r) in self.copy_hist.iter().enumerate() {
+            if r.has(x, y) {
+                return H_COPYH0 + i as u8;
             }
         }
         for (i, r) in self.chg.iter().enumerate() {
@@ -1013,13 +1021,33 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 c.left(kind, hl.x + 58.0, y, 44.0, hh, 10.0, false, C_DIM);
                 let dir = if h.dir == 1 { "电脑→手机" } else { "手机→电脑" };
                 c.left(dir, hl.x + 102.0, y, 66.0, hh, 10.0, false, C_MUTE);
-                // 链接点开就是网页，图片点开是本地文件，其余类型没有可打开的东西
-                let can_open = !h.url.is_empty() && (h.kind == 1 || h.kind == 4);
-                let tw = if can_open {
-                    hl.w - 172.0 - 92.0
-                } else {
-                    hl.w - 172.0 - 16.0
+                // 文字类都能复制，链接类（或内容本身是链接）还能打开；
+                // 图片是本地缓存文件，只给「打开」
+                let can_copy = h.kind != 4 && !h.full.is_empty();
+                let open_target: Option<String> = match h.kind {
+                    4 => (!h.url.is_empty()).then(|| h.url.clone()),
+                    2 => None,
+                    1 => {
+                        if h.url.is_empty() {
+                            engine::pick_link(&h.full)
+                        } else {
+                            Some(h.url.clone())
+                        }
+                    }
+                    _ => engine::pick_link(&h.full),
                 };
+                let can_open = open_target.is_some();
+                let bw = 52.0;
+                let copy_r = Rect::new(hl.x + hl.w - 12.0 - bw, y + 7.0, bw, 24.0);
+                let open_r = Rect::new(copy_r.x - 8.0 - bw, y + 7.0, bw, 24.0);
+                let text_right = if can_open {
+                    open_r.x - 10.0
+                } else if can_copy {
+                    copy_r.x - 10.0
+                } else {
+                    hl.x + hl.w - 16.0
+                };
+                let tw = (text_right - (hl.x + 172.0)).max(40.0);
                 c.text(
                     &h.text,
                     hl.x + 172.0,
@@ -1035,8 +1063,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     true,
                 );
                 if can_open {
-                    hits.open_hist[i] = Rect::new(hl.x + hl.w - 80.0, y + 7.0, 64.0, 24.0);
-                    btn_ghost(c, hits.open_hist[i], "打开", hover == H_OPENH0 + i as u8, false);
+                    hits.open_hist[i] = open_r;
+                    btn_ghost(c, open_r, "打开", hover == H_OPENH0 + i as u8, false);
+                }
+                if can_copy {
+                    hits.copy_hist[i] = copy_r;
+                    btn_ghost(c, copy_r, "复制", hover == H_COPYH0 + i as u8, false);
                 }
             }
             // 记录比可视区多时，右侧给一条细滚动条，让人知道还能往下翻
@@ -3173,24 +3205,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 id if id >= H_OPENH0 && id < H_OPENH0 + 10 => {
                     // 列表可能翻过页，行号要加上翻了多少
                     let idx = (id - H_OPENH0) as usize + *app.hist_off.lock().unwrap();
-                    let (url, kind) = app
+                    let (url, full, kind) = app
                         .sh
                         .hist
                         .lock()
                         .ok()
-                        .and_then(|h| h.get(idx).map(|x| (x.url.clone(), x.kind)))
+                        .and_then(|h| {
+                            h.get(idx)
+                                .map(|x| (x.url.clone(), x.full.clone(), x.kind))
+                        })
                         .unwrap_or_default();
-                    if !url.is_empty() {
-                        // 链接开网址，图片开缓存里的那个文件
+                    // 链接类用存下来的地址；剪贴板/通知这类从正文里挑一条链接
+                    let target = if !url.is_empty() && kind != 0 && kind != 3 {
+                        url
+                    } else {
+                        engine::pick_link(&full).unwrap_or_else(|| url.clone())
+                    };
+                    if !target.is_empty() {
                         let ok = if kind == 4 {
-                            engine::open_file(&url)
+                            engine::open_file(&target)
                         } else {
-                            engine::open_link(&url)
+                            engine::open_link(&target)
                         };
                         set_tip(
                             app,
                             if ok {
-                                format!("已打开：{url}")
+                                format!("已打开：{target}")
                             } else if kind == 4 {
                                 "这张图的缓存已经清掉了".to_string()
                             } else {
@@ -3199,6 +3239,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         );
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
+                }
+                id if id >= H_COPYH0 && id < H_COPYH0 + 10 => {
+                    let idx = (id - H_COPYH0) as usize + *app.hist_off.lock().unwrap();
+                    let (full, text) = app
+                        .sh
+                        .hist
+                        .lock()
+                        .ok()
+                        .and_then(|h| h.get(idx).map(|x| (x.full.clone(), x.text.clone())))
+                        .unwrap_or_default();
+                    // 老记录没有全量内容，退回摘要
+                    let body = if full.is_empty() { text } else { full };
+                    let ok = !body.is_empty() && engine::copy_text(&(*app).sh, &body);
+                    set_tip(
+                        app,
+                        if ok {
+                            "已复制这一条".into()
+                        } else {
+                            "没能复制，剪贴板可能被别的程序占着".into()
+                        },
+                    );
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_CLEARH => {
                     engine::clear_hist(&app.sh);

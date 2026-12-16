@@ -30,8 +30,11 @@ pub struct Hist {
     pub kind: u8,
     /// 0 手机→电脑 / 1 电脑→手机
     pub dir: u8,
-    /// 界面上显示的摘要
+    /// 界面上显示的摘要（截断过，只用来显示）
     pub text: String,
+    /// 完整内容：点「复制」放剪贴板、点「打开」都用它，不截断。
+    /// 图片这一类存的是缓存文件路径
+    pub full: String,
     /// 链接类才有，点「打开」用
     pub url: String,
 }
@@ -972,7 +975,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 }
                                 let brief: String = t.chars().take(80).collect();
                                 *sh.last_clip.lock().unwrap() = brief.clone();
-                                push_hist(sh, 0, 0, brief, String::new());
+                                push_hist(sh, 0, 0, brief, t.clone(), String::new());
                                 sh.relay_clip.store(true, Ordering::Relaxed);
                                 *sh.notice.lock().unwrap() =
                                     Some(("手机复制的内容已放进剪贴板".into(), 1));
@@ -991,7 +994,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                             if !url.is_empty() {
                                 log(&format!("[relay] 收到链接，等用户确认：{}", url));
                                 *sh.last_link.lock().unwrap() = url.clone();
-                                push_hist(sh, 1, 0, url.chars().take(60).collect(), url.clone());
+                                push_hist(sh, 1, 0, url.chars().take(60).collect(), url.clone(), url.clone());
                                 *sh.popup.lock().unwrap() = Some(Relay {
                                     kind: 0,
                                     title: "来自手机链接".into(),
@@ -1031,7 +1034,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                     } else {
                                         format!("{sign} {code}")
                                     };
-                                    push_hist(sh, 2, 0, brief.clone(), code.clone());
+                                    push_hist(sh, 2, 0, brief.clone(), code.clone(), code.clone());
                                     *sh.popup.lock().unwrap() = Some(Relay {
                                         kind: 2,
                                         title: "来自手机验证码".into(),
@@ -1078,7 +1081,13 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                         )
                                     };
                                     log(&format!("[relay] 通知 {app_name} / {brief}"));
-                                    push_hist(sh, 3, 0, brief.clone(), String::new());
+                                    // 复制这一条时给完整信息，显示仍然是短摘要
+                                    let full = match (title.is_empty(), content.is_empty()) {
+                                        (true, _) => content.clone(),
+                                        (false, true) => title.clone(),
+                                        _ => format!("{title}：{content}"),
+                                    };
+                                    push_hist(sh, 3, 0, brief.clone(), full, String::new());
                                     *sh.popup.lock().unwrap() = Some(Relay {
                                         kind: 3,
                                         title: if app_name.is_empty() {
@@ -1136,7 +1145,7 @@ fn hhmm() -> String {
 }
 
 /// 记一条接力历史（最新在最前）。全部记录都留着，并且落盘，重开还能看到
-fn push_hist(sh: &Arc<Shared>, kind: u8, dir: u8, text: String, url: String) {
+fn push_hist(sh: &Arc<Shared>, kind: u8, dir: u8, text: String, full: String, url: String) {
     let mut h = sh.hist.lock().unwrap();
     h.insert(
         0,
@@ -1145,6 +1154,7 @@ fn push_hist(sh: &Arc<Shared>, kind: u8, dir: u8, text: String, url: String) {
             kind,
             dir,
             text,
+            full,
             url,
         },
     );
@@ -1225,7 +1235,7 @@ fn spawn_pic(sh: Arc<Shared>, path: String) {
                 let staged = target.display().to_string();
                 let brief = format!("{}（{}）", name, human_size(data.len() as u64));
                 log(&format!("[relay] 收到图片，已缓存 {staged}"));
-                push_hist(&sh, 4, 0, brief.clone(), staged.clone());
+                push_hist(&sh, 4, 0, brief.clone(), staged.clone(), staged.clone());
                 *sh.popup.lock().unwrap() = Some(Relay {
                     kind: 4,
                     title: "来自手机图片".into(),
@@ -1418,7 +1428,8 @@ fn save_hist(h: &[Hist]) {
         .iter()
         .map(|x| {
             serde_json::json!({
-                "t": x.t, "kind": x.kind, "dir": x.dir, "text": x.text, "url": x.url
+                "t": x.t, "kind": x.kind, "dir": x.dir, "text": x.text,
+                "full": x.full, "url": x.url
             })
         })
         .collect();
@@ -1443,11 +1454,18 @@ fn load_hist() -> Vec<Hist> {
     let mut out = Vec::new();
     if let Some(arr) = v.as_array() {
         for e in arr {
+            let text = e.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            // 老记录没有 full 字段，退回摘要，至少复制按钮还能用
+            let full = match e.get("full").and_then(|x| x.as_str()) {
+                Some(f) if !f.is_empty() => f.to_string(),
+                _ => text.clone(),
+            };
             out.push(Hist {
                 t: e.get("t").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 kind: e.get("kind").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
                 dir: e.get("dir").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
-                text: e.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                text,
+                full,
                 url: e.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             });
         }
@@ -1619,7 +1637,7 @@ pub fn spawn_clip_watch(sh: Arc<Shared>) {
                     send_clipboard(&sh, &t);
                     let brief: String = t.chars().take(80).collect();
                     *sh.last_clip.lock().unwrap() = brief.clone();
-                    push_hist(&sh, 0, 1, brief, String::new());
+                    push_hist(&sh, 0, 1, brief, t.clone(), String::new());
                 }
             }
             std::thread::sleep(Duration::from_millis(700));
@@ -1627,11 +1645,43 @@ pub fn spawn_clip_watch(sh: Arc<Shared>) {
     });
 }
 
-/// 只放行 http / https，别让手机那边推个本地协议就把本机点开了
-fn open_url(url: &str) -> bool {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        log(&format!("[relay] 拒绝打开非网页链接: {url}"));
+/// 形如 `协议://...` 就算链接：http、https、ftp、file 这类都认，
+/// 只是要求 scheme 以字母开头（淘宝口令那种 `3$xx$://` 不算）
+pub fn looks_like_link(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && !s.chars().any(|c| c.is_whitespace()) && has_uri_scheme(s)
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, rest)) = s.trim().split_once("://") else {
         return false;
+    };
+    if rest.is_empty() || scheme.len() < 2 || scheme.len() > 32 {
+        return false;
+    }
+    let mut cs = scheme.chars();
+    let head = cs.next().unwrap_or(' ');
+    head.is_ascii_alphabetic() && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// 从一段文字里挑出能打开的链接：整段就是链接，或者里面夹着一条
+pub fn pick_link(s: &str) -> Option<String> {
+    if looks_like_link(s) {
+        return Some(s.trim().to_string());
+    }
+    s.split_whitespace()
+        .find(|w| looks_like_link(w))
+        .map(|w| w.to_string())
+}
+
+/// 打开链接：按 `协议://` 一律交给系统，官方也支持各种协议的跳转
+fn open_url(url: &str) -> bool {
+    if !has_uri_scheme(url) {
+        log(&format!("[relay] 这串不是链接，没打开: {url}"));
+        return false;
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        log(&format!("[relay] 非网页协议，直接交给系统打开: {url}"));
     }
     let op: Vec<u16> = "open\0".encode_utf16().collect();
     let file: Vec<u16> = format!("{url}\0").encode_utf16().collect();
@@ -2663,7 +2713,7 @@ fn handle_share_text(sh: &Arc<Shared>, text: &str) -> bool {
         log(&format!("[relay] 分享的文字已进剪贴板，{} 字", text.chars().count()));
         let brief: String = text.chars().take(80).collect();
         *sh.last_clip.lock().unwrap() = brief.clone();
-        push_hist(sh, 0, 0, brief, String::new());
+        push_hist(sh, 0, 0, brief, text.to_string(), String::new());
         sh.relay_clip.store(true, Ordering::Relaxed);
         *sh.notice.lock().unwrap() = Some(("手机分享的文字已放进电脑剪贴板".into(), 1));
         return true;
