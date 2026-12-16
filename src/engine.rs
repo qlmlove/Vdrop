@@ -21,6 +21,19 @@ pub struct Qr {
     pub cells: Vec<bool>,
 }
 
+/// 一条接力记录，给任务接力页下面那块「最近接力」用
+#[derive(Clone)]
+pub struct Hist {
+    /// HH:MM
+    pub t: String,
+    /// 0 剪贴板 / 1 浏览器链接
+    pub kind: u8,
+    /// 界面上显示的摘要
+    pub text: String,
+    /// 链接类才有，点「打开」用
+    pub url: String,
+}
+
 #[derive(Default)]
 pub struct State {
     /// 0 未连接  1 等待扫码  2 已连接  3 出错
@@ -65,6 +78,10 @@ pub struct Shared {
     pub feat_clip: AtomicBool,
     /// 手机回报的：浏览器链接接力这台电脑是开着的
     pub feat_brower: AtomicBool,
+    /// 任务接力最近几条记录，新记录插在最前面
+    pub hist: Mutex<Vec<Hist>>,
+    /// 收到 browser: 帧后等着弹窗的链接，界面每圈取走一条
+    pub popup: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -101,6 +118,8 @@ impl Shared {
             last_clip: Mutex::new(String::new()),
             feat_clip: AtomicBool::new(false),
             feat_brower: AtomicBool::new(false),
+            hist: Mutex::new(Vec::new()),
+            popup: Mutex::new(None),
         })
     }
 
@@ -891,13 +910,16 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                             if !t.is_empty() {
                                 log(&format!("[relay] 手机剪贴板 {} 字", t.chars().count()));
                                 set_clipboard(&t);
-                                *sh.last_clip.lock().unwrap() = t.chars().take(80).collect();
+                                let brief: String = t.chars().take(80).collect();
+                                *sh.last_clip.lock().unwrap() = brief.clone();
+                                push_hist(sh, 0, brief, String::new());
                                 sh.relay_clip.store(true, Ordering::Relaxed);
                                 *sh.notice.lock().unwrap() =
                                     Some(("手机复制的内容已放进剪贴板".into(), 1));
                             }
                         }
-                        // 浏览器链接接力：手机那边把链接推过来，电脑这边直接打开
+                        // 浏览器链接接力：手机那边从别的 App 点开链接才会推过来。
+                        // 这里不自己开浏览器，先弹一条通知，由用户决定点不点「打开」
                         if let Some(rest) = text.strip_prefix("browser:") {
                             let url = serde_json::from_str::<serde_json::Value>(rest.trim())
                                 .ok()
@@ -906,16 +928,10 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 })
                                 .unwrap_or_default();
                             if !url.is_empty() {
-                                log(&format!("[relay] 收到链接 {}", url));
+                                log(&format!("[relay] 收到链接，等用户确认：{}", url));
                                 *sh.last_link.lock().unwrap() = url.clone();
-                                let ok = open_url(&url);
-                                let msg = if ok {
-                                    "已打开手机发来的链接"
-                                } else {
-                                    "手机发来链接，这边没能打开"
-                                };
-                                *sh.notice.lock().unwrap() =
-                                    Some((msg.to_string(), if ok { 1 } else { 2 }));
+                                push_hist(sh, 1, url.chars().take(60).collect(), url.clone());
+                                *sh.popup.lock().unwrap() = Some(url);
                             }
                         }
                         if text.contains("state") && text.contains("normal") {
@@ -933,10 +949,35 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
     }
 }
 
+/// 本地时间 HH:MM，接力记录的抬头用
+fn hhmm() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    unsafe {
+        let mut t: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        format!("{:02}:{:02}", t.wHour, t.wMinute)
+    }
+}
+
+/// 记一条接力历史（最新在最前，只留 8 条）
+fn push_hist(sh: &Arc<Shared>, kind: u8, text: String, url: String) {
+    let mut h = sh.hist.lock().unwrap();
+    h.insert(
+        0,
+        Hist {
+            t: hhmm(),
+            kind,
+            text,
+            url,
+        },
+    );
+    h.truncate(8);
+}
+
 /// 告诉手机这台电脑开了哪些接力能力。手机只推已经打开的那几项。
 /// 现在只开浏览器链接（brower 的拼写是官方报文里就这么写的）。
-fn pc_config() -> String {
-    let body = serde_json::json!({
+fn pc_config() -> String {    let body = serde_json::json!({
         "update_place": "all",
         "call": false,
         "notify": false,
@@ -1979,7 +2020,8 @@ fn handle_share_text(sh: &Arc<Shared>, text: &str) -> bool {
     if set_clipboard(text) {
         log(&format!("[relay] 分享的文字已进剪贴板，{} 字", text.chars().count()));
         let brief: String = text.chars().take(80).collect();
-        *sh.last_clip.lock().unwrap() = brief;
+        *sh.last_clip.lock().unwrap() = brief.clone();
+        push_hist(sh, 0, brief, String::new());
         sh.relay_clip.store(true, Ordering::Relaxed);
         *sh.notice.lock().unwrap() = Some(("手机分享的文字已放进电脑剪贴板".into(), 1));
         return true;
