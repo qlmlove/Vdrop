@@ -616,6 +616,18 @@ fn do_pair(sh: &Arc<Shared>) {
             if let Some(d) = data.get("deviceName").and_then(|x| x.as_str()) {
                 *sh.phone_name.lock().unwrap() = d.to_string();
             }
+            // 扫码那条回包有时也带 open_id，能拿到就一起存下
+            for k in ["openId", "open_Id"] {
+                if let Some(oid) = data.get(k).and_then(|x| x.as_str()) {
+                    if !oid.trim().is_empty() {
+                        let mut c = sh.cfg.lock().unwrap();
+                        if c.account_open_id != oid {
+                            c.account_open_id = oid.to_string();
+                            c.save();
+                        }
+                    }
+                }
+            }
             sh.set_state(2, &format!("已连接 {ip}"));
         }
         Err(e) => {
@@ -1144,6 +1156,23 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
     if let Some(acc) = v.get("account").and_then(|a| a.as_str()) {
         if !acc.trim().is_empty() {
             *sh.phone_user.lock().unwrap() = acc.to_string();
+        }
+    }
+    // 真正的账号 open_id 在这条回应的 open_Id 里，之前一直没存，配置文件里躺着的是脱敏手机号
+    if let Some(oid) = v.get("open_Id").and_then(|a| a.as_str()) {
+        if !oid.trim().is_empty() {
+            let changed = {
+                let mut c = sh.cfg.lock().unwrap();
+                let ch = c.account_open_id != oid;
+                if ch {
+                    c.account_open_id = oid.to_string();
+                }
+                ch
+            };
+            if changed {
+                log(&format!("[hs] 记下账号 open_id={oid}"));
+                sh.cfg.lock().unwrap().save();
+            }
         }
     }
     match v.get("bytes").and_then(|b| b.as_array()).and_then(|a| a.first()).and_then(|x| x.as_i64()) {
