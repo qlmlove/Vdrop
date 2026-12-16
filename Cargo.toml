@@ -1,6 +1,6 @@
 [package]
 name = "vdrop"
-version = "0.1.37"
+version = "2026.12.37"
 edition = "2021"
 
 [dependencies]
@@ -13,6 +13,8 @@ version = "0.58"
 features = [
     "Win32_Foundation",
     "Foundation_Numerics",
+    "Data_Xml_Dom",
+    "UI_Notifications",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",

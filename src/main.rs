@@ -2,6 +2,7 @@
 
 mod engine;
 mod gfx;
+mod notify;
 mod tar;
 
 use std::path::{Path, PathBuf};
@@ -2962,17 +2963,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+                // [临时调试] 没手机时验证系统通知通道，验完删除
+                {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static ONCE: AtomicBool = AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::SeqCst) && std::env::var("VDROP_DEBUG_NOTI").is_ok()
+                    {
+                        *app.sh.popup.lock().unwrap() = Some(engine::Relay {
+                            kind: 3,
+                            title: "手机通知 · 测试应用".into(),
+                            body: format!("这条用来验证通知是不是走系统通道 {}", now_hhmmss()),
+                            payload: String::new(),
+                        });
+                    }
+                }
                 // 手机推来一条东西：链接 / 验证码 / 通知 / 图片都走这条，弹小窗由用户决定
                 let popup = app.sh.popup.lock().unwrap().take();
                 if let Some(r) = popup {
-                    // 官方是收到就进剪贴板，不用再点一下；失败也不拦着看图和保存
-                    if r.kind == 4 && !r.payload.is_empty() {
+                    // 通知接力是真正的「通知」，交给系统通知平台，别自己画窗
+                    if r.kind == 3 {
+                        if !notify::enabled() {
+                            // 系统里这一项被关了，系统会直接丢弃，得让用户知道去哪开
+                            set_tip(app, "vdrop 的通知在系统里被关掉了，去「设置 → 通知」打开".into());
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                            engine::log("[noti] 系统里 vdrop 的通知是关的，这条没发");
+                        } else if !notify::toast(&r.title, &r.body) {
+                            set_tip(app, "这条通知没能发出去".into());
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                            engine::log("[noti] 系统通知没发出去");
+                        }
+                    } else if r.kind == 4 && !r.payload.is_empty() {
+                        // 官方是收到就进剪贴板，不用再点一下；失败也不拦着看图和保存
                         if engine::copy_image(&r.payload) {
                             set_tip(app, "已收到手机图片，并复制到剪贴板".to_string());
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                         }
+                        show_relay_toast(app_ptr, r);
+                    } else {
+                        show_relay_toast(app_ptr, r);
                     }
-                    show_relay_toast(app_ptr, r);
                 }
                 // 鼠标离开时收不到消息，定时重新算一次悬停
                 let mut p = POINT { x: 0, y: 0 };
@@ -3298,6 +3327,8 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        // 先把通知应用标识登记上，系统设置里才有 vdrop 这一项
+        notify::ensure_aumid();
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
