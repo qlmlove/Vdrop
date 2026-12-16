@@ -28,6 +28,8 @@ pub struct Hist {
     pub t: String,
     /// 0 剪贴板 / 1 浏览器链接
     pub kind: u8,
+    /// 0 手机→电脑 / 1 电脑→手机
+    pub dir: u8,
     /// 界面上显示的摘要
     pub text: String,
     /// 链接类才有，点「打开」用
@@ -123,7 +125,7 @@ impl Shared {
             last_clip: Mutex::new(String::new()),
             feat_clip: AtomicBool::new(false),
             feat_brower: AtomicBool::new(false),
-            hist: Mutex::new(Vec::new()),
+            hist: Mutex::new(load_hist()),
             popup: Mutex::new(None),
             on_clip: AtomicBool::new(true),
             on_brower: AtomicBool::new(true),
@@ -948,7 +950,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 }
                                 let brief: String = t.chars().take(80).collect();
                                 *sh.last_clip.lock().unwrap() = brief.clone();
-                                push_hist(sh, 0, brief, String::new());
+                                push_hist(sh, 0, 0, brief, String::new());
                                 sh.relay_clip.store(true, Ordering::Relaxed);
                                 *sh.notice.lock().unwrap() =
                                     Some(("手机复制的内容已放进剪贴板".into(), 1));
@@ -967,7 +969,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                             if !url.is_empty() {
                                 log(&format!("[relay] 收到链接，等用户确认：{}", url));
                                 *sh.last_link.lock().unwrap() = url.clone();
-                                push_hist(sh, 1, url.chars().take(60).collect(), url.clone());
+                                push_hist(sh, 1, 0, url.chars().take(60).collect(), url.clone());
                                 *sh.popup.lock().unwrap() = Some(url);
                             }
                         }
@@ -997,19 +999,78 @@ fn hhmm() -> String {
     }
 }
 
-/// 记一条接力历史（最新在最前，只留 8 条）
-fn push_hist(sh: &Arc<Shared>, kind: u8, text: String, url: String) {
+/// 记一条接力历史（最新在最前）。全部记录都留着，并且落盘，重开还能看到
+fn push_hist(sh: &Arc<Shared>, kind: u8, dir: u8, text: String, url: String) {
     let mut h = sh.hist.lock().unwrap();
     h.insert(
         0,
         Hist {
             t: hhmm(),
             kind,
+            dir,
             text,
             url,
         },
     );
-    h.truncate(8);
+    save_hist(&h);
+}
+
+/// 清空接力记录（连盘上那份也一起清）
+pub fn clear_hist(sh: &Shared) {
+    match sh.hist.lock() {
+        Ok(mut h) => {
+            h.clear();
+            save_hist(&h);
+        }
+        Err(_) => {}
+    }
+}
+
+/// 历史落在程序目录下的 relay_history.json，和 config.json 放一起
+fn hist_path() -> std::path::PathBuf {
+    data_dir().join("relay_history.json")
+}
+
+fn save_hist(h: &[Hist]) {
+    let arr: Vec<serde_json::Value> = h
+        .iter()
+        .map(|x| {
+            serde_json::json!({
+                "t": x.t, "kind": x.kind, "dir": x.dir, "text": x.text, "url": x.url
+            })
+        })
+        .collect();
+    let body = serde_json::Value::Array(arr).to_string();
+    let p = hist_path();
+    // 先写临时文件再替换，写到一半断电也不会把历史写坏
+    let tmp = p.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+fn load_hist() -> Vec<Hist> {
+    let s = match std::fs::read_to_string(hist_path()) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let v = match serde_json::from_str::<serde_json::Value>(&s) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v.as_array() {
+        for e in arr {
+            out.push(Hist {
+                t: e.get("t").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                kind: e.get("kind").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+                dir: e.get("dir").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+                text: e.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                url: e.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            });
+        }
+    }
+    out
 }
 
 /// 告诉手机这台电脑开了哪些接力能力。手机只推已经打开的那几项。
@@ -1160,7 +1221,7 @@ pub fn spawn_clip_watch(sh: Arc<Shared>) {
                     send_clipboard(&sh, &t);
                     let brief: String = t.chars().take(80).collect();
                     *sh.last_clip.lock().unwrap() = brief.clone();
-                    push_hist(&sh, 0, brief, String::new());
+                    push_hist(&sh, 0, 1, brief, String::new());
                 }
             }
             std::thread::sleep(Duration::from_millis(700));
@@ -2200,7 +2261,7 @@ fn handle_share_text(sh: &Arc<Shared>, text: &str) -> bool {
         log(&format!("[relay] 分享的文字已进剪贴板，{} 字", text.chars().count()));
         let brief: String = text.chars().take(80).collect();
         *sh.last_clip.lock().unwrap() = brief.clone();
-        push_hist(sh, 0, brief, String::new());
+        push_hist(sh, 0, 0, brief, String::new());
         sh.relay_clip.store(true, Ordering::Relaxed);
         *sh.notice.lock().unwrap() = Some(("手机分享的文字已放进电脑剪贴板".into(), 1));
         return true;

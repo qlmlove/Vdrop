@@ -59,6 +59,13 @@ const C_ERR: u32 = 0xD92D20;
 const C_WARN: u32 = 0xE08A00;
 const C_CLOSE_HOT: u32 = 0xE81123;
 
+/// 任务接力页「最近接力」列表一屏能放几行。
+/// 数字跟 page_relay 的排版对得上：列表 120 起、高 240，标题下留 16+22，行高 38
+fn hist_vis() -> usize {
+    let top = 120.0 + 48.0 * 5.0 + 16.0 + 22.0;
+    (((FOOT_Y - 12.0 - top) / 38.0).floor() as usize).max(1)
+}
+
 // 鼠标悬停目标
 const H_NONE: u8 = 0;
 const H_CLOSE: u8 = 1;
@@ -210,6 +217,8 @@ struct App {
     stamp: Mutex<String>,
     rows: Mutex<Vec<Row>>,
     recv_dir: PathBuf,
+    /// 最近接力翻了多远（0 表示停在最新一条）
+    hist_off: Mutex<usize>,
     last: Mutex<(u8, String, usize, usize, usize, usize)>,
 }
 
@@ -814,16 +823,27 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         let hist = app.sh.hist.lock().map(|h| h.clone()).unwrap_or_default();
         if !hist.is_empty() {
             let hy = list.y + list.h + 16.0;
-            c.left("最近接力", cx, hy, 120.0, 18.0, 10.0, false, C_MUTE);
+            let total = hist.len();
+            let title = if total > 1 {
+                format!("最近接力 · 共 {total} 条")
+            } else {
+                "最近接力".to_string()
+            };
+            c.left(&title, cx, hy, 200.0, 18.0, 10.0, false, C_MUTE);
             hits.clear_hist = Rect::new(cx + cw - 56.0, hy - 3.0, 56.0, 24.0);
             btn_ghost(c, hits.clear_hist, "清空", hover == H_CLEARH, false);
 
             let hh = 38.0;
-            let n = hist.len().min(3) as f32;
-            let hl = Rect::new(cx, hy + 22.0, cw, hh * n);
+            let top = hy + 22.0;
+            // 列表一直铺到状态栏上方，能放几行放几行，多出来的用滚轮翻
+            let vis = (((FOOT_Y - 12.0 - top) / hh).floor() as usize).max(1);
+            let max_off = total.saturating_sub(vis);
+            let off = (*app.hist_off.lock().unwrap()).min(max_off);
+            let n = total.saturating_sub(off).min(vis);
+            let hl = Rect::new(cx, top, cw, hh * n as f32);
             c.round(hl.x, hl.y, hl.w, hl.h, 10.0, C_WHITE);
             c.round_line(hl.x + 0.5, hl.y + 0.5, hl.w - 1.0, hl.h - 1.0, 10.0, C_LINE, 1.0);
-            for (i, h) in hist.iter().take(3).enumerate() {
+            for (i, h) in hist.iter().skip(off).take(n).enumerate() {
                 let y = hl.y + i as f32 * hh;
                 if i > 0 {
                     c.fill(hl.x + 14.0, y, hl.w - 28.0, 1.0, C_SOFT);
@@ -831,12 +851,19 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 c.left(&h.t, hl.x + 16.0, y, 40.0, hh, 10.0, false, C_MUTE);
                 let kind = if h.kind == 1 { "链接" } else { "剪贴板" };
                 c.left(kind, hl.x + 58.0, y, 44.0, hh, 10.0, false, C_DIM);
+                let dir = if h.dir == 1 { "电脑→手机" } else { "手机→电脑" };
+                c.left(dir, hl.x + 102.0, y, 66.0, hh, 10.0, false, C_MUTE);
                 let can_open = h.kind == 1 && !h.url.is_empty();
+                let tw = if can_open {
+                    hl.w - 172.0 - 92.0
+                } else {
+                    hl.w - 172.0 - 16.0
+                };
                 c.text(
                     &h.text,
-                    hl.x + 104.0,
+                    hl.x + 172.0,
                     y,
-                    hl.w - 104.0 - 92.0,
+                    tw,
                     hh,
                     11.0,
                     false,
@@ -850,6 +877,19 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     hits.open_hist[i] = Rect::new(hl.x + hl.w - 80.0, y + 7.0, 64.0, 24.0);
                     btn_ghost(c, hits.open_hist[i], "打开", hover == H_OPENH0 + i as u8, false);
                 }
+            }
+            // 记录比可视区多时，右侧给一条细滚动条，让人知道还能往下翻
+            if total > vis {
+                let rail = Rect::new(hl.x + hl.w - 5.0, hl.y + 8.0, 2.0, hl.h - 16.0);
+                c.round(rail.x, rail.y, rail.w, rail.h, 1.0, C_SOFT);
+                let frac = vis as f32 / total as f32;
+                let kh = (rail.h * frac).max(16.0);
+                let pos = if max_off == 0 {
+                    0.0
+                } else {
+                    (rail.h - kh) * (off as f32 / max_off as f32)
+                };
+                c.round(rail.x, rail.y + pos, rail.w, kh, 1.0, C_MUTE);
             }
         }
     }
@@ -2469,6 +2509,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 stamp: Mutex::new(String::new()),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
+                hist_off: Mutex::new(0),
                 last: Mutex::new((255, String::new(), 0, 0, 0, 0)),
             });
             let leaked = Box::into_raw(app);
@@ -2595,11 +2636,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     || last.4 != page
                     || last.5 != hist_n
                 {
+                    // 来新记录了就跳回最新一条，别让人停在旧位置
+                    if last.5 != hist_n {
+                        *app.hist_off.lock().unwrap() = 0;
+                    }
                     *last = (phase, stamp, qr_n, tip_len, page, hist_n);
                     drop(last);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            if app_ptr.is_null() {
+                return 0;
+            }
+            let app = &*app_ptr;
+            if *app.page.lock().unwrap() != 2 {
+                return 0;
+            }
+            let delta = ((wp >> 16) & 0xffff) as i16 as i32;
+            let step = (delta / 120) as i32;
+            let total = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
+            let max_off = total.saturating_sub(hist_vis()) as i32;
+            let mut off = app.hist_off.lock().unwrap();
+            *off = (*off as i32 - step).clamp(0, max_off) as usize;
+            drop(off);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
         WM_LBUTTONDOWN => {
@@ -2719,9 +2782,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 H_CLEARH => {
-                    if let Ok(mut h) = app.sh.hist.lock() {
-                        h.clear();
-                    }
+                    engine::clear_hist(&app.sh);
+                    *app.hist_off.lock().unwrap() = 0;
                     set_tip(app, "接力记录已清空".into());
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
