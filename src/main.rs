@@ -1136,7 +1136,9 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
                 if *link {
                     // 官方原话下面那条蓝字，点了直接开 Windows 的通知设置
-                    let lr = Rect::new(tx, dy, 68.0, 17.0);
+                    // 宽度按字号缩放：文字是 6 个字，别让它被省略成「前往系统…」
+                    let lw = 78.0 * fsc;
+                    let lr = Rect::new(tx, dy, lw, 17.0 * fsc);
                     hits.noti_set = lr;
                     c.left(
                         "前往系统设置",
