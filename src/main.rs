@@ -1229,11 +1229,11 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     c.fill(hl.x + 14.0, y, hl.w - 28.0, 1.0, C_SOFT);
                 }
                 let has_pic = h.kind == 4 && !h.url.is_empty();
-                // 每一行都是三列：左边元信息（时间 / 类型 / 方向）、中间内容、右侧按钮。
+                // 每一行都是三列：左边元信息（时间 / 类型 / 来源）、中间内容、右侧按钮。
                 // 图片行的缩略图也放在「内容」那一列，跟文字行的文字同一个起点
-                let lane_x = hl.x + 16.0 + 170.0 * fsc;
+                let lane_x = hl.x + 16.0 + 114.0 * fsc;
                 let (meta_x, meta_y, meta_h) = (hl.x + 16.0, y, rh);
-                c.left(&h.t, meta_x, meta_y, 40.0 * fsc, meta_h, 10.0, false, C_MUTE);
+                c.left(&h.t, meta_x, meta_y, 36.0 * fsc, meta_h, 10.0, false, C_MUTE);
                 let kind = match h.kind {
                     1 => "链接",
                     2 => "验证码",
@@ -1241,9 +1241,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     4 => "图片",
                     _ => "剪贴板",
                 };
-                c.left(kind, meta_x + 42.0 * fsc, meta_y, 44.0 * fsc, meta_h, 10.0, false, C_DIM);
-                let dir = if h.dir == 1 { "电脑→手机" } else { "手机→电脑" };
-                c.left(dir, meta_x + 86.0 * fsc, meta_y, 66.0 * fsc, meta_h, 10.0, false, C_MUTE);
+                c.left(kind, meta_x + 38.0 * fsc, meta_y, 42.0 * fsc, meta_h, 10.0, false, C_DIM);
+                // 只写来源（内容从哪台设备过来的），比「手机→电脑」省一半宽度
+                let from = if h.dir == 1 { "电脑" } else { "手机" };
+                c.left(from, meta_x + 82.0 * fsc, meta_y, 26.0 * fsc, meta_h, 10.0, false, C_MUTE);
                 // 文字类都能复制，链接类（或内容本身是链接）还能打开；
                 // 图片是本地缓存文件，只给「打开」
                 let can_copy = h.kind != 4 && !h.full.is_empty();
