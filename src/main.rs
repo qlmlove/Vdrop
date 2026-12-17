@@ -1391,12 +1391,17 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         }
     }
 
-    // 状态栏：只有一个槽，画的就是现在槽里那句话
+    // 状态栏：槽里有话就画那句话；槽空着的时候，连接中就把「正在连接 X…」显示出来。
+    // 这样它既不占着槽把别的消息挡住，也一直看得见
     c.fill(side_w, foot_y, vw - side_w, 1.0, C_LINE);
-    let (text, kind) = {
+    let (mut text, mut kind) = {
         let g = app.bar.lock().unwrap();
         (g.0.clone(), g.1)
     };
+    if text.is_empty() && phase == 1 && !msg.is_empty() {
+        text = msg;
+        kind = 3;
+    }
     if !text.is_empty() {
         let col = match kind {
             1 => C_OK,
