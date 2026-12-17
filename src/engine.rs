@@ -1916,9 +1916,8 @@ fn detach_idle(sh: &Arc<Shared>, msg: &str) {
     sh.relay_brower.store(false, Ordering::Relaxed);
     sh.feat_clip.store(false, Ordering::Relaxed);
     sh.feat_brower.store(false, Ordering::Relaxed);
-    sh.set_state(1, msg);
-    // 断开也是连接状态的一种，同样更新状态栏（中性灰）
-    *sh.notice.lock().unwrap() = Some((msg.to_string(), 0));
+    // 断开只是连接状态，左侧设备卡会回到「扫码后连接」，状态栏不重复说
+    sh.set_state(0, msg);
 }
 
 pub fn spawn(sh: Arc<Shared>) {
@@ -1986,7 +1985,10 @@ pub fn spawn(sh: Arc<Shared>) {
                         }
                         let name = sh.display_name();
                         *sh.ip.lock().unwrap() = String::new();
-                        sh.set_state(3, &format!("连不上 {name}：{e}"));
+                        let why = format!("连不上 {name}：{e}");
+                        sh.set_state(3, &why);
+                        // 「为什么没连上」不是设备卡能表达的，这一条要告诉用户
+                        *sh.notice.lock().unwrap() = Some((why, 2));
                         std::thread::sleep(Duration::from_millis(300));
                         continue;
                     }
@@ -1998,8 +2000,7 @@ pub fn spawn(sh: Arc<Shared>) {
                     log("[ws] 握手成功，开始保活");
                     sh.set_state(2, "已连接");
                     sh.remember(&ip);
-                    *sh.notice.lock().unwrap() =
-                        Some((format!("已连接 {}", sh.display_name()), 1));
+                    // 「已连接」不再往状态栏写：左侧设备卡上名字、IP、绿点已经说明白了
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
                     if let Ok(mut q) = sh.outbox.lock() {
                         // 先声明能力，再报身份，官方的顺序也是这样
@@ -2046,7 +2047,9 @@ pub fn spawn(sh: Arc<Shared>) {
                     // 连不上就停下，等用户再点一次，不去敲网段里别的设备
                     let name = sh.display_name();
                     *sh.ip.lock().unwrap() = String::new();
-                    sh.set_state(3, &format!("连不上 {name}：{e}"));
+                    let why = format!("连不上 {name}：{e}");
+                    sh.set_state(3, &why);
+                    *sh.notice.lock().unwrap() = Some((why, 2));
                     std::thread::sleep(Duration::from_millis(300));
                 }
             }

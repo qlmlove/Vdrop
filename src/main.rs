@@ -253,10 +253,8 @@ struct App {
     /// 状态栏就这一句话。谁有消息就写这里，后写的直接盖掉先写的，
     /// 不再分「提示」和「通知」两套、也不存在谁压着谁
     bar: Mutex<(String, u8)>,
-    /// 这句话是几点落下的；0 表示常驻，由连接状态驱动，不按时间退场
+    /// 这句话是几点落下的；0 表示常驻
     bar_ms: Mutex<u64>,
-    /// 上次见到的连接状态，用来发现「引擎那边有新消息了」
-    last_state: Mutex<(u8, String)>,
     /// 状态栏那句话是什么时候发生的
     stamp: Mutex<String>,
     rows: Mutex<Vec<Row>>,
@@ -1650,7 +1648,7 @@ unsafe fn do_send(app_ptr: *mut App, files: Vec<PathBuf>) {
         }
         rows.truncate(20);
     }
-    set_tip(app, format!("正在发送 {} 个文件…", files.len()));
+    // 发送过程不另说一句：文件列表里那几行本来就是「发送中 / 完成 / 失败」
     InvalidateRect(app.hwnd, std::ptr::null(), 0);
 
     let sh = Arc::clone(&app.sh);
@@ -3052,44 +3050,35 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     DestroyWindow(hwnd);
                 }
                 LT_OPEN if kind == 4 => {
-                    // 查看：交给系统的看图程序打开，图片仍在缓存里
+                    // 查看：交给系统的看图程序打开，图片仍在缓存里。
+                    // 打成不打开是用户自己点的，成功不必再报一句，只有失败才说话
                     let ok = engine::open_file(&payload);
-                    if !app.is_null() {
-                        set_tip(
-                            &*app,
-                            if ok {
-                                "已打开这张图".to_string()
-                            } else {
-                                "没能打开这张图".to_string()
-                            },
-                        );
+                    if !app.is_null() && !ok {
+                        set_tip(&*app, "没能打开这张图".to_string());
                         InvalidateRect((*app).hwnd, std::ptr::null(), 0);
                     }
                     DestroyWindow(hwnd);
                 }
                 LT_SAVE if kind == 4 => {
-                    // 保存 = 另存为：让用户自己挑放哪儿
+                    // 保存 = 另存为：让用户自己挑放哪儿。存到哪儿在系统对话框里已经看得见，不再重复报
                     let r = save_pic_as(hwnd, &payload);
                     if !app.is_null() {
-                        let msg = match &r {
-                            Some(p) => format!("图片已保存到 {}", p.display()),
-                            None => String::new(),
-                        };
-                        if msg.is_empty() {
-                            // 用户取消：小窗留着，还能再点查看
-                            t.hover = 0;
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
-                        } else {
-                            set_tip(&*app, msg);
-                            InvalidateRect((*app).hwnd, std::ptr::null(), 0);
-                            DestroyWindow(hwnd);
+                        match &r {
+                            Some(_) => {
+                                DestroyWindow(hwnd);
+                            }
+                            None => {
+                                // 用户取消：小窗留着，还能再点查看
+                                t.hover = 0;
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
                         }
                     } else if r.is_some() {
                         DestroyWindow(hwnd);
                     }
                 }
                 LT_OPEN => {
-                    let (ok, done) = if kind == 2 {
+                    let (ok, _done) = if kind == 2 {
                         (
                             engine::copy_text(&(*app).sh, &payload),
                             "验证码已复制到剪贴板".to_string(),
@@ -3097,8 +3086,9 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     } else {
                         (engine::open_link(&payload), "已打开手机发来的链接".to_string())
                     };
-                    if !app.is_null() {
-                        set_tip(&*app, if ok { done } else { "这一步没能完成".to_string() });
+                    // 用剪贴板了、用浏览器打开了，都是用户自己的动作，成功不报，失败才报
+                    if !app.is_null() && !ok {
+                        set_tip(&*app, "这一步没能完成".to_string());
                         InvalidateRect((*app).hwnd, std::ptr::null(), 0);
                     }
                     DestroyWindow(hwnd);
@@ -3306,7 +3296,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 link_toast: Mutex::new(std::ptr::null_mut()),
                 bar: Mutex::new((String::new(), 0)),
                 bar_ms: Mutex::new(0),
-                last_state: Mutex::new((255, String::new())),
                 stamp: Mutex::new(String::new()),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
@@ -3401,55 +3390,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                // 2) 连接状态（正在连接 / 连不上）也走同一个槽，
-                //    发现状态变了才写，写进去就是常驻，等下一句话来盖
-                {
-                    let (ph, m) = {
-                        let g = app.sh.st.lock().unwrap();
-                        (g.phase, g.msg.clone())
-                    };
-                    let fresh = {
-                        let mut last = app.last_state.lock().unwrap();
-                        if last.0 != ph || last.1 != m {
-                            *last = (ph, m.clone());
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if fresh && !m.is_empty() {
-                        match ph {
-                            1 => {
-                                set_bar(app, m, 3, true);
-                                InvalidateRect(hwnd, std::ptr::null(), 0);
-                            }
-                            3 => {
-                                set_bar(app, m, 2, true);
-                                InvalidateRect(hwnd, std::ptr::null(), 0);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                // 3) 普通消息留 6 秒就退场，常驻的那些不按时间清；
-                //    退场后如果连接还在进行/还连不上，把连接状态补回槽里，别让状态栏空着
+                // 2) 连接状态不写状态栏：左侧设备卡的副标题（正在连接…/扫码后连接/IP）和
+                //    那个小圆点一直在显示它，状态栏只负责「一次性的一件事」
+                // 3) 消息留 6 秒就退场
                 {
                     let born = *app.bar_ms.lock().unwrap();
                     if born > 0 && now_ms().saturating_sub(born) > 6000 {
-                        let (ph, m) = {
-                            let g = app.sh.st.lock().unwrap();
-                            (g.phase, g.msg.clone())
-                        };
-                        if !m.is_empty() && (ph == 1 || ph == 3) {
-                            set_bar(app, m, if ph == 1 { 3 } else { 2 }, true);
-                        } else {
-                            let had = !app.bar.lock().unwrap().0.is_empty();
-                            *app.bar.lock().unwrap() = (String::new(), 0);
-                            *app.stamp.lock().unwrap() = String::new();
-                            *app.bar_ms.lock().unwrap() = 0;
-                            if had {
-                                InvalidateRect(hwnd, std::ptr::null(), 0);
-                            }
+                        let had = !app.bar.lock().unwrap().0.is_empty();
+                        *app.bar.lock().unwrap() = (String::new(), 0);
+                        *app.stamp.lock().unwrap() = String::new();
+                        *app.bar_ms.lock().unwrap() = 0;
+                        if had {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
                         }
                     }
                 }
@@ -3483,11 +3435,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             engine::log("[noti] 系统通知没发出去");
                         }
                     } else if r.kind == 4 && !r.payload.is_empty() {
-                        // 官方是收到就进剪贴板，不用再点一下；失败也不拦着看图和保存
-                        if engine::copy_image(&r.payload) {
-                            set_tip(app, "已收到手机图片，并复制到剪贴板".to_string());
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
-                        }
+                        // 官方是收到就进剪贴板，不用再点一下；右下角那条图片小窗已经告诉用户收到了，
+                        // 状态栏不再重复说一句
+                        engine::copy_image(&r.payload);
                         show_relay_toast(app_ptr, r);
                     } else {
                         show_relay_toast(app_ptr, r);
@@ -3708,25 +3658,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ];
                         st[idx as usize] = !st[idx as usize];
                         app.sh.set_relay(st[0], st[3], st[1], st[2], st[4]);
-                        let name = [
-                            "剪贴板接力",
-                            "验证码接力",
-                            "通知接力",
-                            "浏览器链接接力",
-                            "图片接力",
-                        ][idx as usize];
-                        set_tip(
-                            app,
-                            format!("{name}{}", if st[idx as usize] { "已打开" } else { "已关闭" }),
-                        );
+                        // 开关本身就在界面上，拨完自己就变了，状态栏不再重复报一句
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_NOTI_SET => {
-                    // 官方那个「前往系统设置」：直接开 Windows 的通知设置页
-                    if engine::open_file("ms-settings:notifications") {
-                        set_tip(app, "已打开系统通知设置".into());
-                    } else {
+                    // 官方那个「前往系统设置」：直接开 Windows 的通知设置页，打不开才说
+                    if !engine::open_file("ms-settings:notifications") {
                         set_tip(app, "没能打开系统设置".into());
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -3756,17 +3694,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         } else {
                             engine::open_link(&target)
                         };
-                        set_tip(
-                            app,
-                            if ok {
-                                format!("已打开：{target}")
-                            } else if kind == 4 {
-                                "这张图的缓存已经清掉了".to_string()
-                            } else {
-                                "这条链接没能打开".into()
-                            },
-                        );
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        // 打开了就是打开了，用户自己看得见；只有打不开才说一句
+                        if !ok {
+                            set_tip(
+                                app,
+                                if kind == 4 {
+                                    "这张图的缓存已经清掉了".to_string()
+                                } else {
+                                    "这条链接没能打开".into()
+                                },
+                            );
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                 }
                 id if id >= H_COPYH0 && id < H_COPYH0 + 10 => {
@@ -3781,15 +3720,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // 老记录没有全量内容，退回摘要
                     let body = if full.is_empty() { text } else { full };
                     let ok = !body.is_empty() && engine::copy_text(&(*app).sh, &body);
-                    set_tip(
-                        app,
-                        if ok {
-                            "已复制这一条".into()
-                        } else {
-                            "没能复制，剪贴板可能被别的程序占着".into()
-                        },
-                    );
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    // 复制成功不报：剪贴板里有了就是有了，失败才需要知道
+                    if !ok {
+                        set_tip(app, "没能复制，剪贴板可能被别的程序占着".into());
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 id if id >= H_FS0 && id < H_FS0 + 3 => {
                     let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
