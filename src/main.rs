@@ -263,6 +263,8 @@ struct App {
     recv_dir: PathBuf,
     /// 接力列表滚上去多少像素（0 表示停在最新一条、顶到最上面）
     hist_scroll: Mutex<f32>,
+    /// 列表里第 vi 行现在对应哪条记录（滚动后位置会变，点按钮要按这个找）
+    hist_map: Mutex<[usize; 10]>,
     /// 设置页二级导航选中项：0 常规 / 1 设备互联
     set_sub: Mutex<u8>,
     last: Mutex<(u8, String, usize, usize, usize, usize)>,
@@ -1252,6 +1254,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
             }
             let hl = Rect::new(cx, top, cw, avail);
+            let mut map = [0usize; 10];
             c.round(hl.x, hl.y, hl.w, hl.h, 10.0, C_WHITE);
             c.round_line(hl.x + 0.5, hl.y + 0.5, hl.w - 1.0, hl.h - 1.0, 10.0, C_LINE, 1.0);
             // 最后一行可能只露出一半，超出卡片的部分裁掉，别画到状态栏上
@@ -1365,44 +1368,44 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     btn_ghost(c, copy_r, "复制", hover == H_COPYH0 + vi as u8, false);
                 }
                 hits.hist_row[vi] = Rect::new(hl.x, y, hl.w, rh);
+                map[vi] = *i;
                 // 一行放不下（会走省略号）或者原文比摘要长，都算「有更多内容等着看」
                 let line_h = 11.0 * fsc * 1.55;
                 hits.hist_clip[vi] = !has_pic && c.wrap_h(&shown, 11.0, false, tw) > line_h;
             }
             c.unclip();
+            *app.hist_map.lock().unwrap() = map;
             // 鼠标在某一行停住，就把这条被截断的内容完整浮出来
             let tt = *app.tt.lock().unwrap();
             if tt.0 > 0 && tt.4 {
                 let ri = tt.0 - 1;
-                if let Some(h) = hist.get(off + ri) {
-                    let body = if h.full.is_empty() {
-                        h.text.clone()
-                    } else {
-                        h.full.clone()
-                    };
-                    // 图片行正文让位给缩略图，文件大小这些信息挂到气泡里看
-                    let more = if h.kind == 4 {
-                        !h.text.is_empty()
-                    } else {
-                        hits.hist_clip.get(ri).copied().unwrap_or(false)
-                            || h.full.chars().count() > h.text.chars().count()
-                    };
-                    if more && !body.is_empty() {
-                        draw_hist_tip(c, hl.x, hl.w, tt.1, tt.2, foot_y, &body);
+                if let Some(g) = ys.get(ri) {
+                    if let Some(h) = hist.get(g.0) {
+                        let body = if h.full.is_empty() {
+                            h.text.clone()
+                        } else {
+                            h.full.clone()
+                        };
+                        // 图片行正文让位给缩略图，文件大小这些信息挂到气泡里看
+                        let more = if h.kind == 4 {
+                            !h.text.is_empty()
+                        } else {
+                            hits.hist_clip.get(ri).copied().unwrap_or(false)
+                                || h.full.chars().count() > h.text.chars().count()
+                        };
+                        if more && !body.is_empty() {
+                            draw_hist_tip(c, hl.x, hl.w, tt.1, tt.2, foot_y, &body);
+                        }
                     }
                 }
             }
-            // 记录比可视区多时，右侧给一条细滚动条，让人知道还能往下翻
-            if total > vis {
+            // 内容比可视区高时，右侧给一条细滚动条，让人知道还能往下翻
+            if max_scroll > 0.5 {
                 let rail = Rect::new(hl.x + hl.w - 5.0, hl.y + 8.0, 2.0, hl.h - 16.0);
                 c.round(rail.x, rail.y, rail.w, rail.h, 1.0, C_SOFT);
-                let frac = vis as f32 / total as f32;
+                let frac = (avail / total_h).clamp(0.05, 1.0);
                 let kh = (rail.h * frac).max(16.0);
-                let pos = if max_off == 0 {
-                    0.0
-                } else {
-                    (rail.h - kh) * (off as f32 / max_off as f32)
-                };
+                let pos = (rail.h - kh) * (sc / max_scroll);
                 c.round(rail.x, rail.y + pos, rail.w, kh, 1.0, C_MUTE);
             }
         }
@@ -3329,6 +3332,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
                 hist_scroll: Mutex::new(0.0),
+                hist_map: Mutex::new([0usize; 10]),
                 set_sub: Mutex::new(0),
                 last: Mutex::new((255, String::new(), 0, 0, 0, 0)),
                 tt: Mutex::new((0, 0.0, 0.0, 0, false)),
@@ -3697,8 +3701,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 id if id >= H_OPENH0 && id < H_OPENH0 + 10 => {
-                    // 列表可能翻过页，行号要加上翻了多少
-                    let idx = (id - H_OPENH0) as usize + *app.hist_off.lock().unwrap();
+                    // 第 vi 行现在对应哪条记录，看绘制时记下的映射
+                    let vi = (id - H_OPENH0) as usize;
+                    let idx = app.hist_map.lock().map(|m| m[vi.min(9)]).unwrap_or(0);
                     let (url, full, kind) = app
                         .sh
                         .hist
@@ -3736,7 +3741,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 id if id >= H_COPYH0 && id < H_COPYH0 + 10 => {
-                    let idx = (id - H_COPYH0) as usize + *app.hist_off.lock().unwrap();
+                    let vi = (id - H_COPYH0) as usize;
+                    let idx = app.hist_map.lock().map(|m| m[vi.min(9)]).unwrap_or(0);
                     let (full, text) = app
                         .sh
                         .hist
@@ -3781,7 +3787,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     *app.confirm.lock().unwrap() = false;
                     engine::clear_hist(&app.sh);
                     let gone = engine::clear_pic_cache();
-                    *app.hist_off.lock().unwrap() = 0;
+                    *app.hist_scroll.lock().unwrap() = 0.0;
                     *app.tt.lock().unwrap() = (0, 0.0, 0.0, 0, false);
                     set_tip(
                         app,
