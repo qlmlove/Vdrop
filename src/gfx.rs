@@ -144,6 +144,8 @@ pub struct Canvas {
     /// 画过的图：路径 + 位图，避免鼠标一动就重解码整张 JPEG。
     /// 列表里会有好几张缩略图，所以按路径缓存最近几张，而不是只留一张
     imgs: Vec<(String, ID2D1Bitmap)>,
+    /// 全局字号系数：界面里所有文字按它在调用点字号的基础上整体放大或缩小
+    fscale: f32,
 }
 
 impl Canvas {
@@ -162,6 +164,7 @@ impl Canvas {
                 px_h: px_h.max(1),
                 fmts: Vec::new(),
                 imgs: Vec::new(),
+                fscale: 1.0,
             };
             c.create_target();
             Some(c)
@@ -256,6 +259,20 @@ impl Canvas {
             let Some(rt) = self.rt.as_ref() else { return };
             let Some(b) = self.brush(c) else { return };
             let _ = rt.FillRectangle(&rect_of(x, y, w, h), &b);
+        }
+    }
+
+    /// 半透明填充，铺遮罩用（color() 固定不透明，这里单独给个透明度）
+    pub fn fill_alpha(&mut self, x: f32, y: f32, w: f32, h: f32, c: u32, a: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        unsafe {
+            let Some(rt) = self.rt.as_ref() else { return };
+            let mut col = color(c);
+            col.a = a.clamp(0.0, 1.0);
+            let Ok(b) = rt.CreateSolidColorBrush(&col, None) else { return };
+            rt.FillRectangle(&rect_of(x, y, w, h), &b);
         }
     }
 
@@ -354,6 +371,11 @@ impl Canvas {
         }
     }
 
+    /// 设置里选的字号档位，作用到之后所有文字
+    pub fn set_fscale(&mut self, s: f32) {
+        self.fscale = if s > 0.2 && s < 3.0 { s } else { 1.0 };
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn text(
         &mut self,
@@ -373,6 +395,7 @@ impl Canvas {
         if s.is_empty() || w <= 0.0 {
             return;
         }
+        let size = size * self.fscale;
         unsafe {
             let Some(f) = self.format(size, bold, align, valign, wrap, ellipsis) else { return };
             let Some(rt) = self.rt.as_ref() else { return };
@@ -391,6 +414,7 @@ impl Canvas {
 
     /// 按给定宽度换行后文字需要的高度（用于自适应行高的卡片）。
     pub fn wrap_h(&mut self, s: &str, size: f32, bold: bool, w: f32) -> f32 {
+        let size = size * self.fscale;
         let fallback = size * 1.36;
         if s.is_empty() || w <= 0.0 {
             return fallback;

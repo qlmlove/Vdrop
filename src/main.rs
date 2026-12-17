@@ -60,13 +60,6 @@ const C_ERR: u32 = 0xD92D20;
 const C_WARN: u32 = 0xE08A00;
 const C_CLOSE_HOT: u32 = 0xE81123;
 
-/// 任务接力页「最近接力」列表一屏能放几行。
-/// 跟页面排版对得上：标题在 body_y-4，列表从 +22 开始，一直铺到状态栏上方，行高 38
-fn hist_vis() -> usize {
-    let top = 124.0 - 4.0 + 22.0;
-    (((FOOT_Y - 12.0 - top) / 38.0).floor() as usize).max(1)
-}
-
 // 鼠标悬停目标
 const H_NONE: u8 = 0;
 const H_CLOSE: u8 = 1;
@@ -94,6 +87,9 @@ const H_SUB1: u8 = 26;
 const H_NOTI_SET: u8 = 27; // 设备互联里通知那一行的「前往系统设置」
 const H_OPENH0: u8 = 40; // 40..49 接力历史每一行的「打开」，按可视行数算
 const H_COPYH0: u8 = 60; // 60..69 接力历史每一行的「复制」
+const H_CFM_OK: u8 = 30; // 清空确认框「清空」
+const H_CFM_NO: u8 = 31; // 清空确认框「取消」
+const H_FS0: u8 = 32; // 32..34 设置里三档字号
 
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -143,10 +139,22 @@ struct Hits {
     hist_clip: [bool; 10],
     /// 接力历史右上角「清空」
     clear_hist: Rect,
+    /// 清空二次确认框里的两个按钮
+    cfm_ok: Rect,
+    cfm_no: Rect,
+    /// 设置→常规里的三个字号档位
+    fs: [Rect; 3],
 }
 
 impl Hits {
     fn id(&self, x: f32, y: f32) -> u8 {
+        // 确认框在最上层，先判它
+        if self.cfm_no.has(x, y) {
+            return H_CFM_NO;
+        }
+        if self.cfm_ok.has(x, y) {
+            return H_CFM_OK;
+        }
         if self.close.has(x, y) {
             return H_CLOSE;
         }
@@ -206,6 +214,11 @@ impl Hits {
                 return H_COPYH0 + i as u8;
             }
         }
+        for (i, r) in self.fs.iter().enumerate() {
+            if r.has(x, y) {
+                return H_FS0 + i as u8;
+            }
+        }
         for (i, r) in self.chg.iter().enumerate() {
             if r.has(x, y) {
                 return H_CHG0 + i as u8;
@@ -250,6 +263,8 @@ struct App {
     last: Mutex<(u8, String, usize, usize, usize, usize)>,
     /// 接力列表里鼠标停住的那一行：(行号(1 起，0 表示没停), 行顶, 行高, 起始毫秒, 已经弹出来了没)
     tt: Mutex<(usize, f32, f32, u64, bool)>,
+    /// 「清空接力记录」的二次确认框开着没
+    confirm: Mutex<bool>,
 }
 
 /// 接力记录被截断时，鼠标停住后浮出来的完整内容。
@@ -573,7 +588,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         let (title, sub) = match page {
             2 => (
                 "任务接力",
-                "手机推过来的内容都记在这里，最新的在最上面；能力开关在「设置 → 设备互联」",
+                "手机推过来的内容都记在这，最新的在最上面；开关在 设置 → 设备互联",
             ),
             _ => {
                 if connected {
@@ -584,7 +599,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             }
         };
         c.left(title, cx, TITLE_H + 8.0, 320.0, 26.0, 15.0, true, C_TEXT);
-        c.left(sub, cx, TITLE_H + 32.0, 380.0, 22.0, 10.0, false, C_MUTE);
+        c.left(sub, cx, TITLE_H + 32.0, cw - 90.0, 22.0, 10.0, false, C_MUTE);
     }
 
     // 次级按钮：打开接收目录（只有文件传输页才有文件动作）
@@ -835,7 +850,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.left("常规", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
             c.left("电脑名字、电脑接收目录、手机保存目录", px, col_top + 32.0, pw, 16.0, 10.0, false, C_MUTE);
 
-            let card = Rect::new(px, col_top + 56.0, pw, 216.0);
+            let card = Rect::new(px, col_top + 56.0, pw, 288.0);
             c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
             c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
 
@@ -869,6 +884,48 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 btn_ghost(c, hits.chg[i], "更改", hot, false);
             }
             hits.name_value = Rect::new(card.x + 14.0, card.y + 30.0, card.w - 92.0, 30.0);
+
+            // 第四行：界面字号。这一个定了，界面上其他字都按它一起放大缩小
+            {
+                let y = card.y + 216.0;
+                c.fill(card.x + 14.0, y, card.w - 28.0, 1.0, C_SOFT);
+                c.left("界面字号", card.x + 14.0, y + 12.0, card.w - 90.0, 16.0, 10.0, false, C_MUTE);
+                let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.12);
+                let fsv = [1.0f32, 1.12, 1.25];
+                let names = ["标准", "大", "特大"];
+                for i in 0..3 {
+                    let r = Rect::new(card.x + 14.0 + i as f32 * 70.0, y + 32.0, 62.0, 26.0);
+                    hits.fs[i] = r;
+                    let sel = (cur - fsv[i]).abs() < 0.02;
+                    let hot = hover == H_FS0 + i as u8;
+                    c.round(
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        8.0,
+                        if sel {
+                            C_SOFT
+                        } else if hot {
+                            C_CONTENT
+                        } else {
+                            C_WHITE
+                        },
+                    );
+                    c.round_line(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 8.0, C_LINE, 1.0);
+                    c.center(names[i], r.x, r.y, r.w, r.h, 11.0, sel, if sel { C_TEXT } else { C_DIM });
+                }
+                c.left(
+                    "其他处的字都按这个字号成比例放大或缩小",
+                    card.x + 14.0,
+                    y + 58.0,
+                    card.w - 28.0,
+                    14.0,
+                    9.5,
+                    false,
+                    C_MUTE,
+                );
+            }
 
             c.text(
                 "改动会写入程序目录下的 config.json；电脑名在下次连接时生效。",
@@ -1002,6 +1059,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         }
     } else {
         // 任务接力页：只放接力记录，能力开关在「设置 → 设备互联」里
+        let fsc = app.sh.cfg.lock().map(|c| c.font).unwrap_or(1.12);
         let hist = app.sh.hist.lock().map(|h| h.clone()).unwrap_or_default();
         let hy = body_y - 4.0;
         let total = hist.len();
@@ -1012,13 +1070,23 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         };
         c.left(&title, cx, hy, 200.0, 18.0, 10.0, false, C_MUTE);
         if total > 0 {
-            hits.clear_hist = Rect::new(cx + cw - 56.0, hy - 3.0, 56.0, 24.0);
+            let bw = 56.0 * fsc;
+            hits.clear_hist = Rect::new(cx + cw - bw, hy - 3.0, bw, 24.0 * fsc);
             btn_ghost(c, hits.clear_hist, "清空", hover == H_CLEARH, false);
         }
 
-        let hh = 38.0;
+        let hh = 38.0 * fsc;
+        // 图片那一类占四行高度，缩略图才看得清
+        let pich = hh * 4.0;
         let top = hy + 22.0;
-        let vis = hist_vis();
+        let avail = (FOOT_Y - 12.0 - top).max(hh);
+        let row_h = |kind: u8, has_pic: bool| -> f32 {
+            if kind == 4 && has_pic {
+                pich
+            } else {
+                hh
+            }
+        };
         if total == 0 {
             // 空的时候给一句说明，别留一大片空白
             let box_r = Rect::new(cx, top, cw, 96.0);
@@ -1045,18 +1113,42 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 C_MUTE,
             );
         } else {
+            let off = (*app.hist_off.lock().unwrap()).min(total.saturating_sub(1));
+            // 从 off 往后按每行实际高度往下排，超出可视区就停
+            let mut ys: Vec<(usize, f32, f32)> = Vec::new();
+            let mut yy = top;
+            for (i, h) in hist.iter().enumerate().skip(off) {
+                let rh = row_h(h.kind, !h.url.is_empty());
+                if !ys.is_empty() && yy + rh > top + avail {
+                    break;
+                }
+                ys.push((i, yy, rh));
+                yy += rh;
+                if ys.len() >= 10 {
+                    break;
+                }
+            }
+            let vis = ys.len().max(1);
             let max_off = total.saturating_sub(vis);
-            let off = (*app.hist_off.lock().unwrap()).min(max_off);
-            let n = total.saturating_sub(off).min(vis);
-            let hl = Rect::new(cx, top, cw, hh * n as f32);
+            let hl = Rect::new(cx, top, cw, (yy - top).max(hh));
             c.round(hl.x, hl.y, hl.w, hl.h, 10.0, C_WHITE);
             c.round_line(hl.x + 0.5, hl.y + 0.5, hl.w - 1.0, hl.h - 1.0, 10.0, C_LINE, 1.0);
-            for (i, h) in hist.iter().skip(off).take(n).enumerate() {
-                let y = hl.y + i as f32 * hh;
-                if i > 0 {
+            for (vi, (i, y, rh)) in ys.iter().enumerate() {
+                let h = &hist[*i];
+                let y = *y;
+                let rh = *rh;
+                if vi > 0 {
                     c.fill(hl.x + 14.0, y, hl.w - 28.0, 1.0, C_SOFT);
                 }
-                c.left(&h.t, hl.x + 16.0, y, 40.0, hh, 10.0, false, C_MUTE);
+                let has_pic = h.kind == 4 && !h.url.is_empty();
+                // 图片那一行的元信息挪到缩略图右侧的信息区，别被大图压住
+                let (meta_x, meta_y, meta_h) = if has_pic {
+                    let side = (rh - 20.0 * fsc).max(60.0);
+                    (hl.x + 16.0 + side * 0.78 + 12.0, y + 9.0, 18.0)
+                } else {
+                    (hl.x + 16.0, y, rh)
+                };
+                c.left(&h.t, meta_x, meta_y, 40.0 * fsc, meta_h, 10.0, false, C_MUTE);
                 let kind = match h.kind {
                     1 => "链接",
                     2 => "验证码",
@@ -1064,9 +1156,9 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     4 => "图片",
                     _ => "剪贴板",
                 };
-                c.left(kind, hl.x + 58.0, y, 44.0, hh, 10.0, false, C_DIM);
+                c.left(kind, meta_x + 42.0 * fsc, meta_y, 44.0 * fsc, meta_h, 10.0, false, C_DIM);
                 let dir = if h.dir == 1 { "电脑→手机" } else { "手机→电脑" };
-                c.left(dir, hl.x + 102.0, y, 66.0, hh, 10.0, false, C_MUTE);
+                c.left(dir, meta_x + 86.0 * fsc, meta_y, 66.0 * fsc, meta_h, 10.0, false, C_MUTE);
                 // 文字类都能复制，链接类（或内容本身是链接）还能打开；
                 // 图片是本地缓存文件，只给「打开」
                 let can_copy = h.kind != 4 && !h.full.is_empty();
@@ -1083,9 +1175,11 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     _ => engine::pick_link(&h.full),
                 };
                 let can_open = open_target.is_some();
-                let bw = 52.0;
-                let copy_r = Rect::new(hl.x + hl.w - 12.0 - bw, y + 7.0, bw, 24.0);
-                let open_r = Rect::new(copy_r.x - 8.0 - bw, y + 7.0, bw, 24.0);
+                let bw = 52.0 * fsc;
+                let bh = 24.0 * fsc;
+                let by = y + (rh - bh) / 2.0;
+                let copy_r = Rect::new(hl.x + hl.w - 12.0 - bw, by, bw, bh);
+                let open_r = Rect::new(copy_r.x - 8.0 - bw, by, bw, bh);
                 let text_right = if can_open {
                     open_r.x - 10.0
                 } else if can_copy {
@@ -1093,44 +1187,63 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 } else {
                     hl.x + hl.w - 16.0
                 };
-                // 图片那一类给个缩略图（方形居中裁切，竖图也不会挤成一条），文字往右让
-                let mut tx = hl.x + 172.0;
-                if h.kind == 4 && !h.url.is_empty() {
-                    let ir = Rect::new(hl.x + 172.0, y + 4.0, 30.0, 30.0);
-                    c.round(ir.x - 1.0, ir.y - 1.0, ir.w + 2.0, ir.h + 2.0, 3.0, C_SOFT);
+                // 图片那一类给个大缩略图（方形居中裁切），元信息和文字都挪到它右边
+                let mut tx = hl.x + 172.0 * fsc;
+                let mut ty = y;
+                let mut th = rh;
+                if has_pic {
+                    let side = (rh - 20.0 * fsc).max(60.0);
+                    // 手机截图多是竖的，缩略图也竖着放，比正方形看得清
+                    let iw = side * 0.78;
+                    let ir = Rect::new(hl.x + 16.0, y + (rh - side) / 2.0, iw, side);
+                    c.round(ir.x - 1.0, ir.y - 1.0, ir.w + 2.0, ir.h + 2.0, 4.0, C_SOFT);
                     if !c.image(&h.url, ir.x, ir.y, ir.w, ir.h) {
-                        c.round(ir.x, ir.y, ir.w, ir.h, 3.0, C_SOFT);
+                        c.round(ir.x, ir.y, ir.w, ir.h, 4.0, C_SOFT);
                     }
                     tx = ir.x + ir.w + 12.0;
+                    // 元信息占头一行，说明文字从第二行往下
+                    ty = y + 30.0;
+                    th = (rh - 38.0).max(20.0);
                 }
                 let tw = (text_right - tx).max(40.0);
+                // 手机那边复制来的内容常带换行，列表里压成一行显示，原文进气泡看
+                let shown: String = if has_pic {
+                    h.text.clone()
+                } else {
+                    h.text
+                        .split(|ch: char| ch.is_whitespace())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 c.text(
-                    &h.text,
+                    &shown,
                     tx,
-                    y,
+                    ty,
                     tw,
-                    hh,
+                    th,
                     11.0,
                     false,
                     C_TEXT,
                     AL_LEFT,
-                    VA_MID,
-                    false,
+                    if has_pic { VA_TOP } else { VA_MID },
+                    has_pic,
                     true,
                 );
                 if can_open {
-                    hits.open_hist[i] = open_r;
-                    btn_ghost(c, open_r, "打开", hover == H_OPENH0 + i as u8, false);
+                    hits.open_hist[vi] = open_r;
+                    btn_ghost(c, open_r, "打开", hover == H_OPENH0 + vi as u8, false);
                 }
                 if can_copy {
-                    hits.copy_hist[i] = copy_r;
-                    btn_ghost(c, copy_r, "复制", hover == H_COPYH0 + i as u8, false);
+                    hits.copy_hist[vi] = copy_r;
+                    btn_ghost(c, copy_r, "复制", hover == H_COPYH0 + vi as u8, false);
                 }
-                hits.hist_row[i] = Rect::new(hl.x, y, hl.w, hh);
+                hits.hist_row[vi] = Rect::new(hl.x, y, hl.w, rh);
                 // 一行放不下（会走省略号）或者原文比摘要长，都算「有更多内容等着看」
-                hits.hist_clip[i] = c.wrap_h(&h.text, 11.0, false, tw) > 17.0;
+                let line_h = 11.0 * fsc * 1.55;
+                hits.hist_clip[vi] = !has_pic && c.wrap_h(&shown, 11.0, false, tw) > line_h;
             }
-            // 鼠标在某一行停住半秒，就把这条被截断的内容完整浮出来
+            // 鼠标在某一行停住，就把这条被截断的内容完整浮出来
             let tt = *app.tt.lock().unwrap();
             if tt.0 > 0 && tt.4 {
                 let ri = tt.0 - 1;
@@ -1209,6 +1322,74 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         line(c, b.y + 50.0, "地址", if ip.is_empty() { "—" } else { &ip });
     }
 
+    // 清空前的二次确认：删了就找不回来，顺带把图片缓存也清掉
+    if *app.confirm.lock().unwrap() {
+        let n = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
+        let pn = engine::pic_cache_count();
+        // 整窗压一层灰，先让下面这层「退后」
+        c.fill_alpha(0.0, 0.0, LOG_W, LOG_H, 0x000000, 0.28);
+        let d = Rect::new((LOG_W - 384.0) / 2.0, 170.0, 384.0, 178.0);
+        c.round(d.x, d.y + 2.0, d.w, d.h, 12.0, 0xDDDDDD);
+        c.round(d.x, d.y, d.w, d.h, 12.0, C_WHITE);
+        c.round_line(d.x + 0.5, d.y + 0.5, d.w - 1.0, d.h - 1.0, 12.0, C_LINE, 1.0);
+        c.left("清空接力记录？", d.x + 22.0, d.y + 18.0, d.w - 44.0, 24.0, 13.0, true, C_TEXT);
+        let how = if n > 0 {
+            format!("将删除全部 {n} 条记录，手机和电脑两边的接力历史一起清空。")
+        } else {
+            "当前没有接力记录。".to_string()
+        };
+        c.text(
+            &how,
+            d.x + 22.0,
+            d.y + 52.0,
+            d.w - 44.0,
+            22.0,
+            10.5,
+            false,
+            C_DIM,
+            AL_LEFT,
+            VA_TOP,
+            true,
+            false,
+        );
+        let pic_line = if pn > 0 {
+            format!("图片接力缓存里的 {pn} 张图片也会一起删掉，删了找不回来。")
+        } else {
+            "图片接力缓存是空的。".to_string()
+        };
+        c.text(
+            &pic_line,
+            d.x + 22.0,
+            d.y + 78.0,
+            d.w - 44.0,
+            22.0,
+            10.5,
+            false,
+            C_WARN,
+            AL_LEFT,
+            VA_TOP,
+            true,
+            false,
+        );
+        let bw = 92.0;
+        let bh = 32.0;
+        let by = d.y + d.h - 20.0 - bh;
+        hits.cfm_no = Rect::new(d.x + d.w - 22.0 - bw - 10.0 - bw, by, bw, bh);
+        hits.cfm_ok = Rect::new(d.x + d.w - 22.0 - bw, by, bw, bh);
+        btn_ghost(c, hits.cfm_no, "取消", hover == H_CFM_NO, false);
+        // 「清空」是危险操作，给个实心红
+        let hot = hover == H_CFM_OK;
+        c.round(
+            hits.cfm_ok.x,
+            hits.cfm_ok.y,
+            hits.cfm_ok.w,
+            hits.cfm_ok.h,
+            8.0,
+            if hot { 0xC9302C } else { 0xE0453F },
+        );
+        c.center("清空", hits.cfm_ok.x, hits.cfm_ok.y, hits.cfm_ok.w, hits.cfm_ok.h, 11.0, false, C_WHITE);
+    }
+
     // 窗口外沿细线（无系统边框时给一点边界感）
     c.round_line(0.5, 0.5, LOG_W - 1.0, LOG_H - 1.0, 0.0, C_LINE, 1.0);
 }
@@ -1224,6 +1405,8 @@ unsafe fn paint_main(app: &mut App) {
     }
     if let Some(c) = cv.as_mut() {
         c.resize(pw, ph);
+        // 设置里选的字号在这一处生效，界面里所有文字都按它整体缩放
+        c.set_fscale(app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.12));
         let mut hits = Hits::default();
         if c.begin(C_WHITE) {
             draw_main(app, c, &mut hits);
@@ -2984,6 +3167,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 set_sub: Mutex::new(0),
                 last: Mutex::new((255, String::new(), 0, 0, 0, 0)),
                 tt: Mutex::new((0, 0.0, 0.0, 0, false)),
+                confirm: Mutex::new(false),
             });
             let leaked = Box::into_raw(app);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, leaked as isize);
@@ -3000,7 +3184,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
             add_tray(hwnd);
             DragAcceptFiles(hwnd, 1);
-            SetTimer(hwnd, 1, 400, None);
+            SetTimer(hwnd, 1, 100, None);
             let resumed = app.sh.resume();
             if let Some(ref name) = resumed {
                 // 上次连过的设备：启动直接静默连回去，连不上再出码
@@ -3130,13 +3314,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         repaint = true;
                     }
                 }
-                // 呼出由移动消息负责，这里只管「停够半秒」和「光标已经离开」两件事
+                // 呼出由移动消息负责，这里只管「停够 0.15 秒」和「光标已经离开」两件事
                 {
                     let mut tt = app.tt.lock().unwrap();
                     if !inside && tt.4 {
-                        *tt = (0, 0.0, 38.0, now_ms(), false);
+                        *tt = (0, 0.0, 0.0, now_ms(), false);
                         repaint = true;
-                    } else if tt.0 > 0 && !tt.4 && now_ms().saturating_sub(tt.3) >= 500 {
+                    } else if tt.0 > 0 && !tt.4 && now_ms().saturating_sub(tt.3) >= 150 {
                         tt.4 = true;
                         repaint = true;
                     }
@@ -3191,13 +3375,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             // 接力列表：停在哪一行记下来，计时交给定时器
-            let (mut row, mut ry) = (0usize, 0.0f32);
+            let (mut row, mut ry, mut rh) = (0usize, 0.0f32, 0.0f32);
             if *app.page.lock().unwrap() == 2 {
                 if let Ok(hs) = app.hit.lock() {
                     for (i, r) in hs.hist_row.iter().enumerate() {
                         if r.w > 0.0 && r.has(dx, dy) {
                             row = i + 1;
                             ry = r.y;
+                            rh = r.h;
                             break;
                         }
                     }
@@ -3206,7 +3391,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             {
                 let mut tt = app.tt.lock().unwrap();
                 if tt.0 != row {
-                    *tt = (row, ry, 38.0, now_ms(), false);
+                    *tt = (row, ry, rh, now_ms(), false);
                     repaint = true;
                 }
             }
@@ -3226,7 +3411,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let delta = ((wp >> 16) & 0xffff) as i16 as i32;
             let step = (delta / 120) as i32;
             let total = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
-            let max_off = total.saturating_sub(hist_vis()) as i32;
+            // 允许一直滚到最后一条，能排几行由绘制时按实际行高算
+            let max_off = total.saturating_sub(1) as i32;
             let mut off = app.hist_off.lock().unwrap();
             *off = (*off as i32 - step).clamp(0, max_off) as usize;
             drop(off);
@@ -3238,11 +3424,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let app = &mut *app_ptr;
-            let scale = app.dpi as f32 / 96.0;
+            // 跟绘制同一套换算：客户区物理宽 / 逻辑宽，DPI 感知和 DWM 拉伸都对
+            let scale = (client_px(hwnd).0 as f32 / LOG_W).max(0.001);
             let dx = (lp & 0xffff) as i16 as i32 as f32 / scale;
             let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
             let hits = *app.hit.lock().unwrap();
             let hits_id = hits.id(dx, dy);
+            // 确认框开着的时候，点别处一律不算，只认它自己的两个按钮
+            if *app.confirm.lock().unwrap() && hits_id != H_CFM_OK && hits_id != H_CFM_NO {
+                return 0;
+            }
             match hits_id {
                 H_CLOSE => {
                     ShowWindow(hwnd, SW_HIDE);
@@ -3399,10 +3590,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     );
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+                id if id >= H_FS0 && id < H_FS0 + 3 => {
+                    let v = [1.0f32, 1.12, 1.25][(id - H_FS0) as usize];
+                    if let Ok(mut g) = app.sh.cfg.lock() {
+                        g.font = v;
+                        g.save();
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 H_CLEARH => {
+                    // 先问一句，删了回不来
+                    *app.confirm.lock().unwrap() = true;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_CFM_NO => {
+                    *app.confirm.lock().unwrap() = false;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }                H_CFM_OK => {
+                    *app.confirm.lock().unwrap() = false;
                     engine::clear_hist(&app.sh);
+                    let gone = engine::clear_pic_cache();
                     *app.hist_off.lock().unwrap() = 0;
-                    set_tip(app, "接力记录已清空".into());
+                    *app.tt.lock().unwrap() = (0, 0.0, 0.0, 0, false);
+                    set_tip(
+                        app,
+                        if gone > 0 {
+                            format!("接力记录已清空，图片缓存也删掉了 {gone} 张")
+                        } else {
+                            "接力记录已清空".into()
+                        },
+                    );
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 _ => {}

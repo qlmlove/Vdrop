@@ -1172,6 +1172,29 @@ pub fn clear_hist(sh: &Shared) {
     }
 }
 
+/// 图片接力缓存里现在有几张（清空前给用户报个数）
+pub fn pic_cache_count() -> usize {
+    let dir = data_dir().join("图片接力缓存");
+    std::fs::read_dir(&dir)
+        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+        .unwrap_or(0)
+}
+
+/// 清空图片接力缓存目录里的文件（目录本身留着，下次收到图片还要往里放）
+pub fn clear_pic_cache() -> usize {
+    let dir = data_dir().join("图片接力缓存");
+    let mut n = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// 历史落在程序目录下的 relay_history.json，和 config.json 放一起
 /// 从一整条短信里挑验证码：连着的 4-8 位数字，跳过日期、金额这类明显不是的
 fn pick_code(body: &str) -> Option<String> {
@@ -2136,6 +2159,8 @@ pub struct Config {
     /// 上次连上的手机：地址和设备名。会话 token 不落盘——每次连接现取
     pub last_ip: String,
     pub last_name: String,
+    /// 界面字号系数：1.0 标准、1.12 大、1.25 特大
+    pub font: f32,
 }
 
 pub fn data_dir() -> std::path::PathBuf {
@@ -2288,6 +2313,7 @@ impl Config {
             account_name: String::new(),
             last_ip: String::new(),
             last_name: String::new(),
+            font: 1.12,
         };
         let mut need_save = false;
         if let Ok(s) = std::fs::read_to_string(data_dir().join("config.json")) {
@@ -2333,6 +2359,11 @@ impl Config {
                 if let Some(x) = v.get("lastName").and_then(|x| x.as_str()) {
                     c.last_name = x.to_string();
                 }
+                if let Some(x) = v.get("font").and_then(|x| x.as_f64()) {
+                    if (0.9..=1.4).contains(&x) {
+                        c.font = x as f32;
+                    }
+                }
             }
         }
         if c.device.is_empty() {
@@ -2368,6 +2399,7 @@ impl Config {
             "accountName": self.account_name,
             "lastIp": self.last_ip,
             "lastName": self.last_name,
+            "font": self.font,
         });
         let _ = std::fs::write(
             data_dir().join("config.json"),
