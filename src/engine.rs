@@ -1813,10 +1813,14 @@ fn lan_prefix() -> Option<String> {
 /// 探的是常开的叫醒端口，不是只在会话期间才开的 10380。
 fn sweep_phone(skip: &str) -> Vec<String> {
     let Some(prefix) = lan_prefix() else { return Vec::new() };
+    // 本机在这张网卡上的地址必须跳过：官方办公套件的常驻服务（vivoesService_x64）
+    // 就监听在 10191，扫到它会当成手机去发一次免扫码握手，官方客户端那边
+    // 就会弹出一个莫名其妙的连接请求。手机锁屏连不上时最容易走到这一步。
+    let me = local_ip("223.5.5.5");
     let (tx, rx) = std::sync::mpsc::channel();
     for h in 1..255u32 {
         let ip = format!("{prefix}.{h}");
-        if ip == skip {
+        if ip == skip || ip == "127.0.0.1" || (!me.is_empty() && ip == me) {
             continue;
         }
         let tx = tx.clone();
@@ -1913,30 +1917,40 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
         serde_json::from_slice(&buf[14..total]).map_err(|e| format!("回应解析失败: {e}"))?;
     let text = String::from_utf8_lossy(&buf[14..total]).to_string();
     log(&format!("[hs] <- {}", text.chars().take(400).collect::<String>()));
-    // 回应里带着手机登录的账号（脱敏形式），气泡里直接用它
-    if let Some(acc) = v.get("account").and_then(|a| a.as_str()) {
-        if !acc.trim().is_empty() {
-            *sh.phone_user.lock().unwrap() = acc.to_string();
+    // 只有对方真的答应了（bytes:[1]）才认回包里的账号信息。
+    // 扫网段时可能连到同一网段的别人手机，它回的 open_Id 是那个账号的，
+    // 之前无条件记下来，会把配置里的账号改成别人的
+    let status = v
+        .get("bytes")
+        .and_then(|b| b.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.as_i64());
+    if status == Some(1) {
+        // 回应里带着手机登录的账号（脱敏形式），气泡里直接用它
+        if let Some(acc) = v.get("account").and_then(|a| a.as_str()) {
+            if !acc.trim().is_empty() {
+                *sh.phone_user.lock().unwrap() = acc.to_string();
+            }
         }
-    }
-    // 真正的账号 open_id 在这条回应的 open_Id 里，之前一直没存，配置文件里躺着的是脱敏手机号
-    if let Some(oid) = v.get("open_Id").and_then(|a| a.as_str()) {
-        if !oid.trim().is_empty() {
-            let changed = {
-                let mut c = sh.cfg.lock().unwrap();
-                let ch = c.account_open_id != oid;
-                if ch {
-                    c.account_open_id = oid.to_string();
+        // 真正的账号 open_id 在这条回应的 open_Id 里
+        if let Some(oid) = v.get("open_Id").and_then(|a| a.as_str()) {
+            if !oid.trim().is_empty() {
+                let changed = {
+                    let mut c = sh.cfg.lock().unwrap();
+                    let ch = c.account_open_id != oid;
+                    if ch {
+                        c.account_open_id = oid.to_string();
+                    }
+                    ch
+                };
+                if changed {
+                    log(&format!("[hs] 记下账号 open_id={oid}"));
+                    sh.cfg.lock().unwrap().save();
                 }
-                ch
-            };
-            if changed {
-                log(&format!("[hs] 记下账号 open_id={oid}"));
-                sh.cfg.lock().unwrap().save();
             }
         }
     }
-    match v.get("bytes").and_then(|b| b.as_array()).and_then(|a| a.first()).and_then(|x| x.as_i64()) {
+    match status {
         Some(1) => Ok(token),
         Some(2) => Err("拒绝|手机拒绝了这次连接".into()),
         Some(11) => Err("拒绝|手机正连着别的电脑，先在手机上断开".into()),
