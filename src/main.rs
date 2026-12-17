@@ -3117,8 +3117,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 GetCursorPos(&mut p);
                 let mut cr = POINT { x: p.x, y: p.y };
                 ScreenToClient(hwnd, &mut cr);
-                let dpi_now = GetDpiForWindow(hwnd) as f32;
-                let scale = if dpi_now > 0.0 { dpi_now / 96.0 } else { 1.0 };
+                let dpi_now = client_px(hwnd).0 as f32;
+                let scale = (dpi_now / LOG_W).max(0.001);
                 let (dx, dy) = (cr.x as f32 / scale, cr.y as f32 / scale);
                 let inside = dx >= 0.0 && dy >= 0.0 && dx <= LOG_W && dy <= LOG_H;
                 let want = if inside { app.hit.lock().unwrap().id(dx, dy) } else { H_NONE };
@@ -3177,8 +3177,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let app = &mut *app_ptr;
-            let dpi_now = GetDpiForWindow(hwnd) as f32;
-            let scale = if dpi_now > 0.0 { dpi_now / 96.0 } else { 1.0 };
+            let (pw, _ph) = client_px(hwnd);
+            let scale = (pw as f32 / LOG_W).max(0.001);
             let dx = (lp & 0xffff) as i16 as i32 as f32 / scale;
             let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
             let mut repaint = false;
