@@ -265,6 +265,8 @@ struct App {
     hist_scroll: Mutex<f32>,
     /// 列表里第 vi 行现在对应哪条记录（滚动后位置会变，点按钮要按这个找）
     hist_map: Mutex<[usize; 10]>,
+    /// 第 vi 行是不是图片行（图片才出气泡，文字行只在被截断时出）
+    hist_pic: Mutex<[bool; 10]>,
     /// 设置页二级导航选中项：0 常规 / 1 设备互联
     set_sub: Mutex<u8>,
     last: Mutex<(u8, String, usize, usize, usize, usize)>,
@@ -1255,6 +1257,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             }
             let hl = Rect::new(cx, top, cw, avail);
             let mut map = [0usize; 10];
+            let mut picmap = [false; 10];
             c.round(hl.x, hl.y, hl.w, hl.h, 10.0, C_WHITE);
             c.round_line(hl.x + 0.5, hl.y + 0.5, hl.w - 1.0, hl.h - 1.0, 10.0, C_LINE, 1.0);
             // 最后一行可能只露出一半，超出卡片的部分裁掉，别画到状态栏上
@@ -1369,12 +1372,14 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
                 hits.hist_row[vi] = Rect::new(hl.x, y, hl.w, rh);
                 map[vi] = *i;
+                picmap[vi] = has_pic;
                 // 一行放不下（会走省略号）或者原文比摘要长，都算「有更多内容等着看」
                 let line_h = 11.0 * fsc * 1.55;
                 hits.hist_clip[vi] = !has_pic && c.wrap_h(&shown, 11.0, false, tw) > line_h;
             }
             c.unclip();
             *app.hist_map.lock().unwrap() = map;
+            *app.hist_pic.lock().unwrap() = picmap;
             // 鼠标在某一行停住，就把这条被截断的内容完整浮出来
             let tt = *app.tt.lock().unwrap();
             if tt.0 > 0 && tt.4 {
@@ -3333,6 +3338,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 recv_dir: PathBuf::new(),
                 hist_scroll: Mutex::new(0.0),
                 hist_map: Mutex::new([0usize; 10]),
+                hist_pic: Mutex::new([false; 10]),
                 set_sub: Mutex::new(0),
                 last: Mutex::new((255, String::new(), 0, 0, 0, 0)),
                 tt: Mutex::new((0, 0.0, 0.0, 0, false)),
@@ -3574,8 +3580,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             {
                 let mut tt = app.tt.lock().unwrap();
-                if tt.0 != row {
-                    *tt = (row, ry, rh, now_ms(), false);
+                // 只有两种行会出气泡：内容被截断的文字行、图片行。
+                // 文字完整显示的普通行，鼠标划过什么也不弹
+                let (clip, pic) = {
+                    let hs = *app.hit.lock().unwrap();
+                    let vi = row.saturating_sub(1);
+                    (
+                        hs.hist_clip.get(vi).copied().unwrap_or(false),
+                        app.hist_pic.lock().map(|p| p[vi.min(9)]).unwrap_or(false),
+                    )
+                };
+                let want_row = if row > 0 && (clip || pic) { row } else { 0 };
+                if tt.0 != want_row {
+                    *tt = (
+                        want_row,
+                        if want_row > 0 { ry } else { 0.0 },
+                        if want_row > 0 { rh } else { 0.0 },
+                        now_ms(),
+                        false,
+                    );
                     repaint = true;
                 }
             }
