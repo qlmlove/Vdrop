@@ -141,8 +141,9 @@ pub struct Canvas {
     px_w: u32,
     px_h: u32,
     fmts: Vec<Fmt>,
-    /// 上一次画过的图：路径 + 位图，避免鼠标一动就重解码整张 JPEG
-    img: Option<(String, ID2D1Bitmap)>,
+    /// 画过的图：路径 + 位图，避免鼠标一动就重解码整张 JPEG。
+    /// 列表里会有好几张缩略图，所以按路径缓存最近几张，而不是只留一张
+    imgs: Vec<(String, ID2D1Bitmap)>,
 }
 
 impl Canvas {
@@ -160,7 +161,7 @@ impl Canvas {
                 px_w: px_w.max(1),
                 px_h: px_h.max(1),
                 fmts: Vec::new(),
-                img: None,
+                imgs: Vec::new(),
             };
             c.create_target();
             Some(c)
@@ -186,7 +187,7 @@ impl Canvas {
         };
         self.rt = self.factory.CreateHwndRenderTarget(&props, &hp).ok();
         // 换了渲染目标，旧位图就不能用了
-        self.img = None;
+        self.imgs.clear();
     }
 
     pub fn resize(&mut self, px_w: u32, px_h: u32) {
@@ -407,7 +408,6 @@ impl Canvas {
     }
 
     /// 把一张本地图片等比铺满给定矩形（居中裁切）。解不开就返回 false，调用方自己画占位
-    /// 把一张本地图片等比铺满给定矩形（居中裁切）。解不开就返回 false，调用方自己画占位
     pub fn image(&mut self, path: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
         if w <= 0.0 || h <= 0.0 {
             return false;
@@ -415,10 +415,11 @@ impl Canvas {
         unsafe {
             let Some(rt) = self.rt.as_ref() else { return false };
             // 同一张图反复重绘（鼠标划过就重画）不必重解码
-            let cached = match &self.img {
-                Some((p, b)) if p == path => Some(b.clone()),
-                _ => None,
-            };
+            let cached = self
+                .imgs
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, b)| b.clone());
             let (bmp, iw, ih) = match cached {
                 Some(b) => {
                     let sz = b.GetPixelSize();
@@ -426,7 +427,11 @@ impl Canvas {
                 }
                 None => {
                     let Some((b, iw, ih)) = decode(rt, path) else { return false };
-                    self.img = Some((path.to_string(), b.clone()));
+                    // 只留最近 12 张，够一屏缩略图用
+                    if self.imgs.len() >= 12 {
+                        self.imgs.remove(0);
+                    }
+                    self.imgs.push((path.to_string(), b.clone()));
                     (b, iw, ih)
                 }
             };

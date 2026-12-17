@@ -137,6 +137,10 @@ struct Hits {
     open_hist: [Rect; 10],
     /// 接力历史每行的「复制」按钮（文字类才有）
     copy_hist: [Rect; 10],
+    /// 接力历史每一行的整行区域，判断鼠标停在哪一行（用于悬浮显示完整内容）
+    hist_row: [Rect; 10],
+    /// 这一行的文字在屏幕上有没有被截断
+    hist_clip: [bool; 10],
     /// 接力历史右上角「清空」
     clear_hist: Rect,
 }
@@ -244,6 +248,48 @@ struct App {
     /// 设置页二级导航选中项：0 常规 / 1 设备互联
     set_sub: Mutex<u8>,
     last: Mutex<(u8, String, usize, usize, usize, usize)>,
+    /// 接力列表里鼠标停住的那一行：(行号(1 起，0 表示没停), 行顶, 行高, 起始毫秒, 已经弹出来了没)
+    tt: Mutex<(usize, f32, f32, u64, bool)>,
+}
+
+/// 接力记录被截断时，鼠标停住后浮出来的完整内容。
+/// 盖在列表上，宽度跟着列表走，太长的内容封顶 300 高
+fn draw_hist_tip(c: &mut Canvas, list_x: f32, list_w: f32, row_y: f32, row_h: f32, body: &str) {
+    let pad = 11.0;
+    let bw = (list_w - 24.0).min(452.0);
+    let inner = bw - pad * 2.0;
+    let th = c.wrap_h(body, 10.5, false, inner).min(300.0);
+    let bh = th + pad * 2.0;
+    let bx = list_x + 12.0;
+    let mut by = row_y + row_h + 6.0;
+    if by + bh > FOOT_Y - 10.0 {
+        // 下面放不开就翻到上面去
+        by = (row_y - 6.0 - bh).max(52.0);
+    }
+    c.round(bx + 1.0, by + 2.0, bw, bh, 8.0, 0xE3E6EA);
+    c.round(bx, by, bw, bh, 8.0, C_WHITE);
+    c.round_line(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 8.0, C_LINE, 1.0);
+    c.text(
+        body,
+        bx + pad,
+        by + pad,
+        inner,
+        th,
+        10.5,
+        false,
+        C_TEXT,
+        AL_LEFT,
+        VA_TOP,
+        true,
+        false,
+    );
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 unsafe fn wide(s: &str) -> Vec<u16> {
@@ -1047,10 +1093,20 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 } else {
                     hl.x + hl.w - 16.0
                 };
-                let tw = (text_right - (hl.x + 172.0)).max(40.0);
+                // 图片那一类给个缩略图（方形居中裁切，竖图也不会挤成一条），文字往右让
+                let mut tx = hl.x + 172.0;
+                if h.kind == 4 && !h.url.is_empty() {
+                    let ir = Rect::new(hl.x + 172.0, y + 4.0, 30.0, 30.0);
+                    c.round(ir.x - 1.0, ir.y - 1.0, ir.w + 2.0, ir.h + 2.0, 3.0, C_SOFT);
+                    if !c.image(&h.url, ir.x, ir.y, ir.w, ir.h) {
+                        c.round(ir.x, ir.y, ir.w, ir.h, 3.0, C_SOFT);
+                    }
+                    tx = ir.x + ir.w + 12.0;
+                }
+                let tw = (text_right - tx).max(40.0);
                 c.text(
                     &h.text,
-                    hl.x + 172.0,
+                    tx,
                     y,
                     tw,
                     hh,
@@ -1069,6 +1125,26 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 if can_copy {
                     hits.copy_hist[i] = copy_r;
                     btn_ghost(c, copy_r, "复制", hover == H_COPYH0 + i as u8, false);
+                }
+                hits.hist_row[i] = Rect::new(hl.x, y, hl.w, hh);
+                // 一行放不下（会走省略号）或者原文比摘要长，都算「有更多内容等着看」
+                hits.hist_clip[i] = c.wrap_h(&h.text, 11.0, false, tw) > 17.0;
+            }
+            // 鼠标在某一行停住半秒，就把这条被截断的内容完整浮出来
+            let tt = *app.tt.lock().unwrap();
+            if tt.0 > 0 && tt.4 {
+                let ri = tt.0 - 1;
+                if let Some(h) = hist.get(off + ri) {
+                    let body = if h.full.is_empty() {
+                        h.text.clone()
+                    } else {
+                        h.full.clone()
+                    };
+                    let more = hits.hist_clip.get(ri).copied().unwrap_or(false)
+                        || h.full.chars().count() > h.text.chars().count();
+                    if more && !body.is_empty() {
+                        draw_hist_tip(c, hl.x, hl.w, tt.1, tt.2, &body);
+                    }
                 }
             }
             // 记录比可视区多时，右侧给一条细滚动条，让人知道还能往下翻
@@ -2907,6 +2983,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 hist_off: Mutex::new(0),
                 set_sub: Mutex::new(0),
                 last: Mutex::new((255, String::new(), 0, 0, 0, 0)),
+                tt: Mutex::new((0, 0.0, 0.0, 0, false)),
             });
             let leaked = Box::into_raw(app);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, leaked as isize);
@@ -3035,19 +3112,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         show_relay_toast(app_ptr, r);
                     }
                 }
-                // 鼠标离开时收不到消息，定时重新算一次悬停
+                // 鼠标离开时收不到移动消息，定时兜底：刷新悬停高亮，并在光标真的出窗口后收起气泡
                 let mut p = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut p);
                 let mut cr = POINT { x: p.x, y: p.y };
                 ScreenToClient(hwnd, &mut cr);
-                let scale = app.dpi as f32 / 96.0;
+                let dpi_now = GetDpiForWindow(hwnd) as f32;
+                let scale = if dpi_now > 0.0 { dpi_now / 96.0 } else { 1.0 };
                 let (dx, dy) = (cr.x as f32 / scale, cr.y as f32 / scale);
                 let inside = dx >= 0.0 && dy >= 0.0 && dx <= LOG_W && dy <= LOG_H;
                 let want = if inside { app.hit.lock().unwrap().id(dx, dy) } else { H_NONE };
-                let mut h = app.hover.lock().unwrap();
-                if *h != want {
-                    *h = want;
-                    drop(h);
+                let mut repaint = false;
+                {
+                    let mut h = app.hover.lock().unwrap();
+                    if *h != want {
+                        *h = want;
+                        repaint = true;
+                    }
+                }
+                // 呼出由移动消息负责，这里只管「停够半秒」和「光标已经离开」两件事
+                {
+                    let mut tt = app.tt.lock().unwrap();
+                    if !inside && tt.4 {
+                        *tt = (0, 0.0, 38.0, now_ms(), false);
+                        repaint = true;
+                    } else if tt.0 > 0 && !tt.4 && now_ms().saturating_sub(tt.3) >= 500 {
+                        tt.4 = true;
+                        repaint = true;
+                    }
+                }
+                if repaint {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
 
@@ -3075,6 +3169,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     drop(last);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if app_ptr.is_null() {
+                return 0;
+            }
+            let app = &mut *app_ptr;
+            let dpi_now = GetDpiForWindow(hwnd) as f32;
+            let scale = if dpi_now > 0.0 { dpi_now / 96.0 } else { 1.0 };
+            let dx = (lp & 0xffff) as i16 as i32 as f32 / scale;
+            let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
+            let mut repaint = false;
+            let want = app.hit.lock().map(|h| h.id(dx, dy)).unwrap_or(H_NONE);
+            {
+                let mut hv = app.hover.lock().unwrap();
+                if *hv != want {
+                    *hv = want;
+                    repaint = true;
+                }
+            }
+            // 接力列表：停在哪一行记下来，计时交给定时器
+            let (mut row, mut ry) = (0usize, 0.0f32);
+            if *app.page.lock().unwrap() == 2 {
+                if let Ok(hs) = app.hit.lock() {
+                    for (i, r) in hs.hist_row.iter().enumerate() {
+                        if r.w > 0.0 && r.has(dx, dy) {
+                            row = i + 1;
+                            ry = r.y;
+                            break;
+                        }
+                    }
+                }
+            }
+            {
+                let mut tt = app.tt.lock().unwrap();
+                if tt.0 != row {
+                    *tt = (row, ry, 38.0, now_ms(), false);
+                    repaint = true;
+                }
+            }
+            if repaint {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
