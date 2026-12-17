@@ -261,8 +261,8 @@ struct App {
     stamp: Mutex<String>,
     rows: Mutex<Vec<Row>>,
     recv_dir: PathBuf,
-    /// 最近接力翻了多远（0 表示停在最新一条）
-    hist_off: Mutex<usize>,
+    /// 接力列表滚上去多少像素（0 表示停在最新一条、顶到最上面）
+    hist_scroll: Mutex<f32>,
     /// 设置页二级导航选中项：0 常规 / 1 设备互联
     set_sub: Mutex<u8>,
     last: Mutex<(u8, String, usize, usize, usize, usize)>,
@@ -1223,13 +1223,25 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 C_MUTE,
             );
         } else {
-            let off = (*app.hist_off.lock().unwrap()).min(total.saturating_sub(1));
-            // 从 off 往后按每行实际高度往下排。能露多少画多少：
-            // 只剩半行也画，露出半截比在底下留一片空白更好，多出来的部分靠 clip 裁掉
+            // 滚动按像素算：一格永远是同一段距离，不随行高、条目多少变。
+            // 到底就是最后一条贴着卡片下边，下面不留空白
+            let total_h: f32 = hist
+                .iter()
+                .map(|h| row_h(h.kind, !h.url.is_empty()))
+                .sum();
+            let max_scroll = (total_h - avail).max(0.0);
+            let sc = (*app.hist_scroll.lock().unwrap()).clamp(0.0, max_scroll);
+            *app.hist_scroll.lock().unwrap() = sc;
+            // 从「顶部去掉 sc」的位置往下排，整行落在视区外的跳过，
+            // 剩半行也画，多出来的靠 clip 裁掉
             let mut ys: Vec<(usize, f32, f32)> = Vec::new();
-            let mut yy = top;
-            for (i, h) in hist.iter().enumerate().skip(off) {
+            let mut yy = top - sc;
+            for (i, h) in hist.iter().enumerate() {
                 let rh = row_h(h.kind, !h.url.is_empty());
+                if yy + rh <= top + 1.0 {
+                    yy += rh;
+                    continue;
+                }
                 if yy >= top + avail - 2.0 {
                     break;
                 }
@@ -1239,8 +1251,6 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     break;
                 }
             }
-            let vis = ys.len().max(1);
-            let max_off = total.saturating_sub(vis);
             let hl = Rect::new(cx, top, cw, avail);
             c.round(hl.x, hl.y, hl.w, hl.h, 10.0, C_WHITE);
             c.round_line(hl.x + 0.5, hl.y + 0.5, hl.w - 1.0, hl.h - 1.0, 10.0, C_LINE, 1.0);
@@ -3318,7 +3328,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 stamp: Mutex::new(String::new()),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
-                hist_off: Mutex::new(0),
+                hist_scroll: Mutex::new(0.0),
                 set_sub: Mutex::new(0),
                 last: Mutex::new((255, String::new(), 0, 0, 0, 0)),
                 tt: Mutex::new((0, 0.0, 0.0, 0, false)),
@@ -3517,7 +3527,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 {
                     // 来新记录了就跳回最新一条，别让人停在旧位置
                     if last.5 != hist_n {
-                        *app.hist_off.lock().unwrap() = 0;
+                        *app.hist_scroll.lock().unwrap() = 0.0;
                     }
                     *last = (phase, stamp, qr_n, tip_len, page, hist_n);
                     drop(last);
@@ -3579,13 +3589,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let delta = ((wp >> 16) & 0xffff) as i16 as i32;
-            let step = (delta / 120) as i32;
-            let total = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
-            // 允许一直滚到最后一条，能排几行由绘制时按实际行高算
-            let max_off = total.saturating_sub(1) as i32;
-            let mut off = app.hist_off.lock().unwrap();
-            *off = (*off as i32 - step).clamp(0, max_off) as usize;
-            drop(off);
+            // 一格滚固定距离，跟条目多少、行高都没关系
+            let notches = delta as f32 / 120.0;
+            let mut sc = app.hist_scroll.lock().unwrap();
+            *sc = (*sc - notches * 96.0).max(0.0);
+            drop(sc);
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
