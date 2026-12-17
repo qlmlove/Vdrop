@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -112,6 +112,8 @@ impl Shared {
     pub fn new() -> Arc<Self> {
         let cfg = Config::load();
         let phone_dir = cfg.phone_dir.clone();
+        // 手机连 PC 的 relay/vdfs 口，先把监听开起来并报给手机
+        spawn_relay_probe();
         // 上次连过的设备只记地址：真正的会话 token 每次由 10191 预握手现取，
         // 老会话讲完就废，不存在“存着下次接着用”这回事
         let last_ip = cfg.last_ip.clone();
@@ -727,6 +729,421 @@ pub fn ws_connect(ip: &str, token: &str) -> Result<StreamOwned<ClientConnection,
     Ok(io)
 }
 
+pub use std::sync::atomic::AtomicU16 as PortSlot;
+
+/// 官方常量：PC 侧 relay 监听 8904、vdfs 监听 5679；手机侧对应 8903 与 5678。
+/// 图片剪贴板是手机主动连电脑这两个口，方向和主连接相反
+pub static RELAY_BIND: AtomicU16 = AtomicU16::new(0);
+pub static VDFS_BIND: AtomicU16 = AtomicU16::new(0);
+/// 8904 上现在有没有手机挂着。有才算 relay 连上，这时才能告诉手机 1
+pub static RELAY_LIVE: AtomicBool = AtomicBool::new(false);
+/// 本次会话手机下发的链路密钥（SHADOW_LIKE 里的 key/iv），relay 载荷用它加密
+pub static SESS_KEY: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// 上一次报给手机的 relay 状态，变了才重报，别每轮回一次
+pub static RELAY_TOLD: AtomicBool = AtomicBool::new(false);
+/// 8904 包头里的源/目标设备号（各 6 位），发心跳包要用
+pub static PC_DEVID: Mutex<Option<String>> = Mutex::new(None);
+pub static PHONE_DEVID: Mutex<Option<String>> = Mutex::new(None);
+
+/// 8904 的心跳：8 字节大端总长 + 30 字节包头，business=101，载荷为空
+fn relay_heartbeat(src: &str, dst: &str) -> Vec<u8> {
+    let mut p = vec![0u8; 38];
+    p[0..8].copy_from_slice(&30u64.to_be_bytes());
+    p[8] = 1;
+    for (i, b) in src.as_bytes().iter().take(6).enumerate() {
+        p[9 + i] = *b;
+    }
+    for (i, b) in dst.as_bytes().iter().take(6).enumerate() {
+        p[15 + i] = *b;
+    }
+    p[21] = 101;
+    p
+}
+
+fn spawn_relay_probe() {
+    // 8904 上的载荷是加密的，密钥由官方 relay 内部派生，外部拿不到。
+    // 官方 relay 会把剪贴板事件通过本机 9199 抛给官方主程序（on_clipboard_event），
+    // 图片才落得进系统剪贴板。所以这个端口交给官方 relay，我们不再自己解析。
+    if delegate_relay() {
+        // relay 退到 8906，我们自己占 8904 做透明桥接：
+        // 手机照常连 8904，数据原样转给 relay，同时把字节记下来。
+        spawn_relay_bridge();
+    } else {
+        // 自己占 8904；万一 8906 上有 relay 就顺手桥接过去，没有就只记录
+        spawn_ws_probe(&RELAY_BIND, 8904, "relay", Some(8906));
+    }
+    // 5679 完全归官方 vdfsServer（手机拉着图片时要连它）。
+    // 我们只是把这个端口号报给手机，自己不去听，抢了 IPv4 那一半会把手机的文件请求接死。
+    log("[vdfs] 5679 交给官方 vdfsServer，不监听");
+}
+
+/// 把 8904 让给官方 vivorelay。已经有 relay 占着就直接复用，没有就拉一个起来。
+fn delegate_relay() -> bool {
+    const RELAY_EXE: &str = r"C:\Program Files (x86)\pcsuite\vivorelay\vivorelay.exe";
+    const URL: &str = "/keyboardMouseCoordination?hashId=keyboardMouseCoordination";
+
+    // 调试用：VDROP_RELAY_SELF=1 时不委托，自己占 8904 抓包
+    if std::env::var("VDROP_RELAY_SELF").is_ok() {
+        log("[relay] VDROP_RELAY_SELF 生效，自己监听 8904");
+        return false;
+    }
+
+    if std::net::TcpListener::bind(("127.0.0.1", 8906)).is_err() {
+        log("[relay] 8906 已被占用，直接复用");
+        return true;
+    }
+    if !std::path::Path::new(RELAY_EXE).exists() {
+        log("[relay] 没装官方套件，退回自己监听");
+        return false;
+    }
+    let log_dir = std::env::var("APPDATA")
+        .map(|a| format!("{a}\\pcsuite\\log\\vdrop_relay"))
+        .unwrap_or_else(|_| ".".to_string());
+    let _ = std::fs::create_dir_all(&log_dir);
+    match std::process::Command::new(RELAY_EXE)
+        .args(["--url", URL, "--port", "9199", "--listenport", "8906", "--log"])
+        .arg(&log_dir)
+        // 官方启动时带这个，relay 的解密密钥从这里加载，少了它一律 DataDecrypte faild
+        .args(["--libs", r"C:\Program Files (x86)\pcsuite\libs"])
+        .spawn()
+    {
+        Ok(mut c) => {
+            // relay 遇到过 delay-load 起不来的情况，起来后没真的监听就得让位
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            if std::net::TcpStream::connect(("127.0.0.1", 8906)).is_ok() {
+                log(&format!("[relay] 已拉起官方 relay（pid {}）到 8906", c.id()));
+                true
+            } else {
+                log("[relay] relay 没监听 8906，退回自己监听 8904");
+                let _ = c.kill();
+                false
+            }
+        }
+        Err(e) => {
+            log(&format!("[relay] 官方 relay 起不来：{e}"));
+            false
+        }
+    }
+}
+
+/// 8904 -> 127.0.0.1:8906 的透明桥接，上行下行都留一份原始字节
+fn spawn_relay_bridge() {
+    std::thread::spawn(move || {
+        let listen = match std::net::TcpListener::bind(("0.0.0.0", 8904u16)) {
+            Ok(l) => l,
+            Err(e) => {
+                log(&format!("[relay] 桥接绑定 8904 失败: {e}"));
+                return;
+            }
+        };
+        RELAY_BIND.store(8904, Ordering::Relaxed);
+        log("[relay] 桥接 8904 -> 127.0.0.1:8906");
+        let base = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        for conn in listen.incoming() {
+            let Ok(s) = conn else { continue };
+            let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+            log(&format!("[relay] 连接来自 {peer}"));
+            let base_thread = base.clone();
+            std::thread::spawn(move || {
+                let Ok(up) = std::net::TcpStream::connect(("127.0.0.1", 8906u16)) else {
+                    log("[relay] 转接 8906 失败，relay 没在跑");
+                    return;
+                };
+                let _ = s.set_nodelay(true);
+                let _ = up.set_nodelay(true);
+                RELAY_LIVE.store(true, Ordering::Relaxed);
+                struct Off;
+                impl Drop for Off {
+                    fn drop(&mut self) {
+                        RELAY_LIVE.store(false, Ordering::Relaxed);
+                    }
+                }
+                let _off = Off;
+                let (s2, up2) = match (s.try_clone(), up.try_clone()) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => return,
+                };
+                let path_up = base_thread.join("relay_up.bin");
+                let path_down = base_thread.join("relay_down.bin");
+                let down = std::thread::spawn(move || {
+                    relay_pump(up2, s2, path_down);
+                });
+                relay_pump(s, up, path_up);
+                let _ = down.join();
+                log("[relay] 桥接断开");
+            });
+        }
+    });
+}
+
+fn relay_pump(mut from: std::net::TcpStream, mut to: std::net::TcpStream, path: std::path::PathBuf) {
+    let mut f = std::fs::File::create(&path).ok();
+    let mut buf = [0u8; 16384];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Err(_) => break,
+            Ok(n) => {
+                if let Some(h) = f.as_mut() {
+                    let _ = h.write_all(&buf[..n]);
+                }
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Both);
+}
+
+fn spawn_ws_probe(slot: &'static AtomicU16, port: u16, tag: &'static str, fwd: Option<u16>) {
+    std::thread::spawn(move || {
+        let listen = match std::net::TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                // 端口被占（官方 relay 在跑时就是这样），照样把这个端口号报给手机，
+                // 让手机连到那边去，我们只看它发什么
+                slot.store(port, Ordering::Relaxed);
+                if tag == "relay" {
+                    // 外面有 relay 在听，对手机来说这条路是通的
+                    RELAY_LIVE.store(true, Ordering::Relaxed);
+                }
+                log(&format!("[{tag}] 绑定 {port} 失败: {e}，仍按 {port} 上报"));
+                return;
+            }
+        };
+        slot.store(port, Ordering::Relaxed);
+        log(&format!("[{tag}] 监听 {port}"));
+        if tag == "relay" {
+            // 自己能听 8904，就说明这条通道是通的，得对手机报 1，否则它不往这儿连
+            RELAY_LIVE.store(true, Ordering::Relaxed);
+        }
+        for conn in listen.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+            log(&format!("[{tag}] 连接来自 {peer}"));
+            if tag == "relay" {
+                // 抓包文件只留本次会话的，别和上一次的混在一起
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        let _ = std::fs::File::create(dir.join("relay_capture.bin"));
+                    }
+                }
+                match SESS_KEY.lock().unwrap().as_ref() {
+                    Some((k, i)) => log(&format!("[{tag}] 本次会话密钥 key={k} iv={i}")),
+                    None => log(&format!("[{tag}] 还没收到手机下发的会话密钥")),
+                }
+            }
+            if tag == "relay" {
+                // 手机挂上来了，这时候才能对手机说 relay 已连接
+                RELAY_LIVE.store(true, Ordering::Relaxed);
+            }
+            // 8906 上有官方 relay 就整条转过去，顺手把上下行原始字节留一份
+            if let Some(fp) = fwd {
+                if let Ok(up) = std::net::TcpStream::connect(("127.0.0.1", fp)) {
+                    log(&format!("[{tag}] {fp} 有 relay，桥接并记录"));
+                    let _ = s.set_nodelay(true);
+                    let _ = up.set_nodelay(true);
+                    let base = std::env::current_exe()
+                        .ok()
+                        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    let (s2, up2) = match (s.try_clone(), up.try_clone()) {
+                        (Ok(a), Ok(b)) => (a, b),
+                        _ => return,
+                    };
+                    let path_up = base.join("relay_up.bin");
+                    let path_down = base.join("relay_down.bin");
+                    let down = std::thread::spawn(move || {
+                        relay_pump(up2, s2, path_down);
+                    });
+                    relay_pump(s, up, path_up);
+                    let _ = down.join();
+                    log(&format!("[{tag}] 桥接断开"));
+                    continue;
+                }
+                log(&format!("[{tag}] {fp} 没 relay，只记录"));
+            }
+            if tag == "relay" {
+                // 只读不回的话手机认为这条路是死的，复制时就不往这儿发了。
+                // 按官方节奏给它灌 business=101 空包，让它认这条通道。
+                let src = PC_DEVID.lock().unwrap().clone().unwrap_or_default();
+                let dst = PHONE_DEVID.lock().unwrap().clone().unwrap_or_default();
+                if let Ok(mut w) = s.try_clone() {
+                    std::thread::spawn(move || loop {
+                        if w.write_all(&relay_heartbeat(&src, &dst)).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(5));
+                    });
+                }
+            }
+            std::thread::spawn(move || {
+                // 这条连接一断，relay 就算掉线，得让手机知道
+                struct Off(bool);
+                impl Drop for Off {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            RELAY_LIVE.store(false, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let _off = Off(tag == "relay");
+                // 官方 relay 的线上格式：TCP 上直接跑「30 字节包头 + 载荷」，
+                // 包里带 ver / business / 长度。这里把原始字节全记下来，按包头切包
+                let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 16384];
+                let mut total = 0usize;
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) => {
+                            log(&format!("[{tag}] 对端关闭，共收 {total}B"));
+                            return;
+                        }
+                        Ok(n) => {
+                            total += n;
+                            let show = n.min(64);
+                            let hex: String = chunk[..show]
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let txt: String = chunk[..n.min(300)]
+                                .iter()
+                                .map(|&b| if (32..127).contains(&b) { b as char } else { '.' })
+                                .collect();
+                            log(&format!("[{tag}] <- {n}B 累计{total} hex={hex} text={txt}"));
+                            if tag == "relay" {
+                                // 每收到一个包就立刻回一个心跳，让手机确认这条路是活的
+                                let psrc = PC_DEVID.lock().unwrap().clone().unwrap_or_default();
+                                let pdst = PHONE_DEVID.lock().unwrap().clone().unwrap_or_default();
+                                let _ = s.write_all(&relay_heartbeat(&psrc, &pdst));
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            // 流格式：[8 字节大端总长][30 字节包头][载荷]
+                            // 包头：ver(1) src(6) dst(6) business(1) mark(4) msgId(8) len(4)
+                            // 载荷是 AES 密文，整包落盘留着离线解密
+                            while buf.len() >= 8 {
+                                let total_len = u64::from_be_bytes([
+                                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                                ]) as usize;
+                                if total_len == 0 || total_len > 32 * 1024 * 1024 {
+                                    log(&format!("[{tag}] 长度字段离谱({total_len})，丢缓冲"));
+                                    buf.clear();
+                                    break;
+                                }
+                                if buf.len() < 8 + total_len {
+                                    break;
+                                }
+                                let pkt = buf[8..8 + total_len].to_vec();
+                                if pkt.len() >= 30 {
+                                    let ver = pkt[0];
+                                    let src = String::from_utf8_lossy(&pkt[1..7]).to_string();
+                                    let dst = String::from_utf8_lossy(&pkt[7..13]).to_string();
+                                    let business = pkt[13];
+                                    let nlen =
+                                        u32::from_be_bytes([pkt[26], pkt[27], pkt[28], pkt[29]]) as usize;
+                                    log(&format!(
+                                        "[{tag}] 包 ver={ver} {src}->{dst} business={business} len={nlen} 实收{}",
+                                        pkt.len() - 30
+                                    ));
+                                    if let Ok(exe) = std::env::current_exe() {
+                                        if let Some(dir) = exe.parent() {
+                                            if let Ok(mut fh) = std::fs::OpenOptions::new()
+                                                .create(true)
+                                                .append(true)
+                                                .open(dir.join("relay_capture.bin"))
+                                            {
+                                                let _ = fh.write_all(&pkt);
+                                            }
+                                        }
+                                    }
+                                }
+                                buf.drain(..8 + total_len);
+                            }
+                        }
+                        Err(e) if is_would_block(&e) => continue,
+                        Err(_) => return,
+                    }
+                }            });
+        }
+    });
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for i in 0..5 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+fn ws_accept(key: &str) -> String {
+    let mut d = key.as_bytes().to_vec();
+    d.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    b64(&sha1(&d))
+}
+
 enum Frame {
     More,
     Data(u8, Vec<u8>),
@@ -825,6 +1242,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
     let _ = io.sock.set_read_timeout(Some(Duration::from_millis(500)));
     let mut buf: Vec<u8> = Vec::new();
     let mut last_hb = std::time::Instant::now() - HB_INTERVAL;
+    let mut last_relay_say = std::time::Instant::now() - Duration::from_secs(60);
 
     loop {
         if sh.stop.load(Ordering::Relaxed) || sh.want_drop.load(Ordering::Relaxed) {
@@ -840,6 +1258,23 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
             }
             let _ = io.flush();
             last_hb = std::time::Instant::now();
+        }
+
+        // relay（8904）上是不是挂着手机，有变化就告诉手机一声。
+        // 发 0 的时候手机认为接力通道没起来，图片剪贴板不会推到这条通道上。
+        // 手机那边对这条状态有时效，没变化也隔一会儿重报一次
+        let live = RELAY_LIVE.load(Ordering::Relaxed);
+        let stale = last_relay_say.elapsed() >= Duration::from_secs(15);
+        if live != RELAY_TOLD.load(Ordering::Relaxed) || (live && stale) {
+            RELAY_TOLD.store(live, Ordering::Relaxed);
+            last_relay_say = std::time::Instant::now();
+            if let Ok(mut q) = sh.outbox.lock() {
+                q.push(if live {
+                    "RELAY_CONNECT_STATUS:1".to_string()
+                } else {
+                    "RELAY_CONNECT_STATUS:0".to_string()
+                });
+            }
         }
 
         // 把别的线程想发给手机的消息发出去（比如接收完成回执）
@@ -892,6 +1327,33 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                         let text = String::from_utf8_lossy(&payload).to_string();
                         let brief: String = text.chars().take(2000).collect();
                         log(&format!("[ws] <- {brief}"));
+                        // 手机在 SHADOW_LIKE 里下发本次会话的链路密钥，relay 载荷就靠它解密。
+                        // 存下来，8904 收到包时才能对上号（每连一次都会变）
+                        if let Some(rest) = text.split_once("SHADOW_LIKE:").map(|x| x.1) {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest.trim()) {
+                                let kv = v
+                                    .get("data")
+                                    .and_then(|d| d.get("mobileDeviceInfo"))
+                                    .and_then(|m| {
+                                        let k = m.get("key").and_then(|x| x.as_str())?;
+                                        let i = m.get("iv").and_then(|x| x.as_str())?;
+                                        Some((k.to_string(), i.to_string()))
+                                    });
+                                if let Some(kv) = kv {
+                                    log(&format!("[ws] 会话密钥 key={} iv={}", kv.0, kv.1));
+                                    *SESS_KEY.lock().unwrap() = Some(kv);
+                                }
+                                let mid = v
+                                    .get("data")
+                                    .and_then(|d| d.get("mobileDeviceInfo"))
+                                    .and_then(|m| m.get("mobileDeviceId"))
+                                    .and_then(|x| x.as_str())
+                                    .map(String::from);
+                                if let Some(mid) = mid {
+                                    *PHONE_DEVID.lock().unwrap() = Some(mid);
+                                }
+                            }
+                        }
                         if text.contains("UPDATE_DEVICE_INFO") {
                             let name = serde_json::from_str::<serde_json::Value>(
                                 text.split_once("UPDATE_DEVICE_INFO:")
@@ -1774,8 +2236,35 @@ fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
         (c.device.clone(), c.name.clone(), c.account_open_id.clone(), c.account_name.clone())
     };
     let short: String = device.chars().take(6).collect();
+    *PC_DEVID.lock().unwrap() = Some(short.clone());
     // 免扫码直连拿到的会话，手机侧记的是 WLAN；扫码进来的记 SCAN
     let ctype = if sh.pair_mode.load(Ordering::Relaxed) { "WLAN" } else { "SCAN" };
+    // 官方 appInfo 报的是 PC 侧端口：relay 8904、vdfs 5679，手机反连这两个口。
+    // super_clipboard 条目必须带 switchEnable，不带的话手机当成「关着」，复制图片时什么都不推
+    let rp = RELAY_BIND.load(Ordering::Relaxed);
+    let vp = VDFS_BIND.load(Ordering::Relaxed);
+    let mut apps = Vec::new();
+    if vp > 0 {
+        apps.push(serde_json::json!({
+            "appName": "vdfs",
+            "port": vp,
+            "version": 3
+        }));
+    }
+    if rp > 0 {
+        apps.push(serde_json::json!({
+            "appName": "anywhere_control",
+            "port": rp,
+            "version": 100
+        }));
+        apps.push(serde_json::json!({
+            "appName": "super_clipboard",
+            "switchEnable": true,
+            "port": rp,
+            "version": 100
+        }));
+    }
+    apps.push(serde_json::json!({"appName": "vivo_relay", "version": 1}));
     let body = serde_json::json!({
         "type": "startup",
         "data": {
@@ -1790,11 +2279,7 @@ fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
                 "accountName": account,
                 "connectType": ctype,
             },
-            "appInfo": [
-                // 官方在这条 startup 里报的是 PC 侧各服务的监听端口。
-                // 我们只声明接力这一项，别的服务没有对外监听就不往上报。
-                {"appName": "vivo_relay", "version": 1}
-            ],
+            "appInfo": apps,
         }
     });
     format!("SHADOW_LIKE:{body}")
@@ -2031,9 +2516,14 @@ pub fn spawn(sh: Arc<Shared>) {
                         q.push(pc_config(&sh));
                         q.push(shadow_like(&sh, &ip));
                         q.push(shadow_ready());
-                        // 我们没有官方的 vivorelay（8904 那条接力通道），所以这里如实说 0：
-                        // 报 1 的话手机以为接力通道已连上，剪贴板就不走 ws 了，两边都收不到
-                        q.push("RELAY_CONNECT_STATUS:0".to_string());
+                        // relay 真的连上（手机挂在 8904）才报 1；否则报 0，手机就不往这条通道推图片
+                        let live = RELAY_LIVE.load(Ordering::Relaxed);
+                        RELAY_TOLD.store(live, Ordering::Relaxed);
+                        q.push(if live {
+                            "RELAY_CONNECT_STATUS:1".to_string()
+                        } else {
+                            "RELAY_CONNECT_STATUS:0".to_string()
+                        });
                     }
                     sh.relay_brower.store(false, Ordering::Relaxed);
                     sh.relay_clip.store(false, Ordering::Relaxed);
