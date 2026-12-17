@@ -1136,11 +1136,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
                 if *link {
                     // 官方原话下面那条蓝字，点了直接开 Windows 的通知设置
-                    // 宽度按字号缩放：文字是 6 个字，别让它被省略成「前往系统…」
-                    let lw = 78.0 * fsc;
-                    let lr = Rect::new(tx, dy, lw, 17.0 * fsc);
+                    // 不省略：这行就六个字，宁可框宽一点也不能出现「…」
+                    let lr = Rect::new(tx, dy, 78.0 * fsc, 17.0 * fsc);
                     hits.noti_set = lr;
-                    c.left(
+                    c.text(
                         "前往系统设置",
                         lr.x,
                         lr.y,
@@ -1149,6 +1148,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                         9.5,
                         false,
                         if hover == H_NOTI_SET { C_ACCENT_DOWN } else { C_ACCENT },
+                        AL_LEFT,
+                        VA_MID,
+                        false,
+                        false,
                     );
                 }
                 let r = Rect::new(card.x + card.w - 12.0 - 40.0, y + 14.0, 40.0, 22.0);
