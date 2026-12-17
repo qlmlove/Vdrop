@@ -254,6 +254,9 @@ struct App {
     toast: Mutex<(String, u8)>,
     /// 状态栏那句话是什么时候发生的
     stamp: Mutex<String>,
+    /// 状态栏那条 toast 是几点几分落下的（毫秒时间戳），到点就自己退场，
+    /// 否则「已断开连接」这种旧提示会一直压着后面的连接状态
+    toast_ms: Mutex<u64>,
     rows: Mutex<Vec<Row>>,
     recv_dir: PathBuf,
     /// 最近接力翻了多远（0 表示停在最新一条）
@@ -865,7 +868,15 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     false,
                 );
                 hits.resume = Rect::new(rcard.x + 18.0, btn_y, inner, 36.0);
-                btn_primary(c, hits.resume, "连接这台设备", true, hover == H_RESUME);
+                // 连接中就把按钮本身也变成「正在连接…」，点了有没有反应一眼看得出
+                let busy = phase == 1;
+                btn_primary(
+                    c,
+                    hits.resume,
+                    if busy { "正在连接…" } else { "连接这台设备" },
+                    !busy,
+                    hover == H_RESUME,
+                );
             }
         }
     } else if page == 1 {
@@ -1380,24 +1391,30 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         let g = app.toast.lock().unwrap();
         (g.0.clone(), g.1)
     };
-    let (text, col) = if !tip.is_empty() {
-        (tip, C_DIM)
+    let (text, col, stamped) = if !tip.is_empty() {
+        (tip, C_DIM, true)
+    } else if phase == 1 && !msg.is_empty() {
+        // 正在连接：这句话压过旧 toast。点了「连接这台设备」得立刻看得出有没有反应
+        (msg, C_ACCENT, false)
     } else if !toast.is_empty() {
         let col = match kind {
             1 => C_OK,
             2 => C_ERR,
             _ => C_MUTE,
         };
-        (toast, col)
+        (toast, col, true)
+    } else if phase == 3 && !msg.is_empty() {
+        // 连不上：原因留在状态栏，直到下一次点连接
+        (msg, C_ERR, false)
     } else {
-        (String::new(), C_DIM)
+        (String::new(), C_DIM, false)
     };
     if !text.is_empty() {
         let stamp = app.stamp.lock().map(|s| s.clone()).unwrap_or_default();
-        let line = if stamp.is_empty() {
-            text
-        } else {
+        let line = if stamped && !stamp.is_empty() {
             format!("【{stamp}：{text}】")
+        } else {
+            text
         };
         c.left(&line, cx, foot_y, cw, FOOT_BAR_H, 10.5, false, col);
     }
@@ -3293,6 +3310,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 tip: Mutex::new(String::new()),
                 toast: Mutex::new((String::new(), 0)),
                 stamp: Mutex::new(String::new()),
+                toast_ms: Mutex::new(0),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
                 hist_off: Mutex::new(0),
@@ -3381,12 +3399,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         // 空消息 = 清掉上一次的提示，别让旧结果一直挂在状态栏
                         *app.toast.lock().unwrap() = (String::new(), 0);
                         *app.stamp.lock().unwrap() = String::new();
+                        *app.toast_ms.lock().unwrap() = 0;
                     } else {
                         *app.tip.lock().unwrap() = String::new();
                         *app.toast.lock().unwrap() = (text.clone(), kind);
                         *app.stamp.lock().unwrap() = now_hhmmss();
+                        *app.toast_ms.lock().unwrap() = now_ms();
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                // 状态栏那句话只留几秒，之后让位给连接状态
+                {
+                    let born = *app.toast_ms.lock().unwrap();
+                    if born > 0 && now_ms().saturating_sub(born) > 6000 {
+                        let had = !app.toast.lock().unwrap().0.is_empty();
+                        *app.toast.lock().unwrap() = (String::new(), 0);
+                        *app.stamp.lock().unwrap() = String::new();
+                        *app.toast_ms.lock().unwrap() = 0;
+                        if had {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
                 }
                 // [临时调试] 没手机时验证系统通知通道，验完删除
                 {
@@ -3801,6 +3834,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let app = &*app_ptr;
                 set_tip(app, "只支持拖入文件，不支持文件夹".into());
                 *app.toast.lock().unwrap() = ("只支持拖入文件，不支持文件夹".into(), 2);
+                *app.stamp.lock().unwrap() = now_hhmmss();
+                *app.toast_ms.lock().unwrap() = now_ms();
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
@@ -3816,6 +3851,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 set_tip(app, String::new());
                 *app.toast.lock().unwrap() = (shown, if ok { 1 } else { 2 });
                 *app.stamp.lock().unwrap() = now_hhmmss();
+                *app.toast_ms.lock().unwrap() = now_ms();
                 let mut rows = app.rows.lock().unwrap();
                 for r in rows.iter_mut() {
                     if r.status == 0 {

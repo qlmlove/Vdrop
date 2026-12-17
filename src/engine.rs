@@ -78,10 +78,6 @@ pub struct Shared {
     /// 用户点了“断开连接”，保活线程看到就主动关闭 WS
     pub want_drop: AtomicBool,
     pub stop: AtomicBool,
-    /// 免扫码重连时待尝试的地址（手机换 IP 后由局域网扫描填进来）
-    pub resume_q: Mutex<Vec<String>>,
-    /// 这一轮重连是否已经扫过局域网，避免每次失败都扫
-    pub swept: AtomicBool,
     /// 本次连接是否已经告诉手机「电脑能接浏览器链接」
     pub relay_brower: AtomicBool,
     /// 最近一次从手机接过来的链接
@@ -137,8 +133,6 @@ impl Shared {
             want_pair: AtomicBool::new(false),
             want_drop: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            resume_q: Mutex::new(Vec::new()),
-            swept: AtomicBool::new(false),
             relay_brower: AtomicBool::new(false),
             last_link: Mutex::new(String::new()),
             pair_mode: AtomicBool::new(false),
@@ -169,8 +163,6 @@ impl Shared {
         }
         *self.ip.lock().unwrap() = ip.clone();
         *self.token.lock().unwrap() = String::new();
-        self.resume_q.lock().unwrap().clear();
-        self.swept.store(false, Ordering::Relaxed);
         Some(if name.is_empty() { ip } else { name })
     }
 
@@ -1795,51 +1787,6 @@ fn shadow_ready() -> String {
         .to_string()
 }
 
-/// 本机所在网段的前三段，例如 192.168.1
-fn lan_prefix() -> Option<String> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    // 不会真的发包，只是让系统选一条出口路由，从而拿到本机内网地址
-    s.connect("223.5.5.5:80").ok()?;
-    match s.local_addr().ok()?.ip() {
-        std::net::IpAddr::V4(v) => {
-            let o = v.octets();
-            Some(format!("{}.{}.{}", o[0], o[1], o[2]))
-        }
-        _ => None,
-    }
-}
-
-/// 扫一遍本网段，找出开着 10191 的地址（手机换了 IP 时靠这个找回来）。
-/// 探的是常开的叫醒端口，不是只在会话期间才开的 10380。
-fn sweep_phone(skip: &str) -> Vec<String> {
-    let Some(prefix) = lan_prefix() else { return Vec::new() };
-    // 本机在这张网卡上的地址必须跳过：官方办公套件的常驻服务（vivoesService_x64）
-    // 就监听在 10191，扫到它会当成手机去发一次免扫码握手，官方客户端那边
-    // 就会弹出一个莫名其妙的连接请求。手机锁屏连不上时最容易走到这一步。
-    let me = local_ip("223.5.5.5");
-    let (tx, rx) = std::sync::mpsc::channel();
-    for h in 1..255u32 {
-        let ip = format!("{prefix}.{h}");
-        if ip == skip || ip == "127.0.0.1" || (!me.is_empty() && ip == me) {
-            continue;
-        }
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            if let Ok(addr) = format!("{ip}:{HANDSHAKE_PORT}").parse::<std::net::SocketAddr>() {
-                if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(260)).is_ok() {
-                    let _ = tx.send(ip);
-                }
-            }
-        });
-    }
-    drop(tx);
-    let mut out = Vec::new();
-    while let Ok(ip) = rx.recv_timeout(Duration::from_millis(1200)) {
-        out.push(ip);
-    }
-    out
-}
-
 /// 手机的“叫醒”端口：常开，只有 PC 主动连它、并当场拿到允许，手机才会把 10380 开起来。
 const HANDSHAKE_PORT: u16 = 10191;
 /// 帧头：10 字节魔数 + 4 字节大端长度 + JSON 正文
@@ -2009,18 +1956,19 @@ pub fn spawn(sh: Arc<Shared>) {
                     }
                     Err(e) => {
                         log(&format!("[hs] 预握手失败: {e}"));
-                        // 手机明确拒绝：再扫网段、再试都没意义，直接把结果告诉用户
+                        // 手机关了屏、IP 换了、人不在家，都是「连不上」，连不上就是连不上：
+                        // 不再去扫网段试别的地址——那会把同网段别人的手机当成目标，
+                        // 对方手机上无缘无故弹一次连接请求
                         if let Some(why) = e.strip_prefix("拒绝|") {
                             *sh.ip.lock().unwrap() = String::new();
-                            sh.resume_q.lock().unwrap().clear();
-                            sh.swept.store(false, Ordering::Relaxed);
                             sh.set_state(3, why);
                             // 结果只走状态栏左侧那条提示，不往页面里写
                             *sh.notice.lock().unwrap() = Some((why.to_string(), 2));
                             std::thread::sleep(Duration::from_millis(300));
                             continue;
                         }
-                        // 手机可能换了 IP（DHCP 重分配/从别处回家）
+                        // 手机可能换了 IP（DHCP 重分配/从别处回家），这一步只问自己账号
+                        // 绑定的设备地址，不会碰别人
                         let sid = sh.sid.lock().map(|s| s.clone()).unwrap_or_default();
                         let mut moved = false;
                         if !sid.is_empty() {
@@ -2036,28 +1984,9 @@ pub fn spawn(sh: Arc<Shared>) {
                         if moved {
                             continue;
                         }
-                        // 再扫一遍本网段，找开着 10191 的手机
-                        let mut next = None;
-                        if !sh.swept.swap(true, Ordering::Relaxed) {
-                            let hosts = sweep_phone(&ip);
-                            log(&format!("[hs] 局域网扫到 {} 台开着 10191 的设备", hosts.len()));
-                            sh.resume_q.lock().unwrap().extend(hosts);
-                        }
-                        {
-                            let mut q = sh.resume_q.lock().unwrap();
-                            if !q.is_empty() {
-                                next = Some(q.remove(0));
-                            }
-                        }
-                        if let Some(nip) = next {
-                            log(&format!("[hs] 换个地址再试: {nip}"));
-                            *sh.ip.lock().unwrap() = nip;
-                            sh.set_state(1, "正在找上次的手机…");
-                            continue;
-                        }
                         let name = sh.display_name();
                         *sh.ip.lock().unwrap() = String::new();
-                        sh.set_state(1, &format!("连不上 {name}：{e}"));
+                        sh.set_state(3, &format!("连不上 {name}：{e}"));
                         std::thread::sleep(Duration::from_millis(300));
                         continue;
                     }
@@ -2071,7 +2000,6 @@ pub fn spawn(sh: Arc<Shared>) {
                     sh.remember(&ip);
                     *sh.notice.lock().unwrap() =
                         Some((format!("已连接 {}", sh.display_name()), 1));
-                    sh.resume_q.lock().unwrap().clear();
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
                     if let Ok(mut q) = sh.outbox.lock() {
                         // 先声明能力，再报身份，官方的顺序也是这样
@@ -2115,29 +2043,10 @@ pub fn spawn(sh: Arc<Shared>) {
                             }
                         }
                     }
-                    // 手机换了 IP 时，扫一遍本网段找开着 10191 的设备，换地址再试一次
-                    let mut next = None;
-                    if !sh.swept.swap(true, Ordering::Relaxed) {
-                        let hosts = sweep_phone(&ip);
-                        log(&format!("[ws] 局域网扫到 {} 台开着 10191 的设备", hosts.len()));
-                        sh.resume_q.lock().unwrap().extend(hosts);
-                    }
-                    {
-                        let mut q = sh.resume_q.lock().unwrap();
-                        if !q.is_empty() {
-                            next = Some(q.remove(0));
-                        }
-                    }
-                    if let Some(nip) = next {
-                        log(&format!("[ws] 换个地址再试: {nip}"));
-                        *sh.ip.lock().unwrap() = nip;
-                        sh.set_state(1, "正在找上次的手机…");
-                        continue;
-                    }
-                    // 还是不行就停下，等用户再点一次，不要自己反复去敲手机
+                    // 连不上就停下，等用户再点一次，不去敲网段里别的设备
                     let name = sh.display_name();
                     *sh.ip.lock().unwrap() = String::new();
-                    sh.set_state(1, &format!("连不上 {name}：{e}"));
+                    sh.set_state(3, &format!("连不上 {name}：{e}"));
                     std::thread::sleep(Duration::from_millis(300));
                 }
             }
