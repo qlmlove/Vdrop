@@ -2361,7 +2361,7 @@ impl Config {
                     c.last_name = x.to_string();
                 }
                 if let Some(x) = v.get("font").and_then(|x| x.as_f64()) {
-                    if (0.9..=1.4).contains(&x) {
+                    if (0.75..=1.80).contains(&x) {
                         c.font = x as f32;
                     }
                 }
@@ -2400,7 +2400,7 @@ impl Config {
             "accountName": self.account_name,
             "lastIp": self.last_ip,
             "lastName": self.last_name,
-            "font": self.font,
+            "font": ((self.font * 100.0).round() / 100.0),
         });
         let _ = std::fs::write(
             data_dir().join("config.json"),

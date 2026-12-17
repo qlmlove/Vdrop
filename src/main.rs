@@ -269,7 +269,7 @@ struct App {
 
 /// 接力记录被截断时，鼠标停住后浮出来的完整内容。
 /// 盖在列表上，宽度跟着列表走，太长的内容封顶 300 高
-fn draw_hist_tip(c: &mut Canvas, list_x: f32, list_w: f32, row_y: f32, row_h: f32, body: &str) {
+fn draw_hist_tip(c: &mut Canvas, list_x: f32, list_w: f32, row_y: f32, row_h: f32, bottom: f32, body: &str) {
     let pad = 11.0;
     let bw = (list_w - 24.0).min(452.0);
     let inner = bw - pad * 2.0;
@@ -277,7 +277,7 @@ fn draw_hist_tip(c: &mut Canvas, list_x: f32, list_w: f32, row_y: f32, row_h: f3
     let bh = th + pad * 2.0;
     let bx = list_x + 12.0;
     let mut by = row_y + row_h + 6.0;
-    if by + bh > FOOT_Y - 10.0 {
+    if by + bh > bottom - 10.0 {
         // 下面放不开就翻到上面去
         by = (row_y - 6.0 - bh).max(52.0);
     }
@@ -397,12 +397,23 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let page = *app.page.lock().unwrap();
     let (phase, msg) = status_of(app);
     let connected = phase == 2;
+    // 窗口能拖边改大小：所有布局都按当前客户区现算，不再写死 720×560
+    // 注意单位：绘制坐标是 DIP（D2D 目标按 dpi 设过 DPI，1 DIP = dpi/96 像素），
+    // 而 GetClientRect 给的是物理像素，所以要除掉缩放才是布局单位
+    let (rpw, rph) = unsafe { client_px(app.hwnd) };
+    let dpi_k = (app.dpi as f32 / 96.0).max(0.5);
+    let vw = (rpw as f32 / dpi_k).max(600.0);
+    let vh = (rph as f32 / dpi_k).max(420.0);
+    let foot_y = vh - FOOT_BAR_H;
+    let fsc = app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.0);
+    // 字号调大时侧栏跟着加宽，设备名和 IP 才有地方放
+    let side_w = SIDE_W + (fsc - 1.0) * 200.0;
 
-    c.fill(0.0, 0.0, LOG_W, LOG_H, C_WHITE);
+    c.fill(0.0, 0.0, vw, vh, C_WHITE);
 
     // 左侧栏：从顶上一直到最下，牌子 + 设备卡 + 导航 + 版本号，整条连在一起
-    c.fill(0.0, 0.0, SIDE_W, LOG_H, C_SIDE);
-    c.fill(SIDE_W - 1.0, 0.0, 1.0, LOG_H, C_LINE);
+    c.fill(0.0, 0.0, side_w, vh, C_SIDE);
+    c.fill(side_w - 1.0, 0.0, 1.0, vh, C_LINE);
     c.round(18.0, 13.0, 18.0, 18.0, 5.0, C_ACCENT);
     c.center("V", 18.0, 13.0, 18.0, 18.0, 10.5, true, C_WHITE);
     c.left("Vdrop", 44.0, 0.0, 130.0, TITLE_H, 13.5, true, C_TEXT);
@@ -413,12 +424,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         2 => "任务接力",
         _ => "文件传输",
     };
-    c.left(section, SIDE_W + 20.0, 0.0, 260.0, TITLE_H, 12.0, true, C_TEXT);
-    c.fill(SIDE_W, TITLE_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
+    c.left(section, side_w + 20.0, 0.0, 260.0, TITLE_H, 12.0, true, C_TEXT);
+    c.fill(side_w, TITLE_H - 1.0, vw - side_w, 1.0, C_LINE);
 
     // 右上角窗口按钮
-    hits.min = Rect::new(LOG_W - 92.0, 0.0, 46.0, TITLE_H);
-    hits.close = Rect::new(LOG_W - 46.0, 0.0, 46.0, TITLE_H);
+    hits.min = Rect::new(vw - 92.0, 0.0, 46.0, TITLE_H);
+    hits.close = Rect::new(vw - 46.0, 0.0, 46.0, TITLE_H);
     if hover == H_MIN {
         c.fill(hits.min.x, hits.min.y, hits.min.w, hits.min.h, C_HOVER);
     }
@@ -436,7 +447,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let dev = app.sh.phone_name.lock().unwrap().clone();
     let name = if connected && !dev.is_empty() { dev } else { "未连接手机".to_string() };
     let card_x = 12.0;
-    let card_w = 156.0;
+    let card_w = side_w - 24.0;
     let name_w = card_w - 26.0 - 12.0;
     let name_h = c.wrap_h(&name, 11.5, true, name_w).max(18.0);
     let card = Rect::new(card_x, TITLE_H + 12.0, card_w, 12.0 + name_h + 4.0 + 15.0 + 12.0);
@@ -536,22 +547,22 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         c.left(label, r.x + 38.0, r.y, r.w - 42.0, r.h, 12.5, on, if on { C_ACCENT } else { C_TEXT });
     };
     let nav_y = card.y + card.h + 18.0;
-    hits.nav_t = Rect::new(8.0, nav_y, SIDE_W - 16.0, 40.0);
+    hits.nav_t = Rect::new(8.0, nav_y, side_w - 16.0, 40.0);
     nav(c, hits.nav_t, "文件传输", page == 0, hover == H_NAV_T, 0);
-    hits.nav_r = Rect::new(8.0, nav_y + 44.0, SIDE_W - 16.0, 40.0);
+    hits.nav_r = Rect::new(8.0, nav_y + 44.0, side_w - 16.0, 40.0);
     nav(c, hits.nav_r, "任务接力", page == 2, hover == H_NAV_R, 2);
 
     // 侧栏底部：设置固定在下方（上方一条分割线），再往下是版本条
-    let foot_line = LOG_H - FOOT_BAR_H;
-    hits.nav_s = Rect::new(8.0, foot_line - 52.0, SIDE_W - 16.0, 40.0);
-    c.fill(12.0, hits.nav_s.y - 8.0, SIDE_W - 24.0, 1.0, C_LINE);
+    let foot_line = vh - FOOT_BAR_H;
+    hits.nav_s = Rect::new(8.0, foot_line - 52.0, side_w - 16.0, 40.0);
+    c.fill(12.0, hits.nav_s.y - 8.0, side_w - 24.0, 1.0, C_LINE);
     nav(c, hits.nav_s, "设置", page == 1, hover == H_NAV_S, 1);
-    c.fill(0.0, foot_line, SIDE_W - 1.0, 1.0, C_LINE);
+    c.fill(0.0, foot_line, side_w - 1.0, 1.0, C_LINE);
     c.left(
         &format!("vdrop {}", env!("CARGO_PKG_VERSION")),
         16.0,
         foot_line,
-        110.0,
+        (side_w - 16.0 - 64.0).max(80.0),
         FOOT_BAR_H,
         10.0,
         false,
@@ -559,7 +570,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     );
     c.text(
         "x64",
-        SIDE_W - 60.0,
+        side_w - 60.0,
         foot_line,
         44.0,
         FOOT_BAR_H,
@@ -574,16 +585,18 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
 
     // 页面标题栏（右侧第二行：标题 + 功能按钮，单独一条，上下都有分隔线）
     // 设置页不用这一条：上面那行已经写了「设置」，再来一遍就是重复
-    let body_top = if page == 1 { TITLE_H } else { TITLE_H + BAR_H };
+    // 标题栏高度跟着字号走，字号大了标题和说明才不会叠在一起
+    let bar_h = (BAR_H * fsc).max(BAR_H);
+    let body_top = if page == 1 { TITLE_H } else { TITLE_H + bar_h };
     if page != 1 {
-        c.fill(SIDE_W, TITLE_H, LOG_W - SIDE_W, BAR_H, C_WHITE);
-        c.fill(SIDE_W, TITLE_H + BAR_H - 1.0, LOG_W - SIDE_W, 1.0, C_LINE);
+        c.fill(side_w, TITLE_H, vw - side_w, bar_h, C_WHITE);
+        c.fill(side_w, TITLE_H + bar_h - 1.0, vw - side_w, 1.0, C_LINE);
     }
 
     // 内容区
-    c.fill(SIDE_W, body_top, LOG_W - SIDE_W, LOG_H - body_top, C_CONTENT);
-    let cx = SIDE_W + 20.0;
-    let cw = LOG_W - SIDE_W - 40.0;
+    c.fill(side_w, body_top, vw - side_w, vh - body_top, C_CONTENT);
+    let cx = side_w + 20.0;
+    let cw = vw - side_w - 40.0;
     if page != 1 {
         let (title, sub) = match page {
             2 => (
@@ -598,16 +611,36 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
             }
         };
-        c.left(title, cx, TITLE_H + 8.0, 320.0, 26.0, 15.0, true, C_TEXT);
-        c.left(sub, cx, TITLE_H + 32.0, cw - 90.0, 22.0, 10.0, false, C_MUTE);
+        c.left(title, cx, TITLE_H + 6.0, 320.0, 24.0 * fsc, 15.0, true, C_TEXT);
+        // 说明文字允许折行：字号调大或者窗口拉窄时也不会被切掉一半；
+        // 右侧有按钮的那一行要让开按钮，别被压在下面
+        let sub_w = if page == 0 {
+            (vw - 20.0 - 96.0 - 8.0 - 108.0 - 12.0 - cx).max(120.0)
+        } else {
+            (cw - 90.0).max(120.0)
+        };
+        c.text(
+            sub,
+            cx,
+            TITLE_H + 6.0 + 24.0 * fsc,
+            sub_w,
+            bar_h - (6.0 + 24.0 * fsc) - 4.0,
+            10.0,
+            false,
+            C_MUTE,
+            AL_LEFT,
+            VA_TOP,
+            true,
+            false,
+        );
     }
 
     // 次级按钮：打开接收目录（只有文件传输页才有文件动作）
     if page == 0 {
-        hits.ghost = Rect::new(LOG_W - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + (BAR_H - 32.0) / 2.0, 108.0, 32.0);
+        hits.ghost = Rect::new(vw - 20.0 - 96.0 - 8.0 - 108.0, TITLE_H + (bar_h - 32.0) / 2.0, 108.0, 32.0);
         btn_ghost(c, hits.ghost, "打开接收目录", hover == H_GHOST, false);
         // 主按钮：选择文件
-        hits.primary = Rect::new(LOG_W - 20.0 - 96.0, TITLE_H + (BAR_H - 32.0) / 2.0, 96.0, 32.0);
+        hits.primary = Rect::new(vw - 20.0 - 96.0, TITLE_H + (bar_h - 32.0) / 2.0, 96.0, 32.0);
         btn_primary(c, hits.primary, "选择文件", connected, hover == H_PRIMARY);
     } else {
         hits.ghost = Rect::new(0.0, 0.0, 0.0, 0.0);
@@ -618,28 +651,44 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
 
     if page == 0 {
         if connected {
-            // 拖放卡
-            let drop = Rect::new(cx, body_y, cw, 106.0);
+            // 卡片高度和两行文字都按字号走，字号调大也能整句放下，不截断
+            let drop = Rect::new(cx, body_y, cw, 106.0 * fsc);
             c.round(drop.x, drop.y, drop.w, drop.h, 10.0, C_WHITE);
             c.round_line(drop.x + 0.5, drop.y + 0.5, drop.w - 1.0, drop.h - 1.0, 10.0, C_LINE, 1.0);
-            c.center("把文件拖到这里发送", drop.x + 20.0, drop.y + 30.0, drop.w - 40.0, 22.0, 12.5, true, C_TEXT);
             c.center(
+                "把文件拖到这里发送",
+                drop.x + 20.0,
+                drop.y + 26.0 * fsc,
+                drop.w - 40.0,
+                22.0 * fsc,
+                12.5,
+                true,
+                C_TEXT,
+            );
+            c.text(
                 "也可以点右上角「选择文件」，或在文件上右键选择「发送到手机」",
                 drop.x + 20.0,
-                drop.y + 56.0,
+                drop.y + 48.0 * fsc,
                 drop.w - 40.0,
-                18.0,
+                drop.h - 52.0 * fsc,
                 10.5,
                 false,
                 C_MUTE,
+                AL_CENTER,
+                VA_TOP,
+                true,
+                false,
             );
 
             // 最近传输：至少留三行的高度，行多了再往下长，最多长到状态栏上沿
-            c.left("最近传输", cx, body_y + 122.0, 200.0, 16.0, 10.0, false, C_MUTE);
+            // 位置跟着上面的卡片走，卡片因字号变高时不会被压住
+            let list_top = drop.y + drop.h + 38.0 * fsc;
+            c.left("最近传输", cx, drop.y + drop.h + 16.0 * fsc, 200.0, 16.0, 10.0, false, C_MUTE);
             let shown = app.rows.lock().unwrap().len().clamp(0, 5);
-            let avail_h = (FOOT_Y - 16.0) - (body_y + 144.0);
-            let list_h = (shown.max(3) as f32 * 42.0).min(avail_h);
-            let list = Rect::new(cx, body_y + 144.0, cw, list_h);
+            let avail_h = (foot_y - 16.0) - list_top;
+            let row_h = 42.0 * fsc;
+            let list_h = (shown.max(3) as f32 * row_h).min(avail_h);
+            let list = Rect::new(cx, list_top, cw, list_h);
             c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
             c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
             let rows = app.rows.lock().unwrap();
@@ -647,7 +696,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 c.center("还没有传过文件", list.x, list.y + list.h / 2.0 - 10.0, list.w, 20.0, 10.5, false, C_MUTE);
             } else {
                 for (i, r) in rows.iter().take(5).enumerate() {
-                    let y = list.y + i as f32 * 42.0;
+                    let y = list.y + i as f32 * row_h;
                     if i > 0 {
                         c.fill(list.x + 14.0, y, list.w - 28.0, 1.0, C_SOFT);
                     }
@@ -691,7 +740,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             };
             let acct = app.sh.phone_user.lock().map(|s| s.clone()).unwrap_or_default();
             let area_top = body_y;
-            let area_bottom = FOOT_Y - 16.0;
+            let area_bottom = foot_y - 16.0;
             let two = !last_ip.is_empty();
             let card_h = 306.0f32;
             let card_w = if two { 242.0f32 } else { 260.0f32 };
@@ -813,15 +862,15 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         // 设置页：标题栏已经写了「设置」，下面直接从侧栏边起分成左右两栏——
         // 左栏是二级导航（常规 / 设备互联），右栏是这一页的标题、介绍和具体配置
         let sub = *app.set_sub.lock().unwrap();
-        let col_x = SIDE_W + 150.0;
+        let col_x = side_w + 150.0;
         let col_top = body_top;
         // 左栏刷白，跟右栏的内容底色区分开，中缝一条竖线
-        c.fill(SIDE_W, col_top, col_x - SIDE_W, FOOT_Y - col_top, C_WHITE);
-        c.fill(col_x, col_top, 1.0, FOOT_Y - col_top, C_LINE);
+        c.fill(side_w, col_top, col_x - side_w, foot_y - col_top, C_WHITE);
+        c.fill(col_x, col_top, 1.0, foot_y - col_top, C_LINE);
 
         let subs = ["常规", "设备互联"];
         for (i, label) in subs.iter().enumerate() {
-            let r = Rect::new(SIDE_W + 10.0, col_top + 14.0 + i as f32 * 40.0, col_x - SIDE_W - 20.0, 34.0);
+            let r = Rect::new(side_w + 10.0, col_top + 14.0 + i as f32 * 40.0, col_x - side_w - 20.0, 34.0);
             hits.sub[i] = r;
             let sel = sub == i as u8;
             let hot = hover == H_SUB0 + i as u8;
@@ -843,14 +892,15 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         }
 
         let px = col_x + 18.0;
-        let pw = LOG_W - px - 20.0;
+        let pw = vw - px - 20.0;
 
         if sub == 0 {
             // 常规：电脑名、两个目录，改动都落 config.json
             c.left("常规", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
             c.left("电脑名字、电脑接收目录、手机保存目录", px, col_top + 32.0, pw, 16.0, 10.0, false, C_MUTE);
 
-            let card = Rect::new(px, col_top + 56.0, pw, 288.0);
+            // 高度按字号走：字号调大后第四行（字号加减器 + 说明）要放得下
+            let card = Rect::new(px, col_top + 56.0, pw, 216.0 + 88.0 * fsc);
             c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
             c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
 
@@ -885,42 +935,48 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             }
             hits.name_value = Rect::new(card.x + 14.0, card.y + 30.0, card.w - 92.0, 30.0);
 
-            // 第四行：界面字号。这一个定了，界面上其他字都按它一起放大缩小
+            // 第四行：界面字号。不设档位，一次 5% 往上往下调，界面上其他字都跟着它缩放
             {
                 let y = card.y + 216.0;
                 c.fill(card.x + 14.0, y, card.w - 28.0, 1.0, C_SOFT);
                 c.left("界面字号", card.x + 14.0, y + 12.0, card.w - 90.0, 16.0, 10.0, false, C_MUTE);
-                let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.12);
-                let fsv = [1.0f32, 1.12, 1.25];
-                let names = ["标准", "大", "特大"];
+                let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.0);
+                let bx = card.x + 14.0;
+                let by = y + 32.0;
+                let bh = 26.0 * fsc;
+                let (w1, w2) = (30.0 * fsc, 66.0 * fsc);
+                hits.fs[0] = Rect::new(bx, by, w1, bh);
+                hits.fs[1] = Rect::new(bx + w1, by, w2, bh);
+                hits.fs[2] = Rect::new(bx + w1 + w2, by, w1, bh);
+                // 一条整体的加减器，分段之间用细线隔开
+                c.round(bx, by, w1 * 2.0 + w2, bh, 8.0, C_WHITE);
+                c.round_line(bx + 0.5, by + 0.5, w1 * 2.0 + w2 - 1.0, bh - 1.0, 8.0, C_LINE, 1.0);
+                c.fill(bx + w1, by + 4.0, 1.0, bh - 8.0, C_SOFT);
+                c.fill(bx + w1 + w2, by + 4.0, 1.0, bh - 8.0, C_SOFT);
                 for i in 0..3 {
-                    let r = Rect::new(card.x + 14.0 + i as f32 * 70.0, y + 32.0, 62.0, 26.0);
-                    hits.fs[i] = r;
-                    let sel = (cur - fsv[i]).abs() < 0.02;
-                    let hot = hover == H_FS0 + i as u8;
-                    c.round(
-                        r.x,
-                        r.y,
-                        r.w,
-                        r.h,
-                        8.0,
-                        if sel {
-                            C_SOFT
-                        } else if hot {
-                            C_CONTENT
-                        } else {
-                            C_WHITE
-                        },
-                    );
-                    c.round_line(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 8.0, C_LINE, 1.0);
-                    c.center(names[i], r.x, r.y, r.w, r.h, 11.0, sel, if sel { C_TEXT } else { C_DIM });
+                    let r = hits.fs[i];
+                    if hover == H_FS0 + i as u8 {
+                        c.round(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, 7.0, C_SOFT);
+                    }
                 }
+                c.center("−", hits.fs[0].x, by, w1, bh, 14.0, false, C_TEXT);
+                c.center(
+                    &format!("{}%", (cur * 100.0).round() as i32),
+                    hits.fs[1].x,
+                    by,
+                    w2,
+                    bh,
+                    11.5,
+                    true,
+                    C_TEXT,
+                );
+                c.center("+", hits.fs[2].x, by, w1, bh, 14.0, false, C_TEXT);
                 c.left(
-                    "其他处的字都按这个字号成比例放大或缩小",
-                    card.x + 14.0,
-                    y + 58.0,
+                    "每次 5%，点中间的数字回到 100%",
+                    bx,
+                    by + bh + 6.0,
                     card.w - 28.0,
-                    14.0,
+                    16.0,
                     9.5,
                     false,
                     C_MUTE,
@@ -1059,7 +1115,6 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         }
     } else {
         // 任务接力页：只放接力记录，能力开关在「设置 → 设备互联」里
-        let fsc = app.sh.cfg.lock().map(|c| c.font).unwrap_or(1.12);
         let hist = app.sh.hist.lock().map(|h| h.clone()).unwrap_or_default();
         let hy = body_y - 4.0;
         let total = hist.len();
@@ -1078,8 +1133,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         let hh = 38.0 * fsc;
         // 图片那一类占四行高度，缩略图才看得清
         let pich = hh * 4.0;
-        let top = hy + 22.0;
-        let avail = (FOOT_Y - 12.0 - top).max(hh);
+        // 跟「清空」按钮拉开：按钮底在小字时约到 hy+21，字号大了会更高
+        let top = hy + (24.0 * fsc + 8.0).max(22.0);
+        // 这一页只干一件事，列表直接铺到状态栏上方，不另外限高
+        let avail = (foot_y - 12.0 - top).max(hh);
         let row_h = |kind: u8, has_pic: bool| -> f32 {
             if kind == 4 && has_pic {
                 pich
@@ -1130,7 +1187,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             }
             let vis = ys.len().max(1);
             let max_off = total.saturating_sub(vis);
-            let hl = Rect::new(cx, top, cw, (yy - top).max(hh));
+            let hl = Rect::new(cx, top, cw, avail);
             c.round(hl.x, hl.y, hl.w, hl.h, 10.0, C_WHITE);
             c.round_line(hl.x + 0.5, hl.y + 0.5, hl.w - 1.0, hl.h - 1.0, 10.0, C_LINE, 1.0);
             for (vi, (i, y, rh)) in ys.iter().enumerate() {
@@ -1179,10 +1236,15 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 let bh = 24.0 * fsc;
                 let by = y + (rh - bh) / 2.0;
                 let copy_r = Rect::new(hl.x + hl.w - 12.0 - bw, by, bw, bh);
-                let open_r = Rect::new(copy_r.x - 8.0 - bw, by, bw, bh);
-                let text_right = if can_open {
+                // 只有一个按钮的时候它自己站最右边，别白占一格宽度
+                let open_r = if can_copy {
+                    Rect::new(copy_r.x - 8.0 - bw, by, bw, bh)
+                } else {
+                    Rect::new(copy_r.x, by, bw, bh)
+                };
+                let text_right = if can_open && can_copy {
                     open_r.x - 10.0
-                } else if can_copy {
+                } else if can_open || can_copy {
                     copy_r.x - 10.0
                 } else {
                     hl.x + hl.w - 16.0
@@ -1222,12 +1284,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     ty,
                     tw,
                     th,
-                    11.0,
+                    if has_pic { 10.0 } else { 11.0 },
                     false,
                     C_TEXT,
                     AL_LEFT,
                     if has_pic { VA_TOP } else { VA_MID },
-                    has_pic,
+                    false,
                     true,
                 );
                 if can_open {
@@ -1256,7 +1318,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     let more = hits.hist_clip.get(ri).copied().unwrap_or(false)
                         || h.full.chars().count() > h.text.chars().count();
                     if more && !body.is_empty() {
-                        draw_hist_tip(c, hl.x, hl.w, tt.1, tt.2, &body);
+                        draw_hist_tip(c, hl.x, hl.w, tt.1, tt.2, foot_y, &body);
                     }
                 }
             }
@@ -1277,7 +1339,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     }
 
     // 状态栏
-    c.fill(SIDE_W, FOOT_Y, LOG_W - SIDE_W, 1.0, C_LINE);
+    c.fill(side_w, foot_y, vw - side_w, 1.0, C_LINE);
     let tip = app.tip.lock().unwrap().clone();
     let (toast, kind) = {
         let g = app.toast.lock().unwrap();
@@ -1302,7 +1364,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         } else {
             format!("【{stamp}：{text}】")
         };
-        c.left(&line, cx, FOOT_Y, cw, FOOT_BAR_H, 10.5, false, col);
+        c.left(&line, cx, foot_y, cw, FOOT_BAR_H, 10.5, false, col);
     }
 
     // 设备卡悬浮气泡
@@ -1327,23 +1389,35 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         let n = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
         let pn = engine::pic_cache_count();
         // 整窗压一层灰，先让下面这层「退后」
-        c.fill_alpha(0.0, 0.0, LOG_W, LOG_H, 0x000000, 0.28);
-        let d = Rect::new((LOG_W - 384.0) / 2.0, 170.0, 384.0, 178.0);
-        c.round(d.x, d.y + 2.0, d.w, d.h, 12.0, 0xDDDDDD);
-        c.round(d.x, d.y, d.w, d.h, 12.0, C_WHITE);
-        c.round_line(d.x + 0.5, d.y + 0.5, d.w - 1.0, d.h - 1.0, 12.0, C_LINE, 1.0);
-        c.left("清空接力记录？", d.x + 22.0, d.y + 18.0, d.w - 44.0, 24.0, 13.0, true, C_TEXT);
+        c.fill_alpha(0.0, 0.0, vw, vh, 0x000000, 0.28);
         let how = if n > 0 {
             format!("将删除全部 {n} 条记录，手机和电脑两边的接力历史一起清空。")
         } else {
             "当前没有接力记录。".to_string()
         };
+        let pic_line = if pn > 0 {
+            format!("图片接力缓存里的 {pn} 张图片也会一起删掉，删了找不回来。")
+        } else {
+            "图片接力缓存是空的。".to_string()
+        };
+        // 框的大小按文案实际折行后的高度算，字号调大也不会两行叠在一起
+        let dw = (384.0 * fsc).min(vw - 60.0).max(300.0);
+        let inner_w = dw - 44.0;
+        let title_h = 24.0 * fsc;
+        let h1 = c.wrap_h(&how, 10.5, false, inner_w);
+        let h2 = c.wrap_h(&pic_line, 10.5, false, inner_w);
+        let dh = 18.0 + title_h + 10.0 + h1 + 8.0 + h2 + 26.0 + 32.0 + 18.0;
+        let d = Rect::new((vw - dw) / 2.0, ((vh - dh) / 2.0).max(20.0), dw, dh);
+        c.round(d.x, d.y + 2.0, d.w, d.h, 12.0, 0xDDDDDD);
+        c.round(d.x, d.y, d.w, d.h, 12.0, C_WHITE);
+        c.round_line(d.x + 0.5, d.y + 0.5, d.w - 1.0, d.h - 1.0, 12.0, C_LINE, 1.0);
+        c.left("清空接力记录？", d.x + 22.0, d.y + 18.0, inner_w, title_h, 13.0, true, C_TEXT);
         c.text(
             &how,
             d.x + 22.0,
-            d.y + 52.0,
-            d.w - 44.0,
-            22.0,
+            d.y + 18.0 + title_h + 10.0,
+            inner_w,
+            h1,
             10.5,
             false,
             C_DIM,
@@ -1352,17 +1426,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             true,
             false,
         );
-        let pic_line = if pn > 0 {
-            format!("图片接力缓存里的 {pn} 张图片也会一起删掉，删了找不回来。")
-        } else {
-            "图片接力缓存是空的。".to_string()
-        };
         c.text(
             &pic_line,
             d.x + 22.0,
-            d.y + 78.0,
-            d.w - 44.0,
-            22.0,
+            d.y + 18.0 + title_h + 10.0 + h1 + 8.0,
+            inner_w,
+            h2,
             10.5,
             false,
             C_WARN,
@@ -1391,7 +1460,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     }
 
     // 窗口外沿细线（无系统边框时给一点边界感）
-    c.round_line(0.5, 0.5, LOG_W - 1.0, LOG_H - 1.0, 0.0, C_LINE, 1.0);
+    c.round_line(0.5, 0.5, vw - 1.0, vh - 1.0, 0.0, C_LINE, 1.0);
 }
 
 unsafe fn paint_main(app: &mut App) {
@@ -1406,7 +1475,7 @@ unsafe fn paint_main(app: &mut App) {
     if let Some(c) = cv.as_mut() {
         c.resize(pw, ph);
         // 设置里选的字号在这一处生效，界面里所有文字都按它整体缩放
-        c.set_fscale(app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.12));
+        c.set_fscale(app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.0));
         let mut hits = Hits::default();
         if c.begin(C_WHITE) {
             draw_main(app, c, &mut hits);
@@ -3131,6 +3200,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_GETMINMAXINFO => {
+            // 拖边改大小可以，但别缩到布局放不下
+            let mmi = &mut *(lp as *mut MINMAXINFO);
+            let scale = if app_ptr.is_null() { 1.0 } else { (*app_ptr).dpi as f32 / 96.0 };
+            mmi.ptMinTrackSize.x = (620.0 * scale).round() as i32;
+            mmi.ptMinTrackSize.y = (480.0 * scale).round() as i32;
+            0
+        }
         WM_NCHITTEST => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = ((lp >> 16) & 0xffff) as i16 as i32;
@@ -3140,7 +3217,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let scale = dpi as f32 / 96.0;
             let dx = pt.x as f32 / scale;
             let dy = pt.y as f32 / scale;
-            if dy < TITLE_H && dx < LOG_W - 92.0 {
+            let (cwp, chp) = client_px(hwnd);
+            let (w_, h_) = (cwp as f32 / scale, chp as f32 / scale);
+            let b = 5.0;
+            let (left, right, up, down) = (dx < b, dx > w_ - b, dy < b, dy > h_ - b);
+            // 四条边和四个角交给系统拖大小
+            match (left, right, up, down) {
+                (true, _, true, _) => return HTTOPLEFT as LRESULT,
+                (_, true, true, _) => return HTTOPRIGHT as LRESULT,
+                (true, _, _, true) => return HTBOTTOMLEFT as LRESULT,
+                (_, true, _, true) => return HTBOTTOMRIGHT as LRESULT,
+                (true, _, _, _) => return HTLEFT as LRESULT,
+                (_, true, _, _) => return HTRIGHT as LRESULT,
+                (_, _, true, _) => return HTTOP as LRESULT,
+                (_, _, _, true) => return HTBOTTOM as LRESULT,
+                _ => {}
+            }
+            if dy < TITLE_H && dx < w_ - 92.0 {
                 return HTCAPTION as LRESULT;
             }
             HTCLIENT as LRESULT
@@ -3301,10 +3394,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 GetCursorPos(&mut p);
                 let mut cr = POINT { x: p.x, y: p.y };
                 ScreenToClient(hwnd, &mut cr);
-                let dpi_now = client_px(hwnd).0 as f32;
-                let scale = (dpi_now / LOG_W).max(0.001);
-                let (dx, dy) = (cr.x as f32 / scale, cr.y as f32 / scale);
-                let inside = dx >= 0.0 && dy >= 0.0 && dx <= LOG_W && dy <= LOG_H;
+                // 消息是客户区物理像素，绘制是 DIP，除掉缩放才对得上
+                let k = (app.dpi as f32 / 96.0).max(0.5);
+                let (cwp, chp) = client_px(hwnd);
+                let (dx, dy) = (cr.x as f32 / k, cr.y as f32 / k);
+                let inside = dx >= 0.0
+                    && dy >= 0.0
+                    && dx <= cwp as f32 / k
+                    && dy <= chp as f32 / k;
                 let want = if inside { app.hit.lock().unwrap().id(dx, dy) } else { H_NONE };
                 let mut repaint = false;
                 {
@@ -3361,10 +3458,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let app = &mut *app_ptr;
-            let (pw, _ph) = client_px(hwnd);
-            let scale = (pw as f32 / LOG_W).max(0.001);
-            let dx = (lp & 0xffff) as i16 as i32 as f32 / scale;
-            let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
+            // 消息里的坐标是客户区物理像素，绘制用 DIP，先除掉缩放再命中
+            let k = (app.dpi as f32 / 96.0).max(0.5);
+            let dx = (lp & 0xffff) as i16 as i32 as f32 / k;
+            let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / k;
             let mut repaint = false;
             let want = app.hit.lock().map(|h| h.id(dx, dy)).unwrap_or(H_NONE);
             {
@@ -3424,10 +3521,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let app = &mut *app_ptr;
-            // 跟绘制同一套换算：客户区物理宽 / 逻辑宽，DPI 感知和 DWM 拉伸都对
-            let scale = (client_px(hwnd).0 as f32 / LOG_W).max(0.001);
-            let dx = (lp & 0xffff) as i16 as i32 as f32 / scale;
-            let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / scale;
+            // 消息坐标是客户区物理像素，点位是 DIP，按 DPI 折算
+            let k = (app.dpi as f32 / 96.0).max(0.5);
+            let dx = (lp & 0xffff) as i16 as i32 as f32 / k;
+            let dy = ((lp >> 16) & 0xffff) as i16 as i32 as f32 / k;
             let hits = *app.hit.lock().unwrap();
             let hits_id = hits.id(dx, dy);
             // 确认框开着的时候，点别处一律不算，只认它自己的两个按钮
@@ -3591,7 +3688,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 id if id >= H_FS0 && id < H_FS0 + 3 => {
-                    let v = [1.0f32, 1.12, 1.25][(id - H_FS0) as usize];
+                    let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.0);
+                    let next = match id - H_FS0 {
+                        0 => (cur - 0.05).max(0.75),
+                        2 => (cur + 0.05).min(1.80),
+                        _ => 1.0,
+                    };
+                    // 收一下浮点误差，别存出 1.12000000476837 这种
+                    let v = (next * 100.0).round() / 100.0;
                     if let Ok(mut g) = app.sh.cfg.lock() {
                         g.font = v;
                         g.save();
@@ -3794,7 +3898,7 @@ fn main() {
             0,
             cls.as_ptr(),
             wide("Vdrop").as_ptr(),
-            WS_OVERLAPPEDWINDOW & !WS_THICKFRAME & !WS_MAXIMIZEBOX,
+            WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             100,
