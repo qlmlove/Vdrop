@@ -250,13 +250,15 @@ struct App {
     hit: Mutex<Hits>,
     /// 「来自手机链接」那个通知小窗，同一时间只留一个
     link_toast: Mutex<HWND>,
-    tip: Mutex<String>,
-    toast: Mutex<(String, u8)>,
+    /// 状态栏就这一句话。谁有消息就写这里，后写的直接盖掉先写的，
+    /// 不再分「提示」和「通知」两套、也不存在谁压着谁
+    bar: Mutex<(String, u8)>,
+    /// 这句话是几点落下的；0 表示常驻，由连接状态驱动，不按时间退场
+    bar_ms: Mutex<u64>,
+    /// 上次见到的连接状态，用来发现「引擎那边有新消息了」
+    last_state: Mutex<(u8, String)>,
     /// 状态栏那句话是什么时候发生的
     stamp: Mutex<String>,
-    /// 状态栏那条 toast 是几点几分落下的（毫秒时间戳），到点就自己退场，
-    /// 否则「已断开连接」这种旧提示会一直压着后面的连接状态
-    toast_ms: Mutex<u64>,
     rows: Mutex<Vec<Row>>,
     recv_dir: PathBuf,
     /// 最近接力翻了多远（0 表示停在最新一条）
@@ -340,10 +342,17 @@ unsafe fn now_hhmmss() -> String {
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }
 
-/// 状态栏提示：文字和发生时间一起写，免得旧消息挂着不走
-unsafe fn set_tip(app: &App, text: String) {
-    *app.tip.lock().unwrap() = text;
+/// 状态栏只有一个槽：把这句话写进去，盖掉上一句。
+/// kind 0 普通 / 1 成功 / 2 失败 / 3 进行中；sticky 为真时不按时间退场
+unsafe fn set_bar(app: &App, text: String, kind: u8, sticky: bool) {
+    *app.bar.lock().unwrap() = (text, kind);
     *app.stamp.lock().unwrap() = now_hhmmss();
+    *app.bar_ms.lock().unwrap() = if sticky { 0 } else { now_ms() };
+}
+
+/// 状态栏提示：文字和发生时间一起写，6 秒后自己退场
+unsafe fn set_tip(app: &App, text: String) {
+    set_bar(app, text, 0, false);
 }
 
 unsafe fn client_px(hwnd: HWND) -> (u32, u32) {
@@ -1384,37 +1393,25 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         }
     }
 
-    // 状态栏
+    // 状态栏：只有一个槽，画的就是现在槽里那句话
     c.fill(side_w, foot_y, vw - side_w, 1.0, C_LINE);
-    let tip = app.tip.lock().unwrap().clone();
-    let (toast, kind) = {
-        let g = app.toast.lock().unwrap();
+    let (text, kind) = {
+        let g = app.bar.lock().unwrap();
         (g.0.clone(), g.1)
     };
-    let (text, col, stamped) = if !tip.is_empty() {
-        (tip, C_DIM, true)
-    } else if phase == 1 && !msg.is_empty() {
-        // 正在连接：这句话压过旧 toast。点了「连接这台设备」得立刻看得出有没有反应
-        (msg, C_ACCENT, false)
-    } else if !toast.is_empty() {
+    if !text.is_empty() {
         let col = match kind {
             1 => C_OK,
             2 => C_ERR,
-            _ => C_MUTE,
+            3 => C_ACCENT,
+            _ => C_DIM,
         };
-        (toast, col, true)
-    } else if phase == 3 && !msg.is_empty() {
-        // 连不上：原因留在状态栏，直到下一次点连接
-        (msg, C_ERR, false)
-    } else {
-        (String::new(), C_DIM, false)
-    };
-    if !text.is_empty() {
         let stamp = app.stamp.lock().map(|s| s.clone()).unwrap_or_default();
-        let line = if stamped && !stamp.is_empty() {
-            format!("【{stamp}：{text}】")
-        } else {
+        // 进行中的状态不加时间戳，看着更干净
+        let line = if kind == 3 || stamp.is_empty() {
             text
+        } else {
+            format!("【{stamp}：{text}】")
         };
         c.left(&line, cx, foot_y, cw, FOOT_BAR_H, 10.5, false, col);
     }
@@ -3307,10 +3304,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 pick: Mutex::new(std::ptr::null_mut()),
                 hit: Mutex::new(Hits::default()),
                 link_toast: Mutex::new(std::ptr::null_mut()),
-                tip: Mutex::new(String::new()),
-                toast: Mutex::new((String::new(), 0)),
+                bar: Mutex::new((String::new(), 0)),
+                bar_ms: Mutex::new(0),
+                last_state: Mutex::new((255, String::new())),
                 stamp: Mutex::new(String::new()),
-                toast_ms: Mutex::new(0),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
                 hist_off: Mutex::new(0),
@@ -3393,31 +3390,66 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             if !app_ptr.is_null() {
                 let app = &mut *app_ptr;
+                // 1) 引擎那边有话就说：notice 是唯一的跨线程入口，谁先写谁先上
                 let pending = app.sh.notice.lock().unwrap().take();
                 if let Some((text, kind)) = pending {
                     if text.is_empty() {
-                        // 空消息 = 清掉上一次的提示，别让旧结果一直挂在状态栏
-                        *app.toast.lock().unwrap() = (String::new(), 0);
-                        *app.stamp.lock().unwrap() = String::new();
-                        *app.toast_ms.lock().unwrap() = 0;
+                        set_bar(app, String::new(), 0, false);
+                        *app.bar_ms.lock().unwrap() = 0;
                     } else {
-                        *app.tip.lock().unwrap() = String::new();
-                        *app.toast.lock().unwrap() = (text.clone(), kind);
-                        *app.stamp.lock().unwrap() = now_hhmmss();
-                        *app.toast_ms.lock().unwrap() = now_ms();
+                        set_bar(app, text, kind, false);
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                // 状态栏那句话只留几秒，之后让位给连接状态
+                // 2) 连接状态（正在连接 / 连不上）也走同一个槽，
+                //    发现状态变了才写，写进去就是常驻，等下一句话来盖
                 {
-                    let born = *app.toast_ms.lock().unwrap();
+                    let (ph, m) = {
+                        let g = app.sh.st.lock().unwrap();
+                        (g.phase, g.msg.clone())
+                    };
+                    let fresh = {
+                        let mut last = app.last_state.lock().unwrap();
+                        if last.0 != ph || last.1 != m {
+                            *last = (ph, m.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if fresh && !m.is_empty() {
+                        match ph {
+                            1 => {
+                                set_bar(app, m, 3, true);
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
+                            3 => {
+                                set_bar(app, m, 2, true);
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // 3) 普通消息留 6 秒就退场，常驻的那些不按时间清；
+                //    退场后如果连接还在进行/还连不上，把连接状态补回槽里，别让状态栏空着
+                {
+                    let born = *app.bar_ms.lock().unwrap();
                     if born > 0 && now_ms().saturating_sub(born) > 6000 {
-                        let had = !app.toast.lock().unwrap().0.is_empty();
-                        *app.toast.lock().unwrap() = (String::new(), 0);
-                        *app.stamp.lock().unwrap() = String::new();
-                        *app.toast_ms.lock().unwrap() = 0;
-                        if had {
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        let (ph, m) = {
+                            let g = app.sh.st.lock().unwrap();
+                            (g.phase, g.msg.clone())
+                        };
+                        if !m.is_empty() && (ph == 1 || ph == 3) {
+                            set_bar(app, m, if ph == 1 { 3 } else { 2 }, true);
+                        } else {
+                            let had = !app.bar.lock().unwrap().0.is_empty();
+                            *app.bar.lock().unwrap() = (String::new(), 0);
+                            *app.stamp.lock().unwrap() = String::new();
+                            *app.bar_ms.lock().unwrap() = 0;
+                            if had {
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
                         }
                     }
                 }
@@ -3503,7 +3535,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     (g.phase, g.msg.clone(), g.qr.as_ref().map(|q| q.n).unwrap_or(0), app.sh.phone_name.lock().unwrap().clone())
                 };
                 let stamp = format!("{msg}|{dev}");
-                let tip_len = app.tip.lock().unwrap().len() + app.toast.lock().unwrap().0.len();
+                let tip_len = app.bar.lock().unwrap().0.len();
                 let page = *app.page.lock().unwrap() as usize;
                 let hist_n = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
                 let mut last = app.last.lock().unwrap();
@@ -3832,10 +3864,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
             if files.is_empty() {
                 let app = &*app_ptr;
-                set_tip(app, "只支持拖入文件，不支持文件夹".into());
-                *app.toast.lock().unwrap() = ("只支持拖入文件，不支持文件夹".into(), 2);
-                *app.stamp.lock().unwrap() = now_hhmmss();
-                *app.toast_ms.lock().unwrap() = now_ms();
+                set_bar(app, "只支持拖入文件，不支持文件夹".into(), 2, false);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
@@ -3848,10 +3877,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ok = lp != 0;
             if !app_ptr.is_null() {
                 let app = &*app_ptr;
-                set_tip(app, String::new());
-                *app.toast.lock().unwrap() = (shown, if ok { 1 } else { 2 });
-                *app.stamp.lock().unwrap() = now_hhmmss();
-                *app.toast_ms.lock().unwrap() = now_ms();
+                set_bar(app, shown, if ok { 1 } else { 2 }, false);
                 let mut rows = app.rows.lock().unwrap();
                 for r in rows.iter_mut() {
                     if r.status == 0 {
