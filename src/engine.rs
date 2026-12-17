@@ -2160,9 +2160,12 @@ pub struct Config {
     /// 上次连上的手机：地址和设备名。会话 token 不落盘——每次连接现取
     pub last_ip: String,
     pub last_name: String,
-    /// 界面字号系数：1.0 标准、1.12 大、1.25 特大
+    /// 界面基准字号（号）：12 是标准，界面上其他文字都按 font/12 等比缩放
     pub font: f32,
 }
+
+/// 界面基准字号的标准值，1.0 倍就是它
+pub const FONT_BASE: f32 = 12.0;
 
 pub fn data_dir() -> std::path::PathBuf {
     std::env::current_exe()
@@ -2314,7 +2317,7 @@ impl Config {
             account_name: String::new(),
             last_ip: String::new(),
             last_name: String::new(),
-            font: 1.12,
+            font: FONT_BASE,
         };
         let mut need_save = false;
         if let Ok(s) = std::fs::read_to_string(data_dir().join("config.json")) {
@@ -2361,8 +2364,11 @@ impl Config {
                     c.last_name = x.to_string();
                 }
                 if let Some(x) = v.get("font").and_then(|x| x.as_f64()) {
-                    if (0.75..=1.80).contains(&x) {
-                        c.font = x as f32;
+                    let f = x as f32;
+                    // 老配置里存的是倍率（1.12 这种），换算成字号再沿用，观感不变
+                    let f = if f < 4.0 { f * FONT_BASE } else { f };
+                    if (FONT_BASE * 0.75..=FONT_BASE * 1.80).contains(&f) {
+                        c.font = f;
                     }
                 }
             }
@@ -2400,7 +2406,7 @@ impl Config {
             "accountName": self.account_name,
             "lastIp": self.last_ip,
             "lastName": self.last_name,
-            "font": ((self.font * 100.0).round() / 100.0),
+            "font": ((self.font * 10.0).round() / 10.0),
         });
         let _ = std::fs::write(
             data_dir().join("config.json"),

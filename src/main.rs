@@ -352,6 +352,15 @@ unsafe fn client_px(hwnd: HWND) -> (u32, u32) {
 
 // ---------------- 主界面绘制 ----------------
 
+/// 基准字号显示成整数，落到半级时留一位小数
+fn fmt_font(v: f32) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{}", v.round() as i32)
+    } else {
+        format!("{:.1}", v)
+    }
+}
+
 fn status_of(app: &App) -> (u8, String) {
     let g = app.sh.st.lock().unwrap();
     (g.phase, g.msg.clone())
@@ -405,7 +414,8 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let vw = (rpw as f32 / dpi_k).max(600.0);
     let vh = (rph as f32 / dpi_k).max(420.0);
     let foot_y = vh - FOOT_BAR_H;
-    let fsc = app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.0);
+    let font_no = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
+    let fsc = (font_no / engine::FONT_BASE).max(0.5);
     // 字号调大时侧栏跟着加宽，设备名和 IP 才有地方放
     let side_w = SIDE_W + (fsc - 1.0) * 200.0;
 
@@ -601,7 +611,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         let (title, sub) = match page {
             2 => (
                 "任务接力",
-                "手机推过来的内容都记在这，最新的在最上面；开关在 设置 → 设备互联",
+                "手机推过来的内容都记在这，最新的在最上面",
             ),
             _ => {
                 if connected {
@@ -899,18 +909,30 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.left("常规", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
             c.left("电脑名字、电脑接收目录、手机保存目录", px, col_top + 32.0, pw, 16.0, 10.0, false, C_MUTE);
 
-            // 高度按字号走：字号调大后第四行（字号加减器 + 说明）要放得下
-            let card = Rect::new(px, col_top + 56.0, pw, 216.0 + 88.0 * fsc);
-            c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
-            c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
-
             let myname = app.sh.cfg.lock().unwrap().name.clone();
             let recv = app.recv_dir.display().to_string();
             let pdir = app.sh.phone_dir.lock().unwrap().clone();
             let labels = ["电脑名称", "电脑接收目录", "手机保存目录"];
             let values = [myname, recv, pdir];
+            // 先按实际换行行数把三行的高度量出来，路径长就多占两行，不省略
+            let val_w = (pw - 92.0).max(120.0);
+            let mut hs = [0f32; 3];
+            let mut ys = [0f32; 3];
+            let mut used = 0.0f32;
             for i in 0..3 {
-                let y = card.y + i as f32 * 72.0;
+                hs[i] = c.wrap_h(&values[i], 11.5, false, val_w).max(17.0);
+                ys[i] = used;
+                used += (12.0 + 16.0 + hs[i] + 12.0).max(72.0);
+            }
+            // 第四行（界面字号）：控件 + 一行说明
+            let fs_h = 32.0 + 26.0 * fsc + 6.0 + 18.0 + 8.0;
+
+            let card = Rect::new(px, col_top + 56.0, pw, used + fs_h);
+            c.round(card.x, card.y, card.w, card.h, 10.0, C_WHITE);
+            c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 10.0, C_LINE, 1.0);
+
+            for i in 0..3 {
+                let y = card.y + ys[i];
                 if i > 0 {
                     c.fill(card.x + 14.0, y, card.w - 28.0, 1.0, C_SOFT);
                 }
@@ -919,28 +941,28 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     &values[i],
                     card.x + 14.0,
                     y + 30.0,
-                    card.w - 92.0,
-                    32.0,
+                    val_w,
+                    hs[i] + 2.0,
                     11.5,
                     false,
                     C_TEXT,
                     AL_LEFT,
                     VA_TOP,
-                    false,
                     true,
+                    false,
                 );
                 hits.chg[i] = Rect::new(card.x + card.w - 70.0, y + 24.0, 58.0, 26.0);
                 let hot = hover == H_CHG0 + i as u8;
                 btn_ghost(c, hits.chg[i], "更改", hot, false);
             }
-            hits.name_value = Rect::new(card.x + 14.0, card.y + 30.0, card.w - 92.0, 30.0);
+            hits.name_value = Rect::new(card.x + 14.0, card.y + ys[0] + 30.0, val_w, hs[0] + 2.0);
 
-            // 第四行：界面字号。不设档位，一次 5% 往上往下调，界面上其他字都跟着它缩放
+            // 第四行：界面字号。给一个基准字号，界面上其他文字都按它等比缩放
             {
-                let y = card.y + 216.0;
+                let y = card.y + used;
                 c.fill(card.x + 14.0, y, card.w - 28.0, 1.0, C_SOFT);
                 c.left("界面字号", card.x + 14.0, y + 12.0, card.w - 90.0, 16.0, 10.0, false, C_MUTE);
-                let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.0);
+                let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
                 let bx = card.x + 14.0;
                 let by = y + 32.0;
                 let bh = 26.0 * fsc;
@@ -961,7 +983,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 }
                 c.center("−", hits.fs[0].x, by, w1, bh, 14.0, false, C_TEXT);
                 c.center(
-                    &format!("{}%", (cur * 100.0).round() as i32),
+                    &fmt_font(cur),
                     hits.fs[1].x,
                     by,
                     w2,
@@ -972,7 +994,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 );
                 c.center("+", hits.fs[2].x, by, w1, bh, 14.0, false, C_TEXT);
                 c.left(
-                    "每次 5%，点中间的数字回到 100%",
+                    "每点一次一级，点中间的数字回到 12 号",
                     bx,
                     by + bh + 6.0,
                     card.w - 28.0,
@@ -1204,13 +1226,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     c.fill(hl.x + 14.0, y, hl.w - 28.0, 1.0, C_SOFT);
                 }
                 let has_pic = h.kind == 4 && !h.url.is_empty();
-                // 图片那一行的元信息挪到缩略图右侧的信息区，别被大图压住
-                let (meta_x, meta_y, meta_h) = if has_pic {
-                    let side = (rh - 20.0 * fsc).max(60.0);
-                    (hl.x + 16.0 + side * 0.78 + 12.0, y + 9.0, 18.0)
-                } else {
-                    (hl.x + 16.0, y, rh)
-                };
+                // 每一行都是三列：左边元信息（时间 / 类型 / 方向）、中间内容、右侧按钮。
+                // 图片行的缩略图也放在「内容」那一列，跟文字行的文字同一个起点
+                let lane_x = hl.x + 16.0 + 170.0 * fsc;
+                let (meta_x, meta_y, meta_h) = (hl.x + 16.0, y, rh);
                 c.left(&h.t, meta_x, meta_y, 40.0 * fsc, meta_h, 10.0, false, C_MUTE);
                 let kind = match h.kind {
                     1 => "链接",
@@ -1255,28 +1274,26 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 } else {
                     hl.x + hl.w - 16.0
                 };
-                // 图片那一类给个大缩略图（方形居中裁切），元信息和文字都挪到它右边
-                let mut tx = hl.x + 172.0 * fsc;
+                let mut tx = lane_x;
                 let mut ty = y;
                 let mut th = rh;
                 if has_pic {
-                    let side = (rh - 20.0 * fsc).max(60.0);
+                    // 缩略图占满内容列，但别压到右边按钮
+                    let cap = (text_right - lane_x - 8.0).max(60.0);
+                    let side = (rh - 20.0 * fsc).min(cap / 0.78).max(60.0);
                     // 手机截图多是竖的，缩略图也竖着放，比正方形看得清
                     let iw = side * 0.78;
-                    let ir = Rect::new(hl.x + 16.0, y + (rh - side) / 2.0, iw, side);
+                    let ir = Rect::new(lane_x, y + (rh - side) / 2.0, iw, side);
                     c.round(ir.x - 1.0, ir.y - 1.0, ir.w + 2.0, ir.h + 2.0, 4.0, C_SOFT);
                     if !c.image(&h.url, ir.x, ir.y, ir.w, ir.h) {
                         c.round(ir.x, ir.y, ir.w, ir.h, 4.0, C_SOFT);
                     }
-                    tx = ir.x + ir.w + 12.0;
-                    // 元信息占头一行，说明文字从第二行往下
-                    ty = y + 30.0;
-                    th = (rh - 38.0).max(20.0);
                 }
                 let tw = (text_right - tx).max(40.0);
                 // 手机那边复制来的内容常带换行，列表里压成一行显示，原文进气泡看
+                // 图片行没有正文，正文那格留给缩略图
                 let shown: String = if has_pic {
-                    h.text.clone()
+                    String::new()
                 } else {
                     h.text
                         .split(|ch: char| ch.is_whitespace())
@@ -1284,20 +1301,22 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                         .collect::<Vec<_>>()
                         .join(" ")
                 };
-                c.text(
-                    &shown,
-                    tx,
-                    ty,
-                    tw,
-                    th,
-                    if has_pic { 10.0 } else { 11.0 },
-                    false,
-                    C_TEXT,
-                    AL_LEFT,
-                    if has_pic { VA_TOP } else { VA_MID },
-                    false,
-                    true,
-                );
+                if !shown.is_empty() {
+                    c.text(
+                        &shown,
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        11.0,
+                        false,
+                        C_TEXT,
+                        AL_LEFT,
+                        VA_MID,
+                        false,
+                        true,
+                    );
+                }
                 if can_open {
                     hits.open_hist[vi] = open_r;
                     btn_ghost(c, open_r, "打开", hover == H_OPENH0 + vi as u8, false);
@@ -1321,8 +1340,13 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     } else {
                         h.full.clone()
                     };
-                    let more = hits.hist_clip.get(ri).copied().unwrap_or(false)
-                        || h.full.chars().count() > h.text.chars().count();
+                    // 图片行正文让位给缩略图，文件大小这些信息挂到气泡里看
+                    let more = if h.kind == 4 {
+                        !h.text.is_empty()
+                    } else {
+                        hits.hist_clip.get(ri).copied().unwrap_or(false)
+                            || h.full.chars().count() > h.text.chars().count()
+                    };
                     if more && !body.is_empty() {
                         draw_hist_tip(c, hl.x, hl.w, tt.1, tt.2, foot_y, &body);
                     }
@@ -1481,7 +1505,9 @@ unsafe fn paint_main(app: &mut App) {
     if let Some(c) = cv.as_mut() {
         c.resize(pw, ph);
         // 设置里选的字号在这一处生效，界面里所有文字都按它整体缩放
-        c.set_fscale(app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.0));
+        c.set_fscale(
+            app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE) / engine::FONT_BASE,
+        );
         let mut hits = Hits::default();
         if c.begin(C_WHITE) {
             draw_main(app, c, &mut hits);
@@ -3694,14 +3720,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 id if id >= H_FS0 && id < H_FS0 + 3 => {
-                    let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(1.0);
+                    let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
                     let next = match id - H_FS0 {
-                        0 => (cur - 0.05).max(0.75),
-                        2 => (cur + 0.05).min(1.80),
-                        _ => 1.0,
+                        // 一次一级，最小 9 号、最大 22 号
+                        0 => (cur - 1.0).max(engine::FONT_BASE * 0.75),
+                        2 => (cur + 1.0).min(engine::FONT_BASE * 1.80),
+                        _ => engine::FONT_BASE,
                     };
-                    // 收一下浮点误差，别存出 1.12000000476837 这种
-                    let v = (next * 100.0).round() / 100.0;
+                    // 收一下浮点误差，别存出 12.00000023841858 这种
+                    let v = (next * 10.0).round() / 10.0;
                     if let Ok(mut g) = app.sh.cfg.lock() {
                         g.font = v;
                         g.save();
