@@ -33,8 +33,10 @@ const ID_NAME_OK: i32 = 201;
 const ID_NAME_CANCEL: i32 = 202;
 
 // 逻辑尺寸（DIP，96 DPI 基准），渲染层自己按 DPI 放大
-const LOG_W: f32 = 720.0;
-const LOG_H: f32 = 560.0;
+// 972×708 是窗口能被缩到的最小尺寸，也是启动时的默认尺寸：
+// 再窄两张连接卡片就挤成一列、再矮下面留白就压没了
+const LOG_W: f32 = 972.0;
+const LOG_H: f32 = 708.0;
 const TITLE_H: f32 = 44.0;
 /// 右侧第二行：页面标题 + 功能按钮，独立成一条
 const BAR_H: f32 = 64.0;
@@ -3249,11 +3251,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_GETMINMAXINFO => {
-            // 拖边改大小可以，但别缩到布局放不下
+            // 拖边改大小可以，但别缩到布局放不下：最小就是默认的 972×708，
+            // 字号调大时侧栏跟着加宽，最小值也一起长
             let mmi = &mut *(lp as *mut MINMAXINFO);
-            let scale = if app_ptr.is_null() { 1.0 } else { (*app_ptr).dpi as f32 / 96.0 };
-            mmi.ptMinTrackSize.x = (620.0 * scale).round() as i32;
-            mmi.ptMinTrackSize.y = (480.0 * scale).round() as i32;
+            let (scale, fsc) = if app_ptr.is_null() {
+                (1.0, 1.0)
+            } else {
+                let a = &*app_ptr;
+                let f = a.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
+                (a.dpi as f32 / 96.0, (f / engine::FONT_BASE).max(0.5))
+            };
+            mmi.ptMinTrackSize.x = ((LOG_W + (fsc - 1.0) * 200.0) * scale).round() as i32;
+            mmi.ptMinTrackSize.y = ((LOG_H + (fsc - 1.0) * 90.0) * scale).round() as i32;
             0
         }
         WM_NCHITTEST => {
