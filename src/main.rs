@@ -1131,12 +1131,18 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         }
 
         let hh = 38.0 * fsc;
-        // 图片那一类占四行高度，缩略图才看得清
-        let pich = hh * 4.0;
         // 跟「清空」按钮拉开：按钮底在小字时约到 hy+21，字号大了会更高
         let top = hy + (24.0 * fsc + 8.0).max(22.0);
         // 这一页只干一件事，列表直接铺到状态栏上方，不另外限高
         let avail = (foot_y - 12.0 - top).max(hh);
+        // 图片那一类占四行高度，缩略图才看得清；
+        // 但如果差一点点就能多塞一张，就把图片行压到一半，别让底下空一大片
+        let pich0 = hh * 4.0;
+        let pich = if avail < pich0 * 2.0 && avail > pich0 * 1.4 {
+            avail / 2.0
+        } else {
+            pich0
+        };
         let row_h = |kind: u8, has_pic: bool| -> f32 {
             if kind == 4 && has_pic {
                 pich
