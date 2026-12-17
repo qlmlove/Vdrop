@@ -139,6 +139,9 @@ struct Hits {
     hist_row: [Rect; 10],
     /// 这一行的文字在屏幕上有没有被截断
     hist_clip: [bool; 10],
+    /// 这一行的「内容」区域：文字行是文字那一格，图片行是缩略图。
+    /// 气泡只在这一块里出，时间/类型/来源/按钮上都不算
+    hist_body: [Rect; 10],
     /// 接力历史右上角「清空」
     clear_hist: Rect,
     /// 清空二次确认框里的两个按钮
@@ -1322,6 +1325,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 let mut tx = lane_x;
                 let mut ty = y;
                 let mut th = rh;
+                let mut body_r = Rect::new(lane_x, y, 0.0, 0.0);
                 if has_pic {
                     // 缩略图占满内容列，但别压到右边按钮
                     let cap = (text_right - lane_x - 8.0).max(60.0);
@@ -1329,12 +1333,16 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     // 手机截图多是竖的，缩略图也竖着放，比正方形看得清
                     let iw = side * 0.78;
                     let ir = Rect::new(lane_x, y + (rh - side) / 2.0, iw, side);
+                    body_r = ir;
                     c.round(ir.x - 1.0, ir.y - 1.0, ir.w + 2.0, ir.h + 2.0, 4.0, C_SOFT);
                     if !c.image(&h.url, ir.x, ir.y, ir.w, ir.h) {
                         c.round(ir.x, ir.y, ir.w, ir.h, 4.0, C_SOFT);
                     }
                 }
                 let tw = (text_right - tx).max(40.0);
+                if !has_pic {
+                    body_r = Rect::new(tx, y, tw, rh);
+                }
                 // 手机那边复制来的内容常带换行，列表里压成一行显示，原文进气泡看
                 // 图片行没有正文，正文那格留给缩略图
                 let shown: String = if has_pic {
@@ -1373,6 +1381,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 hits.hist_row[vi] = Rect::new(hl.x, y, hl.w, rh);
                 map[vi] = *i;
                 picmap[vi] = has_pic;
+                hits.hist_body[vi] = body_r;
                 // 一行放不下（会走省略号）或者原文比摘要长，都算「有更多内容等着看」
                 let line_h = 11.0 * fsc * 1.55;
                 hits.hist_clip[vi] = !has_pic && c.wrap_h(&shown, 11.0, false, tw) > line_h;
@@ -3582,15 +3591,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut tt = app.tt.lock().unwrap();
                 // 只有两种行会出气泡：内容被截断的文字行、图片行。
                 // 文字完整显示的普通行，鼠标划过什么也不弹
-                let (clip, pic) = {
+                let (clip, pic, in_body) = {
                     let hs = *app.hit.lock().unwrap();
                     let vi = row.saturating_sub(1);
                     (
                         hs.hist_clip.get(vi).copied().unwrap_or(false),
                         app.hist_pic.lock().map(|p| p[vi.min(9)]).unwrap_or(false),
+                        hs.hist_body.get(vi).map(|b| b.has(dx, dy)).unwrap_or(false),
                     )
                 };
-                let want_row = if row > 0 && (clip || pic) { row } else { 0 };
+                let want_row = if row > 0 && in_body && (clip || pic) {
+                    row
+                } else {
+                    0
+                };
                 if tt.0 != want_row {
                     *tt = (
                         want_row,
