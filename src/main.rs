@@ -3630,10 +3630,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let delta = ((wp >> 16) & 0xffff) as i16 as i32;
-            // 一格滚固定距离，跟条目多少、行高都没关系
             let notches = delta as f32 / 120.0;
+            // 一格滚多远跟系统设置走（设置 → 鼠标 → 每次要滚动的行数），不自己定
+            let mut lines: u32 = 3;
+            unsafe {
+                SystemParametersInfoW(
+                    SPI_GETWHEELSCROLLLINES,
+                    0,
+                    &mut lines as *mut u32 as *mut core::ffi::c_void,
+                    0,
+                );
+            }
+            let fsc = app
+                .sh
+                .cfg
+                .lock()
+                .map(|g| (g.font / engine::FONT_BASE).max(0.5))
+                .unwrap_or(1.0);
+            let step = if lines == 0 {
+                // 系统设成「不滚动」
+                0.0
+            } else if lines == u32::MAX {
+                // 系统设成「整页」：一页就是列表能露出的高度
+                let (_, ph) = unsafe { client_px(app.hwnd) };
+                let k = (app.dpi as f32 / 96.0).max(0.5);
+                (ph as f32 / k - TITLE_H - BAR_H - FOOT_BAR_H).max(0.0)
+            } else {
+                // 一行就是列表里一行文字的高度
+                38.0 * fsc * lines as f32
+            };
             let mut sc = app.hist_scroll.lock().unwrap();
-            *sc = (*sc - notches * 96.0).max(0.0);
+            *sc = (*sc - notches * step).max(0.0);
             drop(sc);
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
