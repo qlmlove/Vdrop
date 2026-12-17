@@ -1256,9 +1256,10 @@ fn spawn_pic(sh: Arc<Shared>, path: String) {
                     return;
                 }
                 let staged = target.display().to_string();
-                let brief = format!("{}（{}）", name, human_size(data.len() as u64));
+                // 列表里只报「手机图片」和大小，不铺原始文件名和缓存路径
+                let brief = format!("手机图片 · {}", human_size(data.len() as u64));
                 log(&format!("[relay] 收到图片，已缓存 {staged}"));
-                push_hist(&sh, 4, 0, brief.clone(), staged.clone(), staged.clone());
+                push_hist(&sh, 4, 0, brief.clone(), brief, staged.clone());
                 *sh.popup.lock().unwrap() = Some(Relay {
                     kind: 4,
                     title: "来自手机图片".into(),
