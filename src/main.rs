@@ -1199,12 +1199,13 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             );
         } else {
             let off = (*app.hist_off.lock().unwrap()).min(total.saturating_sub(1));
-            // 从 off 往后按每行实际高度往下排，超出可视区就停
+            // 从 off 往后按每行实际高度往下排。能露多少画多少：
+            // 只剩半行也画，露出半截比在底下留一片空白更好，多出来的部分靠 clip 裁掉
             let mut ys: Vec<(usize, f32, f32)> = Vec::new();
             let mut yy = top;
             for (i, h) in hist.iter().enumerate().skip(off) {
                 let rh = row_h(h.kind, !h.url.is_empty());
-                if !ys.is_empty() && yy + rh > top + avail {
+                if yy >= top + avail - 2.0 {
                     break;
                 }
                 ys.push((i, yy, rh));
@@ -1218,6 +1219,8 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             let hl = Rect::new(cx, top, cw, avail);
             c.round(hl.x, hl.y, hl.w, hl.h, 10.0, C_WHITE);
             c.round_line(hl.x + 0.5, hl.y + 0.5, hl.w - 1.0, hl.h - 1.0, 10.0, C_LINE, 1.0);
+            // 最后一行可能只露出一半，超出卡片的部分裁掉，别画到状态栏上
+            c.clip(hl.x + 1.0, hl.y + 1.0, hl.w - 2.0, hl.h - 2.0);
             for (vi, (i, y, rh)) in ys.iter().enumerate() {
                 let h = &hist[*i];
                 let y = *y;
@@ -1330,6 +1333,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 let line_h = 11.0 * fsc * 1.55;
                 hits.hist_clip[vi] = !has_pic && c.wrap_h(&shown, 11.0, false, tw) > line_h;
             }
+            c.unclip();
             // 鼠标在某一行停住，就把这条被截断的内容完整浮出来
             let tt = *app.tt.lock().unwrap();
             if tt.0 > 0 && tt.4 {

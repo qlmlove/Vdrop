@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap,
+    D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap,
     D2D1_BITMAP_PROPERTIES,
     D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
@@ -273,6 +273,22 @@ impl Canvas {
             col.a = a.clamp(0.0, 1.0);
             let Ok(b) = rt.CreateSolidColorBrush(&col, None) else { return };
             rt.FillRectangle(&rect_of(x, y, w, h), &b);
+        }
+    }
+
+    /// 把后面的绘制限制在这个矩形里。
+    /// 列表宁可露出半行也别留半行空白，露出来的那半行靠它裁齐
+    pub fn clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        unsafe {
+            let Some(rt) = self.rt.as_ref() else { return };
+            rt.PushAxisAlignedClip(&rect_of(x, y, w, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn unclip(&mut self) {
+        unsafe {
+            let Some(rt) = self.rt.as_ref() else { return };
+            rt.PopAxisAlignedClip();
         }
     }
 
