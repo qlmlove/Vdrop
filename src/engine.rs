@@ -962,7 +962,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 let echoed = sh
                                     .clip_echo
                                     .lock()
-                                    .map(|e| *e == t)
+                                    .map(|e| clip_same(&e, &t))
                                     .unwrap_or(false);
                                 if echoed {
                                     log("[relay] 手机回显同一段内容，忽略");
@@ -1411,6 +1411,17 @@ fn fetch_pic(sh: &Arc<Shared>, path: &str) -> Result<Vec<u8>, String> {
     Ok(r.body)
 }
 
+/// 两段剪贴板内容算不算同一段。
+///
+/// Windows 剪贴板会把 `\n` 变成 `\r\n`，有的程序还会在结尾补一个换行，
+/// 直接比字符串就会把同一段内容看成「又复制了一次」。归一化之后再比。
+pub fn clip_same(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        s.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+    }
+    norm(a) == norm(b)
+}
+
 /// 界面点「复制」时用：把文字放进剪贴板。
 ///
 /// 这是本机自己发起的一次复制（比如把验证码放进剪贴板去粘到别处），
@@ -1650,7 +1661,7 @@ pub fn spawn_clip_watch(sh: Arc<Shared>) {
                 }
                 let changed = {
                     let mut echo = sh.clip_echo.lock().unwrap();
-                    if *echo == t {
+                    if clip_same(&echo, &t) {
                         false
                     } else {
                         *echo = t.clone();
