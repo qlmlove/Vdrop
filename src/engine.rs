@@ -1118,6 +1118,30 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                             }
                         }
                     }
+                    // 二进制帧先只记下来：图片剪贴板这类内容如果走这条路，得先看清它长什么样
+                    0x2 => {
+                        let head: Vec<String> = payload
+                            .iter()
+                            .take(96)
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        let as_text: String = payload
+                            .iter()
+                            .take(160)
+                            .map(|&b| {
+                                if (32..127).contains(&b) {
+                                    b as char
+                                } else {
+                                    '.'
+                                }
+                            })
+                            .collect();
+                        log(&format!(
+                            "[ws] <- bin len={} head={} text={as_text}",
+                            payload.len(),
+                            head.join(" ")
+                        ));
+                    }
                     _ => {}
                 },
             }

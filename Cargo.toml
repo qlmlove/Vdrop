@@ -1,6 +1,6 @@
 [package]
 name = "vdrop"
-version = "2026.12.61"
+version = "2026.12.65"
 edition = "2021"
 
 [dependencies]
