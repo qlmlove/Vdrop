@@ -2765,12 +2765,6 @@ fn hs_read(tcp: &mut TcpStream) -> Result<(serde_json::Value, String), String> {
 /// 探路帧手机不弹确认（官方自己每帧都先发 22），所以扫到别人家的手机也不会打扰对方。
 /// 判据：回包 open_Id 是我们自己的回声、不作数；认 `account`（手机侧脱敏号）
 /// 尾号 + extra_info 里的 auth_status:true。
-/// 脱敏号里露出来的尾部数字（`138****5678` → `98`，`139****3275` → `3275`），用来给人认手机
-fn tail4(acct: &str) -> String {
-    let d: String = acct.chars().rev().take_while(|c| c.is_ascii_digit()).take(4).collect();
-    d.chars().rev().collect()
-}
-
 /// 对一台设备发一帧静默探路，读回它的身份：`(是不是本账号, 手机脱敏号)`。
 /// 帧不带任何可见提示，对方手机不会弹确认（实测 .17/.21 两台都没弹）。
 fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String)> {
@@ -2824,7 +2818,7 @@ fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String)> {
     let same_oid = !oid.trim().is_empty() && rid.eq_ignore_ascii_case(oid.trim());
     log(&format!(
         "[scan] {ip} 回包 account={racc} target={tid} auth={auth} 尾号={mine} oid={same_oid} | {}",
-        text.chars().take(200).collect::<String>()
+        text.chars().take(400).collect::<String>()
     ));
     // 别人的手机也带脱敏号回来，留着给界面显示「这是谁的手机」；
     // 能不能连另说：只有 auth 且身份对得上才算本账号
@@ -2988,10 +2982,9 @@ pub fn scan_lan(sh: Arc<Shared>) {
         for d in found.iter_mut() {
             d.name = if d.ip == last_ip && !last_name.is_empty() {
                 last_name.clone()
-            } else if d.acct.is_empty() {
-                "vivo 手机".to_string()
             } else {
-                format!("vivo 手机（尾号 {}）", tail4(&d.acct))
+                // 同账号但没连过：昵称也拿不到，不编
+                "未知名设备".to_string()
             };
         }
         found.sort_by_key(|d| d.ip != last_ip);
@@ -3048,12 +3041,13 @@ pub fn scan_all(sh: Arc<Shared>) {
                     (false, String::new())
                 };
                 out.push(LanDev {
+                    // 昵称只有本账号那台拿得到（手机自己报的 deviceName）。
+                    // 别人的手机在 10191 回包里不带昵称字段，只有 account/open_Id/target_id，
+                    // 硬编一个「vivo 设备」就是编，这里如实写「未知名设备」
                     name: if own && !last_name.is_empty() {
                         last_name.clone()
-                    } else if acct.is_empty() {
-                        "vivo 手机".to_string()
                     } else {
-                        format!("vivo 手机（尾号 {}）", tail4(&acct))
+                        "未知名设备".to_string()
                     },
                     ip,
                     acct,
