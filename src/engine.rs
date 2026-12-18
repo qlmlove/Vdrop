@@ -67,9 +67,19 @@ pub struct Dev {
     pub name: String,
 }
 
+/// 局域网搜索页用：不管账号是谁的，10191 应答就列出来，`own` 标出是不是本账号
+#[derive(Clone)]
+pub struct LanDev {
+    pub ip: String,
+    pub name: String,
+    pub own: bool,
+}
+
 pub struct Shared {
     /// 局域网里扫出来的同账号设备（谁开着 10191 谁在）
     pub devs: Mutex<Vec<Dev>>,
+    /// 局域网搜索页的全量结果（含别人的设备），own 标同账号
+    pub all_devs: Mutex<Vec<LanDev>>,
     /// 引擎那边改了要显示的东西，界面下一圈重画
     pub dirty: AtomicBool,
     pub st: Mutex<State>,
@@ -158,6 +168,7 @@ impl Shared {
         };
         Arc::new(Self {
             devs: Mutex::new(seed_devs),
+            all_devs: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
             st: Mutex::new(State {
                 phase: 0,
@@ -2971,6 +2982,57 @@ pub fn scan_lan(sh: Arc<Shared>) {
             return;
         }
         *sh.devs.lock().unwrap() = found;
+        sh.dirty.store(true, Ordering::Relaxed);
+    });
+}
+
+/// 局域网搜索页用：/24 全量扫，10191 应答就列出来，**不按账号过滤**。
+/// 已登录时多发一帧静默探路，把本账号那台标出来；别人的手机因此不会弹确认。
+pub fn scan_all(sh: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let Some(base) = local_base() else { return };
+        let me = local_ip(&format!("{base}.1"));
+        let (can_verify, last_name) = {
+            let c = sh.cfg.lock().unwrap();
+            (!c.account_open_id.trim().is_empty(), c.last_name.clone())
+        };
+        let mut hs = Vec::new();
+        for n in 1..=254u16 {
+            let ip = format!("{base}.{n}");
+            hs.push(std::thread::spawn(move || {
+                let sa: SocketAddr = format!("{ip}:{HANDSHAKE_PORT}").parse().ok()?;
+                TcpStream::connect_timeout(&sa, Duration::from_millis(300))
+                    .ok()
+                    .map(|_| ip)
+            }));
+        }
+        let mut out: Vec<LanDev> = Vec::new();
+        for h in hs {
+            if let Ok(Some(ip)) = h.join() {
+                if ip == me {
+                    continue;
+                }
+                let own = if can_verify { probe_own(&sh, &ip).is_some() } else { false };
+                out.push(LanDev {
+                    name: if own && !last_name.is_empty() {
+                        last_name.clone()
+                    } else {
+                        "vivo 设备".to_string()
+                    },
+                    ip,
+                    own,
+                });
+            }
+        }
+        out.sort_by_key(|d| (!d.own, d.ip.clone()));
+        log(&format!(
+            "[lan] 局域网搜索 {} 台: {:?}",
+            out.len(),
+            out.iter()
+                .map(|d| format!("{}({})", d.ip, if d.own { "本账号" } else { "其他" }))
+                .collect::<Vec<_>>()
+        ));
+        *sh.all_devs.lock().unwrap() = out;
         sh.dirty.store(true, Ordering::Relaxed);
     });
 }
