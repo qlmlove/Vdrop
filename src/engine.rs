@@ -60,7 +60,18 @@ pub struct State {
     pub qr: Option<Qr>,
 }
 
+/// 局域网里发现的一台设备
+#[derive(Clone)]
+pub struct Dev {
+    pub ip: String,
+    pub name: String,
+}
+
 pub struct Shared {
+    /// 局域网里扫出来的同账号设备（谁开着 10191 谁在）
+    pub devs: Mutex<Vec<Dev>>,
+    /// 引擎那边改了要显示的东西，界面下一圈重画
+    pub dirty: AtomicBool,
     pub st: Mutex<State>,
     pub token: Mutex<String>,
     pub ip: Mutex<String>,
@@ -116,8 +127,29 @@ impl Shared {
         spawn_relay_probe();
         // 上次连过的设备只记地址：真正的会话 token 每次由 10191 预握手现取，
         // 老会话讲完就废，不存在“存着下次接着用”这回事
-        let last_ip = cfg.last_ip.clone();
+        // 启动时要不要接着连上次的设备：必须「已登录账号」且「自动连接同账号设备」开着。
+        // 没登录或开关关着，启动就是干净的未连接状态，绝不自己发起连接。
+        let last_ip = if !cfg.account_token.is_empty() && cfg.auto_connect {
+            cfg.last_ip.clone()
+        } else {
+            String::new()
+        };
+        // 上次连过的设备先摆进列表，界面第一帧就有东西可点，扫描到了再刷新
+        let seed_devs = if !cfg.account_token.is_empty() && !cfg.last_ip.is_empty() {
+            vec![Dev {
+                ip: cfg.last_ip.clone(),
+                name: if cfg.last_name.is_empty() {
+                    "vivo 设备".to_string()
+                } else {
+                    cfg.last_name.clone()
+                },
+            }]
+        } else {
+            Vec::new()
+        };
         Arc::new(Self {
+            devs: Mutex::new(seed_devs),
+            dirty: AtomicBool::new(false),
             st: Mutex::new(State {
                 phase: 0,
                 msg: "未连接".into(),
@@ -156,11 +188,13 @@ impl Shared {
 
     /// 上次的设备还在配置里，就把它的地址拿出来先试一次（token 由预握手现取）
     pub fn resume(&self) -> Option<String> {
-        let (ip, name) = {
+        let (ip, name, allowed) = {
             let c = self.cfg.lock().unwrap();
-            (c.last_ip.clone(), c.last_name.clone())
+            // 只有登录了账号、且「自动连接同账号设备」打开，才允许启动时接着连上次的设备
+            let ok = !c.account_token.is_empty() && c.auto_connect;
+            (c.last_ip.clone(), c.last_name.clone(), ok)
         };
-        if ip.trim().is_empty() {
+        if !allowed || ip.trim().is_empty() {
             return None;
         }
         *self.ip.lock().unwrap() = ip.clone();
@@ -493,6 +527,203 @@ fn gw(method: &str, path: &str, headers: &[(&str, String)], body: Option<&[u8]>)
     http_round(&mut io, method, path, GATEWAY, headers, body, false)
 }
 
+/// 面向 passport 等 Web 接口的一次性 HTTPS POST（连完即断）。
+pub fn https_post(host: &str, path: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> Result<Resp, String> {
+    let addr = resolve(host, 443)?;
+    let mut io = tls(host, addr, Duration::from_secs(15))?;
+    let owned: Vec<(String, String)> = headers;
+    let refs: Vec<(&str, String)> = owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    http_round(&mut io, "POST", path, host, &refs, Some(&body), false)
+}
+
+struct WinHttpHandle(*mut core::ffi::c_void);
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle(self.0) };
+    }
+}
+
+/// 走系统 WinHTTP 的 HTTPS POST。
+/// 登录等公网接口走这里，程序里就不存在自己拼的 TLS 栈直连 443 的行为。
+/// passport 那套接口靠 cookie 认会话：申请码时下发的 cookie 必须跟着后续查询走，
+/// 否则确认完了服务端也不知道该把 token 发给谁。只按 host 存，不跨站发。
+static COOKIE_JAR: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+
+pub fn winhttp_post(
+    host: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<Resp, String> {
+    use windows_sys::Win32::Networking::WinHttp::*;
+    unsafe {
+        let agent: Vec<u16> = "Vdrop/1.0\0".encode_utf16().collect();
+        let sess = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if sess.is_null() {
+            return Err("WinHttpOpen 失败".into());
+        }
+        let _s = WinHttpHandle(sess);
+
+        let hostw: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+        let conn = WinHttpConnect(sess, hostw.as_ptr(), 443, 0);
+        if conn.is_null() {
+            return Err("WinHttpConnect 失败".into());
+        }
+        let _c = WinHttpHandle(conn);
+
+        let verb: Vec<u16> = "POST\0".encode_utf16().collect();
+        let pathw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let req = WinHttpOpenRequest(
+            conn,
+            verb.as_ptr(),
+            pathw.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            return Err("WinHttpOpenRequest 失败".into());
+        }
+        let _r = WinHttpHandle(req);
+
+        let mut hs = String::new();
+        {
+            let jar = COOKIE_JAR.lock().unwrap();
+            let ck: Vec<String> = jar
+                .iter()
+                .filter(|(h, _, _)| h == host)
+                .map(|(_, k, v)| format!("{k}={v}"))
+                .collect();
+            if !ck.is_empty() {
+                hs.push_str(&format!("Cookie: {}\r\n", ck.join("; ")));
+            }
+        }
+        for (k, v) in headers {
+            hs.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !hs.is_empty() {
+            let hsw: Vec<u16> = hs.encode_utf16().collect();
+            let _ = WinHttpAddRequestHeaders(
+                req,
+                hsw.as_ptr(),
+                hs.len() as u32,
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            );
+        }
+
+        if WinHttpSendRequest(
+            req,
+            std::ptr::null(),
+            0,
+            body.as_ptr() as *const core::ffi::c_void,
+            body.len() as u32,
+            body.len() as u32,
+            0,
+        ) == 0
+        {
+            return Err(format!(
+                "WinHttpSendRequest 失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if WinHttpReceiveResponse(req, std::ptr::null_mut()) == 0 {
+            return Err(format!(
+                "WinHttpReceiveResponse 失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let mut status: u32 = 0;
+        let mut sz: u32 = 4;
+        let _ = WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            &mut status as *mut u32 as *mut core::ffi::c_void,
+            &mut sz,
+            std::ptr::null_mut(),
+        );
+
+        // 收下 Set-Cookie，下次同 host 请求原样带回
+        {
+            let mut hl: u32 = 0;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut hl,
+                std::ptr::null_mut(),
+            );
+            if hl > 0 {
+                let mut hb = vec![0u16; hl as usize / 2 + 1];
+                let mut hl2 = hl;
+                if WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                    std::ptr::null(),
+                    hb.as_mut_ptr() as *mut core::ffi::c_void,
+                    &mut hl2,
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    let raw = String::from_utf16_lossy(&hb[..hl2 as usize / 2]);
+                    let mut jar = COOKIE_JAR.lock().unwrap();
+                    for line in raw.split("\r\n") {
+                        let Some(rest) = line.strip_prefix("Set-Cookie:") else {
+                            continue;
+                        };
+                        let kv = rest.split(';').next().unwrap_or("").trim();
+                        let Some(eq) = kv.find('=') else { continue };
+                        let k = kv[..eq].trim().to_string();
+                        let v = kv[eq + 1..].trim().to_string();
+                        if k.is_empty() {
+                            continue;
+                        }
+                        match jar.iter_mut().find(|(h, kk, _)| h == host && *kk == k) {
+                            Some(slot) => slot.2 = v,
+                            None => jar.push((host.to_string(), k, v)),
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(req, &mut avail) == 0 || avail == 0 {
+                break;
+            }
+            let mut buf = vec![0u8; avail as usize];
+            let mut got: u32 = 0;
+            if WinHttpReadData(
+                req,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                avail,
+                &mut got,
+            ) == 0
+            {
+                break;
+            }
+            buf.truncate(got as usize);
+            out.extend_from_slice(&buf);
+        }
+
+        Ok(Resp {
+            status: status as u16,
+            body: out,
+        })
+    }
+}
+
 fn get_sid() -> Result<String, String> {
     let r = gw("GET", "/vbusiness/scan/sid", &[("userId", USER_ID.to_string())], None)?;
     let v: serde_json::Value =
@@ -731,19 +962,29 @@ pub fn ws_connect(ip: &str, token: &str) -> Result<StreamOwned<ClientConnection,
 
 pub use std::sync::atomic::AtomicU16 as PortSlot;
 
-/// 官方常量：PC 侧 relay 监听 8904、vdfs 监听 5679；手机侧对应 8903 与 5678。
-/// 图片剪贴板是手机主动连电脑这两个口，方向和主连接相反
+/// 官方常量：PC 侧 relay 监听 8904；手机侧对应 8903。
 pub static RELAY_BIND: AtomicU16 = AtomicU16::new(0);
-pub static VDFS_BIND: AtomicU16 = AtomicU16::new(0);
 /// 8904 上现在有没有手机挂着。有才算 relay 连上，这时才能告诉手机 1
 pub static RELAY_LIVE: AtomicBool = AtomicBool::new(false);
 /// 本次会话手机下发的链路密钥（SHADOW_LIKE 里的 key/iv），relay 载荷用它加密
 pub static SESS_KEY: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// 上一次报给手机的 relay 状态，变了才重报，别每轮回一次
 pub static RELAY_TOLD: AtomicBool = AtomicBool::new(false);
+/// PC 侧链路密钥，报给手机用的那一套；进程内生成一次就固定
+static PC_KEY_PAIR: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// 8904 包头里的源/目标设备号（各 6 位），发心跳包要用
 pub static PC_DEVID: Mutex<Option<String>> = Mutex::new(None);
 pub static PHONE_DEVID: Mutex<Option<String>> = Mutex::new(None);
+
+// ---------------- 本地 IPC 中枢（顶替官方 pcsuite 的 9199） ----------------
+//
+// 官方 relay 和 vdfsServer 都不是独立服务：它们启动后以 IPC 客户端身份连
+// 127.0.0.1:9199，注册名是 <service>$-$<hashId>，然后等服务端把会话密钥
+// (on_startup_paraments) 和设备信息 (on_mobile_device_connected) 推下来。
+// 这两个组件必须在场，图片剪贴板才成立（手机拉图连的是 5679）。
+// 官方 9199 是单向的：只许服务端推，客户端之间互发一律丢弃，
+// 所以想让它们在 pcsuite 不跑的情况下工作，只能由我们当这个服务端。
+
 
 /// 8904 的心跳：8 字节大端总长 + 30 字节包头，business=101，载荷为空
 fn relay_heartbeat(src: &str, dst: &str) -> Vec<u8> {
@@ -761,123 +1002,11 @@ fn relay_heartbeat(src: &str, dst: &str) -> Vec<u8> {
 }
 
 fn spawn_relay_probe() {
-    // 8904 上的载荷是加密的，密钥由官方 relay 内部派生，外部拿不到。
-    // 官方 relay 会把剪贴板事件通过本机 9199 抛给官方主程序（on_clipboard_event），
-    // 图片才落得进系统剪贴板。所以这个端口交给官方 relay，我们不再自己解析。
-    if delegate_relay() {
-        // relay 退到 8906，我们自己占 8904 做透明桥接：
-        // 手机照常连 8904，数据原样转给 relay，同时把字节记下来。
-        spawn_relay_bridge();
-    } else {
-        // 自己占 8904；万一 8906 上有 relay 就顺手桥接过去，没有就只记录
-        spawn_ws_probe(&RELAY_BIND, 8904, "relay", Some(8906));
-    }
-    // 5679 完全归官方 vdfsServer（手机拉着图片时要连它）。
-    // 我们只是把这个端口号报给手机，自己不去听，抢了 IPv4 那一半会把手机的文件请求接死。
-    log("[vdfs] 5679 交给官方 vdfsServer，不监听");
+    // 8904 是手机连过来的主通道，自己听。图片那条链（官方 relay + vdfsServer
+    // + 9199 中枢）已经整体去掉，这里不再拉起任何官方组件。
+    spawn_ws_probe(&RELAY_BIND, 8904, "relay", None);
 }
 
-/// 把 8904 让给官方 vivorelay。已经有 relay 占着就直接复用，没有就拉一个起来。
-fn delegate_relay() -> bool {
-    const RELAY_EXE: &str = r"C:\Program Files (x86)\pcsuite\vivorelay\vivorelay.exe";
-    const URL: &str = "/keyboardMouseCoordination?hashId=keyboardMouseCoordination";
-
-    // 调试用：VDROP_RELAY_SELF=1 时不委托，自己占 8904 抓包
-    if std::env::var("VDROP_RELAY_SELF").is_ok() {
-        log("[relay] VDROP_RELAY_SELF 生效，自己监听 8904");
-        return false;
-    }
-
-    if std::net::TcpListener::bind(("127.0.0.1", 8906)).is_err() {
-        log("[relay] 8906 已被占用，直接复用");
-        return true;
-    }
-    if !std::path::Path::new(RELAY_EXE).exists() {
-        log("[relay] 没装官方套件，退回自己监听");
-        return false;
-    }
-    let log_dir = std::env::var("APPDATA")
-        .map(|a| format!("{a}\\pcsuite\\log\\vdrop_relay"))
-        .unwrap_or_else(|_| ".".to_string());
-    let _ = std::fs::create_dir_all(&log_dir);
-    match std::process::Command::new(RELAY_EXE)
-        .args(["--url", URL, "--port", "9199", "--listenport", "8906", "--log"])
-        .arg(&log_dir)
-        // 官方启动时带这个，relay 的解密密钥从这里加载，少了它一律 DataDecrypte faild
-        .args(["--libs", r"C:\Program Files (x86)\pcsuite\libs"])
-        .spawn()
-    {
-        Ok(mut c) => {
-            // relay 遇到过 delay-load 起不来的情况，起来后没真的监听就得让位
-            std::thread::sleep(std::time::Duration::from_millis(700));
-            if std::net::TcpStream::connect(("127.0.0.1", 8906)).is_ok() {
-                log(&format!("[relay] 已拉起官方 relay（pid {}）到 8906", c.id()));
-                true
-            } else {
-                log("[relay] relay 没监听 8906，退回自己监听 8904");
-                let _ = c.kill();
-                false
-            }
-        }
-        Err(e) => {
-            log(&format!("[relay] 官方 relay 起不来：{e}"));
-            false
-        }
-    }
-}
-
-/// 8904 -> 127.0.0.1:8906 的透明桥接，上行下行都留一份原始字节
-fn spawn_relay_bridge() {
-    std::thread::spawn(move || {
-        let listen = match std::net::TcpListener::bind(("0.0.0.0", 8904u16)) {
-            Ok(l) => l,
-            Err(e) => {
-                log(&format!("[relay] 桥接绑定 8904 失败: {e}"));
-                return;
-            }
-        };
-        RELAY_BIND.store(8904, Ordering::Relaxed);
-        log("[relay] 桥接 8904 -> 127.0.0.1:8906");
-        let base = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        for conn in listen.incoming() {
-            let Ok(s) = conn else { continue };
-            let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-            log(&format!("[relay] 连接来自 {peer}"));
-            let base_thread = base.clone();
-            std::thread::spawn(move || {
-                let Ok(up) = std::net::TcpStream::connect(("127.0.0.1", 8906u16)) else {
-                    log("[relay] 转接 8906 失败，relay 没在跑");
-                    return;
-                };
-                let _ = s.set_nodelay(true);
-                let _ = up.set_nodelay(true);
-                RELAY_LIVE.store(true, Ordering::Relaxed);
-                struct Off;
-                impl Drop for Off {
-                    fn drop(&mut self) {
-                        RELAY_LIVE.store(false, Ordering::Relaxed);
-                    }
-                }
-                let _off = Off;
-                let (s2, up2) = match (s.try_clone(), up.try_clone()) {
-                    (Ok(a), Ok(b)) => (a, b),
-                    _ => return,
-                };
-                let path_up = base_thread.join("relay_up.bin");
-                let path_down = base_thread.join("relay_down.bin");
-                let down = std::thread::spawn(move || {
-                    relay_pump(up2, s2, path_down);
-                });
-                relay_pump(s, up, path_up);
-                let _ = down.join();
-                log("[relay] 桥接断开");
-            });
-        }
-    });
-}
 
 fn relay_pump(mut from: std::net::TcpStream, mut to: std::net::TcpStream, path: std::path::PathBuf) {
     let mut f = std::fs::File::create(&path).ok();
@@ -1323,10 +1452,32 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                         }
                         let _ = io.flush();
                     }
+                    0x2 => {
+                        // 二进制帧：手机推的文件/图片类接力走这里，先看清它发了什么
+                        let take = if payload.len() <= 512 { payload.len() } else { 256 };
+                        let head: Vec<String> = payload
+                            .iter()
+                            .take(take)
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        log(&format!(
+                            "[ws] <- 二进制帧 {} 字节 hex={}",
+                            payload.len(),
+                            head.join(" ")
+                        ));
+                        // 免确认要的 masterKey 有可能藏在这里，出现就整帧落盘
+                        let ascii = String::from_utf8_lossy(&payload);
+                        if ascii.contains("masterKey") || ascii.contains("master_key") {
+                            log(&format!("[ws] !! 二进制帧里出现 masterKey：{ascii}"));
+                        }
+                    }
                     0x1 => {
                         let text = String::from_utf8_lossy(&payload).to_string();
                         let brief: String = text.chars().take(2000).collect();
                         log(&format!("[ws] <- {brief}"));
+                        if text.contains("masterKey") || text.contains("master_key") {
+                            log(&format!("[ws] !! 文本帧里出现 masterKey（{} 字节）：{text}", text.len()));
+                        }
                         // 手机在 SHADOW_LIKE 里下发本次会话的链路密钥，relay 载荷就靠它解密。
                         // 存下来，8904 收到包时才能对上号（每连一次都会变）
                         if let Some(rest) = text.split_once("SHADOW_LIKE:").map(|x| x.1) {
@@ -2239,18 +2390,14 @@ fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
     *PC_DEVID.lock().unwrap() = Some(short.clone());
     // 免扫码直连拿到的会话，手机侧记的是 WLAN；扫码进来的记 SCAN
     let ctype = if sh.pair_mode.load(Ordering::Relaxed) { "WLAN" } else { "SCAN" };
-    // 官方 appInfo 报的是 PC 侧端口：relay 8904、vdfs 5679，手机反连这两个口。
-    // super_clipboard 条目必须带 switchEnable，不带的话手机当成「关着」，复制图片时什么都不推
+    // 剪贴板只做文本，所以这里只报 anywhere_control / super_clipboard，
+    // 不再报 vdfs（图片拉取那条链已经去掉了）
+    let (pc_key, pc_iv) = {
+        let mut g = PC_KEY_PAIR.lock().unwrap();
+        g.get_or_insert_with(|| (id_hex(32), id_hex(16))).clone()
+    };
     let rp = RELAY_BIND.load(Ordering::Relaxed);
-    let vp = VDFS_BIND.load(Ordering::Relaxed);
     let mut apps = Vec::new();
-    if vp > 0 {
-        apps.push(serde_json::json!({
-            "appName": "vdfs",
-            "port": vp,
-            "version": 3
-        }));
-    }
     if rp > 0 {
         apps.push(serde_json::json!({
             "appName": "anywhere_control",
@@ -2273,8 +2420,8 @@ fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
                 "ip": local_ip(remote),
                 "pcDeviceId": short,
                 "pcDeviceName": name,
-                "key": id_hex(32),
-                "iv": id_hex(16),
+                "key": pc_key,
+                "iv": pc_iv,
                 "accountOpenId": open_id,
                 "accountName": account,
                 "connectType": ctype,
@@ -2301,30 +2448,159 @@ const HANDSHAKE_PORT: u16 = 10191;
 /// 帧头：10 字节魔数 + 4 字节大端长度 + JSON 正文
 const HS_MAGIC: &[u8; 10] = b"PAY_LOAD_1";
 
+/// 官方客户端把连过的设备记在 `%APPDATA%\pcsuite\historyPhone.json`。
+/// 里面有两样正是握手缺的：`strongToken`（确认式那帧的 token）和
+/// `pre.ext.seeds`（免授权那帧按 IP 给的 seed）。不依赖官方组件，直接读记录。
+fn pcsuite_history() -> Option<serde_json::Value> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let path = std::path::Path::new(&appdata)
+        .join("pcsuite")
+        .join("historyPhone.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn pcsuite_strong_token() -> Option<String> {
+    let v = pcsuite_history()?;
+    if let Some(s) = v
+        .pointer("/last_time_phone/strongToken")
+        .and_then(|x| x.as_str())
+    {
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    for (_, d) in v.get("HISTORY_DEVICE_MAP")?.as_object()? {
+        if let Some(s) = d.get("strongToken").and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn pcsuite_account() -> Option<String> {
+    let v = pcsuite_history()?;
+    if let Some(s) = v
+        .pointer("/last_time_phone/pre/account")
+        .and_then(|x| x.as_str())
+    {
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    for (_, d) in v.get("HISTORY_DEVICE_MAP")?.as_object()? {
+        if let Some(s) = d.pointer("/pre/account").and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// seeds 的键是 IP 把点换成下划线，例如 `192_168_1_8`
+fn pcsuite_seed(ip: &str) -> Option<String> {
+    let v = pcsuite_history()?;
+    let key = ip.replace('.', "_");
+    for (_, d) in v.get("HISTORY_DEVICE_MAP")?.as_object()? {
+        let p = format!("/pre/ext/seeds/{key}");
+        if let Some(s) = d.pointer(&p).and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// 免扫码的第一步：向 10191 要一次连接许可，返回本次会话用的新 token。
 ///
 /// 手机认可就回 `bytes:[1]`，随后 10380 自己打开；已经有别的设备连着时回 `bytes:[11]`。
-/// token 是每次现造的 64 位十六进制，跟账号、跟扫码都没有关系。
+/// token 优先用官方客户端记录里的 strongToken（同账号已授权过的那把），
+/// 记录里没有才现造 64 位十六进制。
 fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
-    let (name, mac) = {
+    let want = sh.cfg.lock().unwrap().no_confirm;
+    if !want {
+        return handshake_ct(sh, ip, 1);
+    }
+    match handshake_ct(sh, ip, 2) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            // 手机正被别的电脑占着时，回落去弹窗也没用，直接如实报错
+            if e.contains("正连着别的电脑") {
+                return Err(e);
+            }
+            // 免确认被手机挡下（回包里 connect_status:false，缺官方 sign）时
+            // 不再让用户干等，立刻放一次弹窗确认
+            log(&format!("[hs] 免确认没被放行（{e}），回落成手机上点允许"));
+            handshake_ct(sh, ip, 1)
+        }
+    }
+}
+
+fn handshake_ct(sh: &Arc<Shared>, ip: &str, ct: u8) -> Result<String, String> {
+    let (name, mac, open_id) = {
         let c = sh.cfg.lock().unwrap();
-        (c.name.clone(), c.mac.clone())
+        (c.name.clone(), c.mac.clone(), c.account_open_id.clone())
     };
-    let token = id_hex(64);
-    let extra = format!("{{\"connectType\":1,\"token\":\"{token}\"}}");
+    // 官方这一帧的 account 是脱敏手机号（如 138****5678），不是空串。
+    // 手机判断「同账号可免确认」大概率就靠它，所以优先用官方记录里的值。
+    let mut account = sh.phone_user.lock().map(|g| g.clone()).unwrap_or_default();
+    if account.is_empty() {
+        if let Some(a) = pcsuite_account() {
+            log(&format!("[hs] 用客户端记录里的 account={a}"));
+            account = a;
+        }
+    }
+    // 官方的 open_Id 一直是空串（见 ConnService 里 send connect data），
+    // 之前我们塞了脱敏 openid，手机可能因此要求重新确认
+    let oid_send = String::new();
+    let _ = open_id;
+    let token = match pcsuite_strong_token() {
+        Some(t) => {
+            log(&format!("[hs] 用客户端记录里的 strongToken={t}"));
+            t
+        }
+        None => id_hex(64),
+    };
+    // connectType 1 = 首次连接，手机上会弹一次确认。实测 connectType 2 被手机回
+    // bytes:[2] + {"auth_status":true,"connect_status":false}：账号认了，但没有 sign 就不放行
+    let extra = if ct == 2 {
+        // 照抄官方 wlanBuildConnData 的那一帧：seed 是 uuid，sign 由 masterKey 算
+        // 先测只带开关不带 sign 会不会被放行
+        let seed = match pcsuite_seed(ip) {
+            Some(s) => {
+                log(&format!("[hs] 用客户端记录里的 seed={s}"));
+                s
+            }
+            None => uuid(),
+        };
+        // 实测结论（2026-12-18）：官方这一帧带 112 字节 sign，手机对它校验内容——
+        // 随机 112 字节会被回 bytes:[28] + connect_status:false，官方同样的帧回 [23]。
+        // sign 由 masterKey 派生，而 masterKey 是官方客户端启动时 randomBytes(32)
+        // 现生成的、只发给他自己签名的进程，复刻不了。所以这里不再塞假 sign。
+        format!(
+            "{{\"connectType\":2,\"isAutoConnect\":\"1\",\"isAutoConnectNew\":\"1\",\"pcPcsuiteVersion\":720,\"seed\":\"{seed}\"}}"
+        )
+    } else {
+        format!("{{\"connectType\":{ct},\"token\":\"{token}\"}}")
+    };
     let body = serde_json::json!({
-        "account": "",
+        "account": account,
         "bytes": [0],
         "channel": 0,
         "deviceName": name,
         "extra_info": extra,
         "id": 87654321,
-        "open_Id": "",
+        "open_Id": oid_send,
         "service_id": "com.vivo.pcsuite.SERVICE",
         "target_id": mac.to_lowercase(),
         "type": 1,
     })
     .to_string();
+    log(&format!("[hs] -> {body}"));
 
     let mut frame = Vec::with_capacity(body.len() + 14);
     frame.extend_from_slice(HS_MAGIC);
@@ -2336,7 +2612,8 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
         .map_err(|e| format!("连不上手机 {ip}:{HANDSHAKE_PORT}（{e}）"))?;
     let _ = tcp.set_nodelay(true);
     // 手机上可能会弹一次确认，给足 12 秒；超时就当对方拒绝，不再无限等
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(12)));
+    // 手机上要人来点「允许」，12 秒根本不够，给足一分钟
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
     tcp.write_all(&frame).map_err(|e| format!("发送失败: {e}"))?;
     let _ = tcp.flush();
@@ -2415,8 +2692,85 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
     }
 }
 
-/// 挂断当前会话，停在未连接页：不自动出码、也不自动去敲手机，等用户选入口。
-/// 电脑端点「断开」和手机侧主动断开都走这里，两边行为保持一致。
+// ---------------- 局域网发现 ----------------
+
+/// 本机所在的 /24 网段，例如 192.168.1
+fn local_base() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // 不真发包，只为让系统选出出口网卡，拿到本机的内网地址
+    s.connect("223.5.5.5:53").ok()?;
+    let ip = s.local_addr().ok()?.ip().to_string();
+    let seg: Vec<&str> = ip.split('.').collect();
+    if seg.len() == 4 {
+        Some(format!("{}.{}.{}", seg[0], seg[1], seg[2]))
+    } else {
+        None
+    }
+}
+
+/// 扫一遍局域网：谁在 10191 上应答，就是一台在网的同账号设备。
+/// 只做 TCP 连通性探测，不调官方接口、不惊动手机、不改配置。
+pub fn scan_lan(sh: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let Some(base) = local_base() else { return };
+        let mut found: Vec<Dev> = Vec::new();
+        let mut hs = Vec::new();
+        for last in 1..=254u16 {
+            let probe = format!("{base}.{last}");
+            let ret = probe.clone();
+            hs.push(std::thread::spawn(move || {
+                let sa: std::net::SocketAddr =
+                    format!("{probe}:{HANDSHAKE_PORT}").parse().ok()?;
+                std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(350))
+                    .ok()
+                    .map(|_| ret)
+            }));
+        }
+        for h in hs {
+            if let Ok(Some(ip)) = h.join() {
+                found.push(Dev {
+                    ip,
+                    name: String::new(),
+                });
+            }
+        }
+        let (last_ip, last_name) = {
+            let c = sh.cfg.lock().unwrap();
+            (c.last_ip.clone(), c.last_name.clone())
+        };
+        for d in found.iter_mut() {
+            d.name = if d.ip == last_ip && !last_name.is_empty() {
+                last_name.clone()
+            } else {
+                "vivo 设备".to_string()
+            };
+        }
+        found.sort_by_key(|d| d.ip != last_ip);
+        found.dedup_by(|a, b| a.ip == b.ip);
+        log(&format!(
+            "[lan] 扫到 {} 台: {:?}",
+            found.len(),
+            found.iter().map(|d| d.ip.clone()).collect::<Vec<_>>()
+        ));
+        if found.is_empty() {
+            // 一台都没扫到（手机锁屏、App 在后台都会这样）：保留原来那条，别把列表清空
+            log("[lan] 这一轮没扫到设备，保留原有列表");
+            sh.dirty.store(true, Ordering::Relaxed);
+            return;
+        }
+        *sh.devs.lock().unwrap() = found;
+        sh.dirty.store(true, Ordering::Relaxed);
+    });
+}
+
+/// 点了列表里某台设备的「连接」：把地址交给主循环去预握手
+pub fn connect_ip(sh: &Arc<Shared>, ip: &str) {
+    *sh.token.lock().unwrap() = String::new();
+    *sh.ip.lock().unwrap() = ip.to_string();
+    sh.set_state(1, &format!("正在连接 {ip}，手机上点「允许」…"));
+}
+
+/// 挂断当前会话，停在未连接页：不自动出码、也不自动去敲手机，等用户选入口。/// 电脑端点「断开」和手机侧主动断开都走这里，两边行为保持一致。
 fn detach_idle(sh: &Arc<Shared>, msg: &str) {
     *sh.ip.lock().unwrap() = String::new();
     *sh.token.lock().unwrap() = String::new();
@@ -2608,6 +2962,14 @@ pub struct Config {
     /// 手机端卡片上可能用来拼名字的账号信息（非登录态，仅展示用）
     pub account_open_id: String,
     pub account_name: String,
+    /// 登录态：passport 扫码登录拿到的长期 token 与头像
+    pub account_token: String,
+    pub account_avatar: String,
+    /// 允许启动时自动连接同账号设备。未登录时这个开关不起作用
+    pub auto_connect: bool,
+    /// 试免确认连接（connectType 2）。官方这条要 sign，手机侧没 sign 会回 connect_status:false，
+    /// 默认关；开着就是把朋友手机那条路试通，失败照样回落到弹窗确认
+    pub no_confirm: bool,
     /// 上次连上的手机：地址和设备名。会话 token 不落盘——每次连接现取
     pub last_ip: String,
     pub last_name: String,
@@ -2766,6 +3128,10 @@ impl Config {
             recv_dir: String::new(),
             account_open_id: String::new(),
             account_name: String::new(),
+            account_token: String::new(),
+            account_avatar: String::new(),
+            auto_connect: false,
+            no_confirm: false,
             last_ip: String::new(),
             last_name: String::new(),
             font: FONT_BASE,
@@ -2807,6 +3173,18 @@ impl Config {
                 }
                 if let Some(x) = v.get("accountName").and_then(|x| x.as_str()) {
                     c.account_name = x.to_string();
+                }
+                if let Some(x) = v.get("accountToken").and_then(|x| x.as_str()) {
+                    c.account_token = x.to_string();
+                }
+                if let Some(x) = v.get("accountAvatar").and_then(|x| x.as_str()) {
+                    c.account_avatar = x.to_string();
+                }
+                if let Some(x) = v.get("autoConnect").and_then(|x| x.as_bool()) {
+                    c.auto_connect = x;
+                }
+                if let Some(x) = v.get("noConfirm").and_then(|x| x.as_bool()) {
+                    c.no_confirm = x;
                 }
                 if let Some(x) = v.get("lastIp").and_then(|x| x.as_str()) {
                     c.last_ip = x.to_string();
@@ -2855,6 +3233,10 @@ impl Config {
             "recvDir": self.recv_dir,
             "accountOpenId": self.account_open_id,
             "accountName": self.account_name,
+            "accountToken": self.account_token,
+            "accountAvatar": self.account_avatar,
+            "autoConnect": self.auto_connect,
+            "noConfirm": self.no_confirm,
             "lastIp": self.last_ip,
             "lastName": self.last_name,
             "font": ((self.font * 10.0).round() / 10.0),

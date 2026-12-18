@@ -3,6 +3,7 @@
 mod engine;
 mod gfx;
 mod notify;
+mod passport;
 mod tar;
 
 use std::path::{Path, PathBuf};
@@ -87,6 +88,17 @@ const H_SW4: u8 = 24;
 const H_SUB0: u8 = 25; // 25..26 设置页二级导航：常规 / 设备互联
 const H_SUB1: u8 = 26;
 const H_NOTI_SET: u8 = 27; // 设备互联里通知那一行的「前往系统设置」
+const H_ACCOUNT: u8 = 28; // 设备卡上方的账号卡
+const H_LOGIN_BACK: u8 = 29; // 登录页的返回
+const H_LOGIN_ACC: u8 = 30; // 登录页：登录账号，自动连接
+const H_LOGIN_MAN: u8 = 31; // 登录页：暂不登录，手动连接
+const H_AUTO: u8 = 50; // 设置→设备互联：自动连接同账号设备
+const H_LOGIN_QR: u8 = 51; // 登录页：失效二维码那一块，点它重新申请
+const H_CONN0: u8 = 70; // 同账号设备列表：第 1 行「连接」
+const H_CONN1: u8 = 71;
+const H_CONN2: u8 = 72;
+const H_CONN3: u8 = 73;
+const H_SCAN: u8 = 74; // 同账号设备：刷新
 const H_OPENH0: u8 = 40; // 40..49 接力历史每一行的「打开」，按可视行数算
 const H_COPYH0: u8 = 60; // 60..69 接力历史每一行的「复制」
 const H_CFM_OK: u8 = 30; // 清空确认框「清空」
@@ -129,8 +141,24 @@ struct Hits {
     sw: [Rect; 5],
     /// 通知接力那一行的「前往系统设置」
     noti_set: Rect,
+    /// 设备卡上方的账号卡
+    account: Rect,
+    /// 登录页的返回按钮
+    login_back: Rect,
+    /// 登录页：登录账号，自动连接
+    login_acc: Rect,
+    /// 登录页：暂不登录，手动连接
+    login_man: Rect,
+    /// 登录页：已失效的二维码区域（点一下重新申请）
+    login_qr: Rect,
+    /// 同账号设备列表：每行的「连接」，最多四行
+    conn: [Rect; 4],
+    /// 「同账号设备」旁边的刷新
+    scan: Rect,
     /// 设置页二级导航：常规 / 设备互联
     sub: [Rect; 2],
+    /// 设备互联卡片末尾的「自动连接同账号设备」
+    auto_sw: Rect,
     /// 接力历史每行的「打开」按钮（按可视行数来）
     open_hist: [Rect; 10],
     /// 接力历史每行的「复制」按钮（文字类才有）
@@ -169,6 +197,18 @@ impl Hits {
         if self.disc.has(x, y) {
             return H_DISC;
         }
+        if self.login_acc.has(x, y) {
+            return H_LOGIN_ACC;
+        }
+        if self.login_man.has(x, y) {
+            return H_LOGIN_MAN;
+        }
+        if self.login_back.has(x, y) {
+            return H_LOGIN_BACK;
+        }
+        if self.account.has(x, y) {
+            return H_ACCOUNT;
+        }
         if self.device.has(x, y) {
             return H_DEVICE;
         }
@@ -197,6 +237,20 @@ impl Hits {
             if r.has(x, y) {
                 return H_SUB0 + i as u8;
             }
+        }
+        if self.auto_sw.has(x, y) {
+            return H_AUTO;
+        }
+        if self.login_qr.has(x, y) {
+            return H_LOGIN_QR;
+        }
+        for (i, r) in self.conn.iter().enumerate() {
+            if r.has(x, y) {
+                return H_CONN0 + i as u8;
+            }
+        }
+        if self.scan.has(x, y) {
+            return H_SCAN;
         }
         for (i, r) in self.sw.iter().enumerate() {
             if r.has(x, y) {
@@ -420,6 +474,300 @@ fn sw_pill(c: &mut Canvas, r: Rect, on: bool, enabled: bool) {
     c.circle(kx, r.y + r.h / 2.0, kr, C_WHITE);
 }
 
+// ---------------- vivo 账号扫码登录 ----------------
+
+struct LoginUi {
+    /// 0 空闲 / 1 申请二维码 / 2 待扫码 / 3 已扫待确认 / 4 成功 / 5 失败
+    state: u8,
+    scan: String,
+    nick: String,
+    err: String,
+}
+
+static LOGIN: Mutex<LoginUi> = Mutex::new(LoginUi {
+    state: 0,
+    scan: String::new(),
+    nick: String::new(),
+    err: String::new(),
+});
+
+fn logline(s: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("Vdrop.log")
+    {
+        let _ = writeln!(f, "{s}");
+    }
+}
+
+fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {
+    {
+        let mut g = LOGIN.lock().unwrap();
+        if matches!(g.state, 1 | 2 | 3) {
+            return;
+        }
+        g.state = 1;
+        g.scan.clear();
+        g.nick.clear();
+        g.err.clear();
+    }
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    // HWND 是指针，不能直接送进线程，转成整数带过去
+    let hw = hwnd as isize;
+
+    std::thread::spawn(move || {
+        let hwnd = hw as HWND;
+        let mut scan = match passport::generate_qr() {
+            Ok(s) => s,
+            Err(e) => {
+                if let Ok(mut g) = LOGIN.lock() {
+                    g.state = 5;
+                    g.err = e;
+                }
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                return;
+            }
+        };
+        if let Ok(mut g) = LOGIN.lock() {
+            g.scan = scan.clone();
+            g.state = 2;
+        }
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+
+        // 二维码有效期三分钟：2 秒问一次，最多 90 次就收手。绝不常驻轮询。
+        let mut ticks = 0u32;
+        logline("[login] 二维码已申请");
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+            // 点了返回就把这轮停掉
+            if LOGIN.lock().map(|g| g.state).unwrap_or(0) == 0 {
+                return;
+            }
+            ticks += 1;
+            if ticks > 90 {
+                if let Ok(mut g) = LOGIN.lock() {
+                    g.state = 5;
+                    g.err = "二维码已过期，点账号卡重试".to_string();
+                }
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                return;
+            }
+            match passport::step(&scan) {
+                Ok(passport::Step::Wait) => {}
+                Ok(passport::Step::Scanned { nick, .. }) => {
+                    if let Ok(mut g) = LOGIN.lock() {
+                        if g.state < 3 {
+                            g.state = 3;
+                            g.nick = nick;
+                        }
+                    }
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                }
+                Ok(passport::Step::Done(l)) => {
+                    if let Ok(mut cfg) = sh.cfg.lock() {
+                        cfg.account_token = l.token.clone();
+                        cfg.account_open_id = l.openid.clone();
+                        cfg.account_name = l.nick.clone();
+                        cfg.account_avatar = l.avatar.clone();
+                        cfg.save();
+                    }
+                    if let Ok(mut g) = LOGIN.lock() {
+                        g.state = 4;
+                        g.nick = l.nick.clone();
+                    }
+                    logline(&format!(
+                        "[login] 登录成功 openid={} token={}…",
+                        l.openid,
+                        &l.token[..8.min(l.token.len())]
+                    ));
+                    // 登录完顺手在局域网里认一遍设备，列表马上有东西可点
+                    engine::scan_lan(Arc::clone(&sh));
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    return;
+                }
+                Ok(passport::Step::Expired) => {
+                    // 码失效后不再偷偷换码：留着那张码的位置，盖上遮罩由用户点一下重来
+                    if let Ok(mut g) = LOGIN.lock() {
+                        g.state = 6;
+                        g.err = "二维码已失效".to_string();
+                    }
+                    logline("[login] 二维码失效，等用户点刷新");
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    return;
+                }
+                Err(e) => {
+                    if let Ok(mut g) = LOGIN.lock() {
+                        g.state = 5;
+                        g.err = e;
+                    }
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, vh: f32) {
+    let hover = *app.hover.lock().unwrap();
+    // 登录页占满右侧，其他页的命中全部清掉，免得点到看不见的按钮
+    hits.device = Rect::new(0.0, 0.0, 0.0, 0.0);
+    hits.disc = Rect::new(0.0, 0.0, 0.0, 0.0);
+    hits.qr = Rect::new(0.0, 0.0, 0.0, 0.0);
+    hits.primary = Rect::new(0.0, 0.0, 0.0, 0.0);
+    hits.ghost = Rect::new(0.0, 0.0, 0.0, 0.0);
+    hits.resume = Rect::new(0.0, 0.0, 0.0, 0.0);
+    hits.login_acc = Rect::new(0.0, 0.0, 0.0, 0.0);
+    hits.login_man = Rect::new(0.0, 0.0, 0.0, 0.0);
+    hits.login_qr = Rect::new(0.0, 0.0, 0.0, 0.0);
+
+    let (state, scan, nick, err) = {
+        let g = LOGIN.lock().unwrap();
+        (g.state, g.scan.clone(), g.nick.clone(), g.err.clone())
+    };
+
+    hits.login_back = Rect::new(side_w + 20.0, TITLE_H + 12.0, 76.0, 30.0);
+    btn_ghost(c, hits.login_back, "返回", hover == H_LOGIN_BACK, false);
+
+    let cx = side_w + 20.0;
+    let cw = vw - side_w - 40.0;
+
+    if state == 2 && !scan.is_empty() {
+        if let Ok(code) = qrcode::QrCode::new(scan.as_bytes()) {
+            let n = code.width();
+            let cell = ((cw.min(vh - 300.0).min(252.0)) / n as f32).floor().max(1.0);
+            let side = cell * n as f32;
+            let ox = side_w + (vw - side_w - side) / 2.0;
+            let oy = TITLE_H + 64.0;
+            c.fill(ox - 12.0, oy - 12.0, side + 24.0, side + 24.0, C_WHITE);
+            let colors = code.to_colors();
+            for y in 0..n {
+                for x in 0..n {
+                    if colors[y * n + x] == qrcode::Color::Dark {
+                        c.fill(
+                            ox + x as f32 * cell,
+                            oy + y as f32 * cell,
+                            cell,
+                            cell,
+                            C_TEXT,
+                        );
+                    }
+                }
+            }
+            if state == 6 {
+                // 失效：把码盖掉，写明原因，点这块或点按钮都重新申请
+                hits.login_qr = Rect::new(ox - 12.0, oy - 12.0, side + 24.0, side + 24.0);
+                c.fill(ox - 12.0, oy - 12.0, side + 24.0, side + 24.0, C_WHITE);
+                c.center(
+                    "二维码已失效",
+                    ox - 12.0,
+                    oy + side / 2.0 - 40.0,
+                    side + 24.0,
+                    22.0,
+                    12.5,
+                    true,
+                    C_TEXT,
+                );
+                c.center(
+                    "点这里重新申请一张",
+                    ox - 12.0,
+                    oy + side / 2.0 - 14.0,
+                    side + 24.0,
+                    16.0,
+                    9.5,
+                    false,
+                    C_MUTE,
+                );
+                let br = Rect::new(ox + side / 2.0 - 70.0, oy + side / 2.0 + 12.0, 140.0, 34.0);
+                btn_primary(c, br, "点击刷新", true, hover == H_LOGIN_QR);
+            }
+            let ty = oy + side + 18.0;
+            c.center(
+                "用 vivo 手机「相机」或「设置-账号」扫这个码",
+                side_w,
+                ty,
+                vw - side_w,
+                18.0,
+                11.0,
+                false,
+                C_TEXT,
+            );
+            c.center(
+                "扫完在手机上点「确认登录」",
+                side_w,
+                ty + 22.0,
+                vw - side_w,
+                16.0,
+                9.5,
+                false,
+                C_MUTE,
+            );
+        }
+    } else {
+        let (t, sub) = match state {
+            1 => ("正在申请二维码…".to_string(), String::new()),
+            3 => (
+                format!("已扫码，请在手机上点「确认登录」{}", if nick.is_empty() { String::new() } else { format!("（{nick}）") }),
+                String::new(),
+            ),
+            4 => (
+                format!("登录成功{}", if nick.is_empty() { String::new() } else { format!("：{nick}") }),
+                "点左上角「返回」继续".to_string(),
+            ),
+            5 => ("登录失败".to_string(), err),
+            6 => ("二维码已失效".to_string(), String::new()),
+            _ => ("准备登录".to_string(), String::new()),
+        };
+        c.center(&t, cx, TITLE_H + 130.0, cw, 22.0, 12.5, true, C_TEXT);
+        // 空闲和失败都摆这两个入口：失败后不给回头路，人就被卡在错误页上了
+        if state == 0 || state == 5 {
+            // 两个入口跟官方一致：登录走账号码，不登录走手动连接
+            let bw = 208.0;
+            let gap = 12.0;
+            let total = bw * 2.0 + gap;
+            let bx = side_w + (vw - side_w - total) / 2.0;
+            // 失败态下面还有一行错误原因，按钮往下让开
+            let by = if state == 5 {
+                TITLE_H + 238.0
+            } else {
+                TITLE_H + 176.0
+            };
+            hits.login_acc = Rect::new(bx, by, bw, 38.0);
+            btn_primary(c, hits.login_acc, "登录账号，自动连接", true, hover == H_LOGIN_ACC);
+            hits.login_man = Rect::new(bx + bw + gap, by, bw, 38.0);
+            btn_ghost(c, hits.login_man, "暂不登录，手动连接", hover == H_LOGIN_MAN, true);
+            c.center(
+                "登录后，同账号设备在同一 WLAN 下可直接连接",
+                side_w,
+                by + 50.0,
+                vw - side_w,
+                16.0,
+                9.5,
+                false,
+                C_MUTE,
+            );
+        }
+        if !sub.is_empty() {
+            c.text(
+                &sub,
+                cx,
+                TITLE_H + 162.0,
+                cw,
+                60.0,
+                10.0,
+                false,
+                C_MUTE,
+                AL_CENTER,
+                VA_TOP,
+                true,
+                false,
+            );
+        }
+    }
+}
+
 fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let hover = *app.hover.lock().unwrap();
     let page = *app.page.lock().unwrap();
@@ -451,6 +799,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let section = match page {
         1 => "设置",
         2 => "任务接力",
+        3 => "登录账号",
         _ => "文件传输",
     };
     c.left(section, side_w + 20.0, 0.0, 260.0, TITLE_H, 12.0, true, C_TEXT);
@@ -472,6 +821,34 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     c.line(xc - 5.0, yc - 5.0, xc + 5.0, yc + 5.0, col, 1.3);
     c.line(xc + 5.0, yc - 5.0, xc - 5.0, yc + 5.0, col, 1.3);
 
+    // 账号卡：在设备卡上方。未登录是登录入口，已登录显示昵称
+    let ac_y = TITLE_H + 10.0;
+    let ac = Rect::new(12.0, ac_y, side_w - 24.0, 52.0);
+    hits.account = ac;
+    let (ac_nick, ac_logged) = {
+        let g = app.sh.cfg.lock().unwrap();
+        (g.account_name.clone(), !g.account_token.is_empty())
+    };
+    c.round(ac.x, ac.y, ac.w, ac.h, 8.0, if hover == H_ACCOUNT { 0xF1F5FF } else { C_WHITE });
+    c.round_line(ac.x + 0.5, ac.y + 0.5, ac.w - 1.0, ac.h - 1.0, 8.0, C_LINE, 1.0);
+    c.circle(ac.x + 22.0, ac.y + 26.0, 11.0, if ac_logged { C_OK } else { C_ACCENT });
+    c.center("V", ac.x + 11.0, ac.y + 15.0, 22.0, 22.0, 10.5, true, C_WHITE);
+    let (ac_t1, ac_t2) = if ac_logged {
+        let t1 = if ac_nick.is_empty() {
+            "vivo 账号已登录".to_string()
+        } else {
+            ac_nick
+        };
+        (t1, "点此重新登录".to_string())
+    } else {
+        (
+            "登录 vivo 账号".to_string(),
+            "扫码登录后可自动连接同账号设备".to_string(),
+        )
+    };
+    c.left(&ac_t1, ac.x + 42.0, ac.y + 9.0, ac.w - 52.0, 18.0, 11.0, true, C_TEXT);
+    c.left(&ac_t2, ac.x + 42.0, ac.y + 28.0, ac.w - 52.0, 16.0, 9.5, false, C_MUTE);
+
     // 设备卡：名称按宽度自动换行，卡片高度随行数增长
     let dev = app.sh.phone_name.lock().unwrap().clone();
     let name = if connected && !dev.is_empty() { dev } else { "未连接手机".to_string() };
@@ -479,7 +856,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let card_w = side_w - 24.0;
     let name_w = card_w - 26.0 - 12.0;
     let name_h = c.wrap_h(&name, 11.5, true, name_w).max(18.0);
-    let card = Rect::new(card_x, TITLE_H + 12.0, card_w, 12.0 + name_h + 4.0 + 15.0 + 12.0);
+    let card = Rect::new(card_x, ac_y + 52.0 + 8.0, card_w, 12.0 + name_h + 4.0 + 15.0 + 12.0);
     hits.device = card;
     c.round(card.x, card.y, card.w, card.h, 8.0, C_WHITE);
     c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, C_LINE, 1.0);
@@ -526,6 +903,45 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             c.round(hits.disc.x, hits.disc.y, hits.disc.w, hits.disc.h, 4.0, C_HOVER);
         }
         c.center("断开", hits.disc.x, hits.disc.y, hits.disc.w, hits.disc.h, 10.0, false, C_DIM);
+    }
+
+    // 同账号设备：登录后在局域网里扫出来的，点「连接」才真正去握手
+    let mut list_h = 0.0f32;
+    if ac_logged {
+        let devs = app.sh.devs.lock().map(|d| d.clone()).unwrap_or_default();
+        let hy = card.y + card.h + 18.0;
+        c.left("同账号设备", card.x + 4.0, hy, card_w - 60.0, 16.0, 10.0, true, C_MUTE);
+        hits.scan = Rect::new(card.x + card_w - 44.0, hy - 3.0, 44.0, 20.0);
+        if hover == H_SCAN {
+            c.round(hits.scan.x, hits.scan.y, hits.scan.w, hits.scan.h, 4.0, C_HOVER);
+        }
+        c.center("刷新", hits.scan.x, hits.scan.y, hits.scan.w, hits.scan.h, 9.0, false, C_DIM);
+        let mut ry2 = hy + 22.0;
+        if devs.is_empty() {
+            c.left("正在扫描局域网…", card.x + 4.0, ry2, card_w - 8.0, 16.0, 9.5, false, C_MUTE);
+        }
+        for (i, d) in devs.iter().take(4).enumerate() {
+            let row = Rect::new(card.x, ry2, card_w, 44.0);
+            c.round(row.x, row.y, row.w, row.h, 6.0, C_WHITE);
+            c.round_line(row.x + 0.5, row.y + 0.5, row.w - 1.0, row.h - 1.0, 6.0, C_LINE, 1.0);
+            c.left(&d.name, row.x + 10.0, row.y + 6.0, row.w - 64.0, 15.0, 10.0, true, C_TEXT);
+            c.left(&d.ip, row.x + 10.0, row.y + 23.0, row.w - 64.0, 14.0, 9.0, false, C_MUTE);
+            let br = Rect::new(row.x + row.w - 52.0, row.y + 12.0, 44.0, 21.0);
+            hits.conn[i] = br;
+            let hot = hover == H_CONN0 + i as u8;
+            if hot {
+                c.round(br.x, br.y, br.w, br.h, 4.0, C_ACCENT_SOFT);
+            }
+            c.center("连接", br.x, br.y, br.w, br.h, 9.5, true, C_ACCENT);
+            ry2 += 50.0;
+        }
+        // 这块占了多高要告诉导航，否则导航会压在设备行上
+        list_h = 22.0
+            + if devs.is_empty() {
+                18.0
+            } else {
+                devs.len().min(4) as f32 * 50.0
+            };
     }
 
     // 导航
@@ -575,7 +991,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         }
         c.left(label, r.x + 38.0, r.y, r.w - 42.0, r.h, 12.5, on, if on { C_ACCENT } else { C_TEXT });
     };
-    let nav_y = card.y + card.h + 18.0;
+    let nav_y = card.y + card.h + 18.0 + list_h + if list_h > 0.0 { 14.0 } else { 0.0 };
     hits.nav_t = Rect::new(8.0, nav_y, side_w - 16.0, 40.0);
     nav(c, hits.nav_t, "文件传输", page == 0, hover == H_NAV_T, 0);
     hits.nav_r = Rect::new(8.0, nav_y + 44.0, side_w - 16.0, 40.0);
@@ -674,6 +1090,14 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     } else {
         hits.ghost = Rect::new(0.0, 0.0, 0.0, 0.0);
         hits.primary = Rect::new(0.0, 0.0, 0.0, 0.0);
+    }
+
+    if page == 3 {
+        // 登录页：盖住正文区，左侧栏和标题栏保留
+        c.fill(side_w, TITLE_H, vw - side_w, vh - TITLE_H, C_WHITE);
+        c.fill(side_w, TITLE_H - 1.0, vw - side_w, 1.0, C_LINE);
+        draw_login(app, c, hits, side_w, vw, vh);
+        return;
     }
 
     let body_y = body_top + 16.0;
@@ -1166,6 +1590,50 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 sw_pill(c, r, ons[i], conn);
                 y += hs[i];
             }
+
+            // 账号单独成一张卡：它跟上面五项接力能力不是一类东西，不往同一张卡里塞
+            let ay = card.y + card.h + 34.0;
+            c.left("账号", px, ay - 22.0, pw, 18.0, 12.5, true, C_TEXT);
+            let acard = Rect::new(px, ay, pw, 74.0);
+            c.round(acard.x, acard.y, acard.w, acard.h, 10.0, C_WHITE);
+            c.round_line(
+                acard.x + 0.5,
+                acard.y + 0.5,
+                acard.w - 1.0,
+                acard.h - 1.0,
+                10.0,
+                C_LINE,
+                1.0,
+            );
+            let (acct_on, acct_logged) = {
+                let g = app.sh.cfg.lock().unwrap();
+                (g.auto_connect, !g.account_token.is_empty())
+            };
+            let badge = Rect::new(acard.x + 12.0, acard.y + 12.0, 26.0, 26.0);
+            c.round(badge.x, badge.y, badge.w, badge.h, 8.0, C_SOFT);
+            c.center("号", badge.x, badge.y, badge.w, badge.h, 12.0, true, C_MUTE);
+            c.left("自动连接同账号设备", tx, acard.y + 10.0, tw, 18.0, 12.0, true, C_TEXT);
+            c.text(
+                if acct_logged {
+                    "启动时若同一 WLAN 下有你账号里的设备，直接连上去，不用再扫码"
+                } else {
+                    "需要先在设备卡上方登录 vivo 账号；没登录时这项不起作用"
+                },
+                tx,
+                acard.y + 31.0,
+                tw,
+                26.0,
+                9.5,
+                false,
+                C_MUTE,
+                AL_LEFT,
+                VA_TOP,
+                true,
+                false,
+            );
+            let r = Rect::new(acard.x + acard.w - 12.0 - 40.0, acard.y + 14.0, 40.0, 22.0);
+            hits.auto_sw = r;
+            sw_pill(c, r, acct_on, acct_logged);
         }
     } else {
         // 任务接力页：只放接力记录，能力开关在「设置 → 设备互联」里
@@ -3375,13 +3843,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.sh.set_state(1, &format!("正在连接 {name}…"));
             }
             engine::spawn(Arc::clone(&app.sh));
-            if resumed.is_none() {
-                let sh2 = Arc::clone(&app.sh);
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    sh2.want_pair.store(true, Ordering::Relaxed);
-                });
+            // 没登录过账号：启动直接停在登录页，先选「登录账号，自动连接」
+            // 还是「暂不登录，手动连接」，跟官方第一步一致
+            if app.sh.cfg.lock().unwrap().account_token.is_empty() {
+                *app.page.lock().unwrap() = 3;
+            } else {
+                // 已登录：启动就在局域网里认一遍同账号设备，只探端口、不调官方接口
+                engine::scan_lan(Arc::clone(&app.sh));
             }
+            // 启动后不主动找你、也不主动调官方接口：二维码等用户点了才申请，
+            // 避免无谓的接口调用被限流
             0
         }
         WM_DPICHANGED => {
@@ -3436,6 +3907,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     } else {
                         set_bar(app, text, kind, false);
                     }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                // 引擎要求重画（比如刚扫完局域网）
+                if app.sh.dirty.swap(false, Ordering::Relaxed) {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 // 2) 连接状态不写状态栏：左侧设备卡的副标题（正在连接…/扫码后连接/IP）和
@@ -3714,7 +4189,54 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 H_GHOST => open_recv_dir(app),
-                H_QR => {
+                H_LOGIN_ACC => {
+                start_login(app.sh.clone(), hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            H_LOGIN_MAN => {
+                // 暂不登录：回文件传输页，并当场申请一张手动连接用的二维码
+                {
+                    let mut p = app.page.lock().unwrap();
+                    *p = 0;
+                }
+                if let Ok(mut g) = LOGIN.lock() {
+                    g.state = 0;
+                }
+                app.sh.want_pair.store(true, Ordering::Relaxed);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            H_LOGIN_QR => {
+                // 失效的码被点了一下：重新申请，state 归到「申请中」由线程接管
+                start_login(app.sh.clone(), hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            H_ACCOUNT => {
+                {
+                    let mut p = app.page.lock().unwrap();
+                    *p = 3;
+                }
+                // 只切到登录页，把两个按钮重新摆出来；要不要申请二维码等用户自己点，
+                // 不能一点账号卡就调官方接口
+                if let Ok(mut g) = LOGIN.lock() {
+                    g.state = 0;
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            H_LOGIN_BACK => {
+                {
+                    let mut p = app.page.lock().unwrap();
+                    *p = 0;
+                }
+                // 退出登录页同时把状态归零，下次进来还是那两个按钮
+                if let Ok(mut g) = LOGIN.lock() {
+                    g.state = 0;
+                }
+                if let Ok(mut g) = LOGIN.lock() {
+                    g.state = 0;
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            H_QR => {
                     {
                         let mut g = app.sh.st.lock().unwrap();
                         g.phase = 1;
@@ -3736,6 +4258,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 H_CHG2 => open_picker(app_ptr, PickMode::Phone),
                 H_SUB0 | H_SUB1 => {
                     *app.set_sub.lock().unwrap() = hits_id - H_SUB0;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_CONN0 | H_CONN1 | H_CONN2 | H_CONN3 => {
+                    let idx = (hits_id - H_CONN0) as usize;
+                    let ip = app
+                        .sh
+                        .devs
+                        .lock()
+                        .ok()
+                        .and_then(|d| d.get(idx).map(|x| x.ip.clone()));
+                    match ip {
+                        Some(ip) => engine::connect_ip(&app.sh, &ip),
+                        None => set_tip(app, "这台设备已经不在列表里了".into()),
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_SCAN => {
+                    engine::scan_lan(app.sh.clone());
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_AUTO => {
+                    // 没登录就不让拨：拨了也没有账号可连
+                    let logged = {
+                        let mut g = app.sh.cfg.lock().unwrap();
+                        if g.account_token.is_empty() {
+                            false
+                        } else {
+                            g.auto_connect = !g.auto_connect;
+                            g.save();
+                            true
+                        }
+                    };
+                    if !logged {
+                        set_tip(app, "请先登录 vivo 账号".into());
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_SW0 | H_SW1 | H_SW2 | H_SW3 | H_SW4 => {

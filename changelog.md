@@ -5,6 +5,32 @@
 版本号从 2026.12.37 起改用「年份.月份.当月第几次发布」，例如 2026.12.37 表示 2026 年 12 月的第 37 次发布，下月第一次发布是 2027.1.1。
 之前的 0.1.x 属早期未分档编号，保留原样不再追改。
 
+## 2026.12.81 — 2026-12-18
+
+### 变更
+
+- 新增 `src/passport.rs`：账号扫码登录（`generateQRCode` / `checkQRCodeState` / `checkUserConfirm`，`encVer=1_1_2`，会话 AES 密钥用内置 RSA 公钥包裹）
+- 登录页落地：左「登录账号，自动连接」、右「暂不登录，手动连接」，未登录过时启动即停在此页
+- 二维码状态 `15016/15018` 时盖遮罩说明失效，点一下重新申请；扫码成功二维码消失属预期
+- 登录后同账号设备列表落在账号卡下方左栏，每行带「连接」，数据来自 `/vbusiness/scan/sid` + `/vbusiness/scan/getPhone`
+- 读官方客户端记录 `%APPDATA%\pcsuite\historyPhone.json`：`strongToken`、`pre.ext.seeds[ip]`、`pre.account` 三个值接进握手
+- 握手帧补上 `account` 字段（取记录里的脱敏手机号 `138****5678`，和官方一致），此前发的是空串
+- 撤掉随机 `sign` 实验：手机对 `connectType:2` 回 `bytes:[28]` + `auth_status:true / connect_status:false`，官方同样的帧回 `[23]`，说明 sign 内容被密码学校验
+- `noConfirm` 恢复为 false：只走 `connectType:1`，一次点击对应一次手机确认，不再出现自动回落导致的二次操作
+- `Cargo.toml` 增加 passport 登录所需依赖（AES / RSA / MD5 / serde_json），`assets/vdrop.rc` 补版本信息
+
+### 结论（写下来备查）
+
+- **手机对 `connectType:2` 的回包不是拒绝**：官方日志里也在持续收 `bytes:[23]` + `connect_status:false`，那只是「还没连上」的状态上报；官方随后靠 vpush 云消息（`connectType:"PreConnect"`, `businessId:1a2b3c`）把连接推起来，236ms 后 `connect_result:0`
+- 官方 `[23]` 与我们 `[28]` 的唯一差别是 sign：112 字节，由 masterKey 派生
+- masterKey 是官方客户端启动时 `randomBytes(32)` 现生成、只发给 vivo 签名进程（管道问候包直接判 `untrusted:invalid-subject-Microsoft Corporation`），复刻不了
+- `sign` 不是账号级共享密钥的密文：用客户端记录里 24 个账号级字符串做了 288 组 AES 组合（IV=sign[0:16] 等）解官方真实 sign，全为乱码
+- `sign` 也不是 certPem 那对证书签的：`VivoScreen_PC` 日志里 `input: certPem set, len=997` 是把**手机证书**交给 PC 做 TLS pin；本机证书存储无任何 vivo 证书，也没有 .pfx/.pem
+- 手机连接中心那条「ASUS（带感叹号，需从电脑退出才能移除）」来自云端 `/device/report` 注册：`type:3, name:"ASUS", businessId:"001122334455"`（= 电脑蓝牙 MAC 小写，和握手帧 `target_id` 同值），`/device/list` 可回读 `bindTime`/`sort`
+- 连接中心接口：`https://connection-center.vivo.com.cn`，端点 `/device/report`、`/device/list`、`/device/unBind`、`/event/create`；鉴权头 `Authorization`，token 来自 `PcsuiteAuth::getToken`（9200 管道 + masterKey）
+- 用我们自己的账号 token 直连实测：POST 回 `20405 请求的方法不支持`；GET 回 `20000 参数缺失`；套上 JS 里挖到的公共参数（`appid=6936961114`、`business_name=pc_suite`、`vaid`、`openid`、`system_time`）仍是 `20000`——还差一层 HMAC 信封（`vivoesService` 里有 `bad-format (hmac hex)`、`invalid-hmac`、`timestamp-expired`、`nonce-replayed` 四条校验分支）
+- 因此「电脑点连接、手机不弹窗」需要同时具备：云侧设备注册（HMAC 签名）+ 合法 sign（masterKey）。两者都在 vivo 签名进程后面，当前无法复刻
+
 ## 2026.12.80 — 2026-12-17
 
 ### 变更

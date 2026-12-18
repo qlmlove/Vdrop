@@ -257,6 +257,7 @@ PC 端生成二维码，内容是一个 URL：
 3. **托盘**：没做系统托盘常驻，窗口一直在任务栏。
 4. **最大化**：窗口现在可以拖边改大小，但最大化按钮仍未开放，需要时按屏幕尺寸折算布局。
 5. **锁屏通知**：`s:lock:toast` 在系统里默认关，锁屏时看不到 vdrop 的通知（与官方一致，官方也没开）。
+6. **免授权连接**：电脑点「连接」、手机不弹确认框这一条没做到，卡在 `sign` 与云侧设备注册两道签名上，详见第 13 节。当前行为是手机上点一次允许。
 
 ### 12.3 通知接力的系统前提（实测记录）
 
@@ -267,6 +268,31 @@ PC 端生成二维码，内容是一个 URL：
 
 排查手法（不装工具的版本）：`wpndatabase.db` 可以复制出来用 sqlite 查 `NotificationHandler` / `HandlerSettings` 看应用有没有登记、开关是什么值。
 
+
+---
+
+## 13. 账号登录与免授权调查（2026-12-18）
+
+### 13.1 已实现
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| 登录页两个入口 | 完成 | 左「登录账号，自动连接」、右「暂不登录，手动连接」，未登录过时启动即停在此页 |
+| 账号扫码登录 | 完成 | 新增 `src/passport.rs`：`/pass/QRCode/login/generateQRCode`（`QRCodeScene:"pcLogin"`）→ `/checkQRCodeState` → `/checkUserConfirm`；`encVer=1_1_2`，AES 会话密钥用内置 RSA 公钥包裹 |
+| 二维码失效处理 | 完成 | 状态 `15016/15018` 时二维码区盖遮罩并提示，点一下重新申请，不残留旧码 |
+| 同账号设备列表 | 完成 | 登录后落在账号卡下方左栏，每行「设备名 + 连接」；数据来自云端 `GET /vbusiness/scan/sid` + `POST /vbusiness/scan/getPhone` |
+| 复用官方客户端记录 | 完成 | 读 `%APPDATA%\pcsuite\historyPhone.json`：`strongToken` 当确认式 token、`pre.ext.seeds[ip]` 当 seed、`pre.account` 当脱敏手机号 |
+
+### 13.2 免授权为什么没做成（证据链）
+
+1. 官方点「连接」发的是 `connectType:2` 帧，带 112 字节 `sign`。手机对它**校验内容**：随机 112 字节会被回 `bytes:[28]` + `auth_status:true / connect_status:false`；官方同样的帧回 `bytes:[23]`，随后 236ms 内 `connect_result:0`。
+2. `[23]` + `connect_status:false` 不是拒绝——官方日志里一直在收同样的包，真正把连接推起来的是 vpush 云消息（`connectType:"PreConnect"`, `businessId:1a2b3c`）。
+3. `sign` 由 masterKey 派生。masterKey 是官方客户端启动时 `randomBytes(32)` 现生成，只通过 `\\.\pipe\vivo_auth_server` 发给 vivo 签名的进程；非 vivo 签名调用方会收到 `1.1.0:untrusted:invalid-subject-Microsoft Corporation:===ack===`，取不到。
+4. 换密钥来源也不行：用客户端记录里 24 个账号级字符串做 288 组 AES 组合解官方真实 sign，全为乱码；`certPem` 是**手机证书**用于 TLS pin（`input: certPem set, len=997`），本机证书存储里也没有任何 vivo 证书。
+5. 手机连接中心那条「ASUS（带感叹号，需从电脑退出才能移除）」来自云端 `/device/report` 注册（`type:3`、`businessId:"001122334455"` 即电脑蓝牙 MAC 小写）。我们只登录账号、没注册设备，所以列表里没有我们。
+6. 自己注册也过不去：`https://connection-center.vivo.com.cn` 的 `/device/list`、`/device/report` 除 `Authorization`（`PcsuiteAuth::getToken`，仍走 9200 + masterKey）外还带 HMAC 信封，实测 POST 回 `20405 请求的方法不支持`、GET 回 `20000 参数缺失`，套上 JS 里挖到的公共参数（`appid=6936961114`、`business_name=pc_suite`、`vaid`、`openid`）仍是 `20000`；`vivoesService` 里有 `bad-format (hmac hex)`、`invalid-hmac`、`timestamp-expired`、`nonce-replayed` 四条校验分支。
+
+结论：「电脑点连接、手机不弹窗」= 云侧设备注册（HMAC 签名）+ 合法 sign（masterKey），两把钥匙都在 vivo 签名进程后面。当前实现退回 `connectType:1`，一次点击对应手机上的一次允许。
 
 ---
 
