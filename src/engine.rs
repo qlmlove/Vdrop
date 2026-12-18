@@ -2554,10 +2554,9 @@ fn handshake_ct(sh: &Arc<Shared>, ip: &str, ct: u8) -> Result<String, String> {
             account = a;
         }
     }
-    // 官方的 open_Id 一直是空串（见 ConnService 里 send connect data），
-    // 之前我们塞了脱敏 openid，手机可能因此要求重新确认
-    let oid_send = String::new();
-    let _ = open_id;
+    // 抓包实证（_分析工具\official_connect.pcapng 58.01s）：官方这一帧的 open_Id
+    // 是完整 openid `0123456789abcdef`，不是空串
+    let oid_send = open_id.clone();
     let token = match pcsuite_strong_token() {
         Some(t) => {
             log(&format!("[hs] 用客户端记录里的 strongToken={t}"));
@@ -2577,12 +2576,12 @@ fn handshake_ct(sh: &Arc<Shared>, ip: &str, ct: u8) -> Result<String, String> {
             }
             None => uuid(),
         };
-        // 实测结论（2026-12-18）：官方这一帧带 112 字节 sign，手机对它校验内容——
-        // 随机 112 字节会被回 bytes:[28] + connect_status:false，官方同样的帧回 [23]。
-        // sign 由 masterKey 派生，而 masterKey 是官方客户端启动时 randomBytes(32)
-        // 现生成的、只发给他自己签名的进程，复刻不了。所以这里不再塞假 sign。
+        // 官方这一帧带 112 字节 sign（由 masterKey 派生，真值我们造不出）。
+        // 先按官方形状塞同长度随机值：配合前面 bytes:[22] 探路，用来判定手机
+        // 拒绝的理由到底是「没探路就发连接帧」还是「sign 内容不对」。
+        let sign = id_hex(224);
         format!(
-            "{{\"connectType\":2,\"isAutoConnect\":\"1\",\"isAutoConnectNew\":\"1\",\"pcPcsuiteVersion\":720,\"seed\":\"{seed}\"}}"
+            "{{\"connectType\":2,\"isAutoConnect\":\"1\",\"isAutoConnectNew\":\"1\",\"pcPcsuiteVersion\":720,\"seed\":\"{seed}\",\"sign\":\"{sign}\"}}"
         )
     } else {
         format!("{{\"connectType\":{ct},\"token\":\"{token}\"}}")
@@ -2600,55 +2599,50 @@ fn handshake_ct(sh: &Arc<Shared>, ip: &str, ct: u8) -> Result<String, String> {
         "type": 1,
     })
     .to_string();
-    log(&format!("[hs] -> {body}"));
-
-    let mut frame = Vec::with_capacity(body.len() + 14);
-    frame.extend_from_slice(HS_MAGIC);
-    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    frame.extend_from_slice(body.as_bytes());
 
     let addr = resolve(ip, HANDSHAKE_PORT).map_err(|e| format!("地址解析失败: {e}"))?;
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
         .map_err(|e| format!("连不上手机 {ip}:{HANDSHAKE_PORT}（{e}）"))?;
     let _ = tcp.set_nodelay(true);
-    // 手机上可能会弹一次确认，给足 12 秒；超时就当对方拒绝，不再无限等
-    // 手机上要人来点「允许」，12 秒根本不够，给足一分钟
+    // 手机上要人来点「允许」时给足一分钟，超时就当对方拒绝
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
-    tcp.write_all(&frame).map_err(|e| format!("发送失败: {e}"))?;
-    let _ = tcp.flush();
 
-    let mut buf = vec![0u8; 14 + 64 * 1024];
-    let mut got = 0usize;
-    let total = loop {
-        if got >= 14 {
-            if &buf[..10] != HS_MAGIC {
-                return Err("手机回了看不懂的报文".into());
-            }
-            let len = u32::from_be_bytes([buf[10], buf[11], buf[12], buf[13]]) as usize;
-            if len == 0 || len > 64 * 1024 {
-                return Err(format!("报文长度异常: {len}"));
-            }
-            if got >= 14 + len {
-                break 14 + len;
-            }
+    // 抓包实证：官方在同一条连接上先发一帧 bytes:[22] 探路，手机回 bytes:[23]
+    // （auth_status:true），之后才发 connectType 帧，手机回 bytes:[1] 放行。
+    // 全程 1.9 秒、手机零确认。之前我们上来就发连接帧，手机回 [28]。
+    let probe = serde_json::json!({
+        "account": account.clone(),
+        "bytes": [22],
+        "channel": 0,
+        "deviceName": name.clone(),
+        "id": 87654321,
+        "open_Id": oid_send.clone(),
+        "service_id": "com.vivo.pcsuite.SERVICE",
+        "target_id": mac.to_lowercase(),
+        "type": 1,
+    })
+    .to_string();
+    log(&format!("[hs] 探路[22] -> {probe}"));
+    hs_send(&mut tcp, &probe)?;
+    match hs_read(&mut tcp) {
+        Ok((pv, pt)) => {
+            let st = pv
+                .get("bytes")
+                .and_then(|b| b.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.as_i64());
+            log(&format!(
+                "[hs] 探路[22] <- status={st:?} {}",
+                pt.chars().take(240).collect::<String>()
+            ));
         }
-        let n = tcp.read(&mut buf[got..]).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut {
-                "拒绝|连接超时，手机没有响应".to_string()
-            } else {
-                format!("等手机回应出错（{e}）")
-            }
-        })?;
-        if n == 0 {
-            return Err("拒绝|手机拒绝了这次连接".into());
-        }
-        got += n;
-    };
+        Err(e) => log(&format!("[hs] 探路[22] 没回应（{e}），照样发连接帧")),
+    }
 
-    let v: serde_json::Value =
-        serde_json::from_slice(&buf[14..total]).map_err(|e| format!("回应解析失败: {e}"))?;
-    let text = String::from_utf8_lossy(&buf[14..total]).to_string();
+    log(&format!("[hs] -> {body}"));
+    hs_send(&mut tcp, &body)?;
+    let (v, text) = hs_read(&mut tcp)?;
     log(&format!("[hs] <- {}", text.chars().take(400).collect::<String>()));
     // 只有对方真的答应了（bytes:[1]）才认回包里的账号信息。
     // 扫网段时可能连到同一网段的别人手机，它回的 open_Id 是那个账号的，
@@ -2692,8 +2686,56 @@ fn handshake_ct(sh: &Arc<Shared>, ip: &str, ct: u8) -> Result<String, String> {
     }
 }
 
-// ---------------- 局域网发现 ----------------
+/// 发一帧：10 字节 magic + 4 字节大端长度 + JSON 体（官方的 `PAY_LOAD_1` 帧格式）
+fn hs_send(tcp: &mut TcpStream, body: &str) -> Result<(), String> {
+    let mut frame = Vec::with_capacity(body.len() + 14);
+    frame.extend_from_slice(HS_MAGIC);
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(body.as_bytes());
+    tcp.write_all(&frame).map_err(|e| format!("发送失败: {e}"))?;
+    let _ = tcp.flush();
+    Ok(())
+}
 
+/// 读一帧，返回（JSON，原文）。探路帧和连接帧都在同一条连接上，各读一次
+fn hs_read(tcp: &mut TcpStream) -> Result<(serde_json::Value, String), String> {
+    let mut buf = vec![0u8; 14 + 64 * 1024];
+    let mut got = 0usize;
+    let total = loop {
+        if got >= 14 {
+            if &buf[..10] != HS_MAGIC {
+                return Err("手机回了看不懂的报文".into());
+            }
+            let len = u32::from_be_bytes([buf[10], buf[11], buf[12], buf[13]]) as usize;
+            if len == 0 || len > 64 * 1024 {
+                return Err(format!("报文长度异常: {len}"));
+            }
+            if got >= 14 + len {
+                break 14 + len;
+            }
+        }
+        let n = tcp.read(&mut buf[got..]).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut
+            {
+                "拒绝|连接超时，手机没有响应".to_string()
+            } else {
+                format!("等手机回应出错（{e}）")
+            }
+        })?;
+        if n == 0 {
+            return Err("拒绝|手机拒绝了这次连接".into());
+        }
+        got += n;
+    };
+
+    let v: serde_json::Value =
+        serde_json::from_slice(&buf[14..total]).map_err(|e| format!("回应解析失败: {e}"))?;
+    let text = String::from_utf8_lossy(&buf[14..total]).to_string();
+    Ok((v, text))
+}
+
+// ---------------- 局域网发现 ----------------
 /// 本机所在的 /24 网段，例如 192.168.1
 fn local_base() -> Option<String> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;

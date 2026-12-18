@@ -257,7 +257,7 @@ PC 端生成二维码，内容是一个 URL：
 3. **托盘**：没做系统托盘常驻，窗口一直在任务栏。
 4. **最大化**：窗口现在可以拖边改大小，但最大化按钮仍未开放，需要时按屏幕尺寸折算布局。
 5. **锁屏通知**：`s:lock:toast` 在系统里默认关，锁屏时看不到 vdrop 的通知（与官方一致，官方也没开）。
-6. **免授权连接**：电脑点「连接」、手机不弹确认框这一条没做到，卡在 `sign` 与云侧设备注册两道签名上，详见第 13 节。当前行为是手机上点一次允许。
+6. **免授权连接**：已达成。握手前发 `bytes:[22]` 探路、`open_Id` 发完整 openid 后，`connectType:1` 直接放行，手机无确认提示；`connectType:2` 的 `sign` 分支不复刻，详见第 13 节。
 
 ### 12.3 通知接力的系统前提（实测记录）
 
@@ -283,16 +283,38 @@ PC 端生成二维码，内容是一个 URL：
 | 同账号设备列表 | 完成 | 登录后落在账号卡下方左栏，每行「设备名 + 连接」；数据来自云端 `GET /vbusiness/scan/sid` + `POST /vbusiness/scan/getPhone` |
 | 复用官方客户端记录 | 完成 | 读 `%APPDATA%\pcsuite\historyPhone.json`：`strongToken` 当确认式 token、`pre.ext.seeds[ip]` 当 seed、`pre.account` 当脱敏手机号 |
 
-### 13.2 免授权为什么没做成（证据链）
+### 13.2 免授权连接（已达成）
 
-1. 官方点「连接」发的是 `connectType:2` 帧，带 112 字节 `sign`。手机对它**校验内容**：随机 112 字节会被回 `bytes:[28]` + `auth_status:true / connect_status:false`；官方同样的帧回 `bytes:[23]`，随后 236ms 内 `connect_result:0`。
-2. `[23]` + `connect_status:false` 不是拒绝——官方日志里一直在收同样的包，真正把连接推起来的是 vpush 云消息（`connectType:"PreConnect"`, `businessId:1a2b3c`）。
-3. `sign` 由 masterKey 派生。masterKey 是官方客户端启动时 `randomBytes(32)` 现生成，只通过 `\\.\pipe\vivo_auth_server` 发给 vivo 签名的进程；非 vivo 签名调用方会收到 `1.1.0:untrusted:invalid-subject-Microsoft Corporation:===ack===`，取不到。
-4. 换密钥来源也不行：用客户端记录里 24 个账号级字符串做 288 组 AES 组合解官方真实 sign，全为乱码；`certPem` 是**手机证书**用于 TLS pin（`input: certPem set, len=997`），本机证书存储里也没有任何 vivo 证书。
-5. 手机连接中心那条「ASUS（带感叹号，需从电脑退出才能移除）」来自云端 `/device/report` 注册（`type:3`、`businessId:"001122334455"` 即电脑蓝牙 MAC 小写）。我们只登录账号、没注册设备，所以列表里没有我们。
-6. 自己注册也过不去：`https://connection-center.vivo.com.cn` 的 `/device/list`、`/device/report` 除 `Authorization`（`PcsuiteAuth::getToken`，仍走 9200 + masterKey）外还带 HMAC 信封，实测 POST 回 `20405 请求的方法不支持`、GET 回 `20000 参数缺失`，套上 JS 里挖到的公共参数（`appid=6936961114`、`business_name=pc_suite`、`vaid`、`openid`）仍是 `20000`；`vivoesService` 里有 `bad-format (hmac hex)`、`invalid-hmac`、`timestamp-expired`、`nonce-replayed` 四条校验分支。
+Wireshark 抓了官方客户端启动后自动连上手机那一次（手机零确认），`10191` 上全程明文，四帧走完：
 
-结论：「电脑点连接、手机不弹窗」= 云侧设备注册（HMAC 签名）+ 合法 sign（masterKey），两把钥匙都在 vivo 签名进程后面。当前实现退回 `connectType:1`，一次点击对应手机上的一次允许。
+| 时刻 | 方向 | 帧 |
+| --- | --- | --- |
+| 58.01s | PC→手机 | `bytes:[22]`，带 `account:"138****5678"`、`open_Id:"0123456789abcdef"`、`target_id:"001122334455"` |
+| 58.98s | 手机→PC | `bytes:[23]` + `auth_status:true / connect_status:false` |
+| 59.11s | PC→手机 | `bytes:[0]` + `{"connectType":2,"isAutoConnect":"1","seed":"…","sign":"a45d32ef…"}`（sign 112 字节） |
+| 59.94s | 手机→PC | `bytes:[1]` 放行 |
+
+随后 `60.2~61.0s` PC 向手机 `10380` 建 7 条 TLS 短连接，`67.0s` 手机反向连回 PC `8904`。
+
+据此改了两处：**握手前先发 `bytes:[22]` 探路帧**，**`open_Id` 发完整 openid**。改完实测：
+
+- `connectType:2` + 随机 sign → 仍回 `bytes:[28]`，说明 sign 内容被密码学校验，真值由 masterKey 派生，我们不复刻这条分支；
+- `connectType:1` → 回 `bytes:[1]` 放行，**手机没有任何确认提示**；
+- 复现性：点断开重连、手机 Wi-Fi 关掉再开（会话重建）后各连一次，两次都不弹框。
+
+结论：免确认的判定依据是 `account`（脱敏手机号）+ 完整 `open_Id` 所表示的同账号身份，`connectType:2` 的 `sign` 不是必要条件。此前一直弹框的原因是 `open_Id` 发了空串、且没有探路帧。
+
+
+
+### 13.3 被推翻的旧假设（留档）
+
+早前把 `sign` 当成免授权的必经条件，因为它只在 `connectType:2` 里出现、而我们的随机值被回 `[28]`。抓包证明 `connectType:1` 就能免确认放行，这条假设作废。当时的取证过程仍有效，一并留档：
+
+- `sign` 由 masterKey 派生；masterKey 是官方客户端启动时 `randomBytes(32)` 现生成，只通过 `\\.\pipe\vivo_auth_server` 发给 vivo 签名的进程，非签名调用方会收到 `1.1.0:untrusted:invalid-subject-Microsoft Corporation:===ack===`
+- 用客户端记录里 24 个账号级字符串做 288 组 AES 组合解官方真实 sign，全为乱码；`certPem` 是**手机证书**用于 TLS pin（`input: certPem set, len=997`），本机证书存储里也没有任何 vivo 证书
+- 手机连接中心那条「ASUS（带感叹号，需从电脑退出才能移除）」来自云端 `/device/report` 注册（`type:3`、`businessId:"001122334455"` 即电脑蓝牙 MAC 小写）；我们只登录账号、没注册设备，所以列表里没有我们
+- 自己注册也过不去：`connection-center.vivo.com.cn` 的 `/device/list`、`/device/report` 除 `Authorization`（`PcsuiteAuth::getToken`，走 9200 + masterKey）外还带 HMAC 信封，实测 POST 回 `20405`、GET 回 `20000`，套上 JS 里挖到的公共参数（`appid=6936961114`、`business_name=pc_suite`、`vaid`、`openid`）仍是 `20000`
+
 
 ---
 
