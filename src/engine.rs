@@ -119,6 +119,15 @@ pub struct Shared {
     pub clip_echo: Mutex<String>,
 }
 
+/// 自动重连连续失败次数，只用于日志降噪（不必每 3 秒写一行）
+static AUTO_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 断线后要不要自己重连：必须「已登录账号」且「自动连接同账号设备」开着
+fn auto_allowed(sh: &Arc<Shared>) -> bool {
+    let c = sh.cfg.lock().unwrap();
+    !c.account_token.is_empty() && c.auto_connect
+}
+
 impl Shared {
     pub fn new() -> Arc<Self> {
         let cfg = Config::load();
@@ -2736,6 +2745,155 @@ fn hs_read(tcp: &mut TcpStream) -> Result<(serde_json::Value, String), String> {
 }
 
 // ---------------- 局域网发现 ----------------
+/// 只发一帧 bytes:[22] 探路，从回包认出这是不是本账号那台手机。
+/// 探路帧手机不弹确认（官方自己每帧都先发 22），所以扫到别人家的手机也不会打扰对方。
+/// 判据：回包 open_Id 是我们自己的回声、不作数；认 `account`（手机侧脱敏号）
+/// 尾号 + extra_info 里的 auth_status:true。
+fn probe_own(sh: &Arc<Shared>, ip: &str) -> Option<String> {
+    let (name, mac, oid) = {
+        let c = sh.cfg.lock().unwrap();
+        (c.name.clone(), c.mac.clone(), c.account_open_id.clone())
+    };
+    if oid.trim().is_empty() {
+        return None;
+    }
+    let mut account = sh.phone_user.lock().map(|g| g.clone()).unwrap_or_default();
+    if account.is_empty() {
+        account = pcsuite_account().unwrap_or_default();
+    }
+    let probe = serde_json::json!({
+        "account": account.clone(),
+        "bytes": [22],
+        "channel": 0,
+        "deviceName": name,
+        "id": 87654321,
+        "open_Id": oid,
+        "service_id": "com.vivo.pcsuite.SERVICE",
+        "target_id": mac.to_lowercase(),
+        "type": 1,
+    })
+    .to_string();
+    let sa: SocketAddr = format!("{ip}:{HANDSHAKE_PORT}").parse().ok()?;
+    let mut tcp = TcpStream::connect_timeout(&sa, Duration::from_millis(400)).ok()?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_millis(1000)));
+    hs_send(&mut tcp, &probe).ok()?;
+    let (v, text) = hs_read(&mut tcp).ok()?;
+    let racc = v.get("account").and_then(|x| x.as_str()).unwrap_or_default();
+    let tid = v.get("target_id").and_then(|x| x.as_str()).unwrap_or_default();
+    // extra_info 是转义过的 JSON 字符串：{"forwardData":"{\"auth_status\":true,...}"}
+    // 直接找 "auth_status":true 会被反斜杠挡住，先去掉反斜杠再判断
+    let extra = v
+        .get("extra_info")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .replace('\\', "");
+    let auth = extra.contains("\"auth_status\":true");
+    let rid = v.get("open_Id").and_then(|x| x.as_str()).unwrap_or_default();
+    let oid = sh.cfg.lock().unwrap().account_open_id.clone();
+    // 手机侧的脱敏号和本机记录只共享尾部数字：138****5678 / 138****5678 都是 98
+    let tail = |s: &str| -> String { s.chars().rev().take_while(|c| c.is_ascii_digit()).take(2).collect::<String>().chars().rev().collect() };
+    let mine = !account.is_empty() && tail(&account) == tail(racc) && !tail(&account).is_empty();
+    // 另一台 vivo（139****3275）回的是它自己的 open_Id，不是我们的回声，
+    // 所以 open_Id 相同也能作为同账号的旁证
+    let same_oid = !oid.trim().is_empty() && rid.eq_ignore_ascii_case(oid.trim());
+    log(&format!(
+        "[scan] {ip} 回包 account={racc} target={tid} auth={auth} 尾号={mine} oid={same_oid} | {}",
+        text.chars().take(200).collect::<String>()
+    ));
+    if auth && (mine || same_oid) {
+        Some(ip.to_string())
+    } else {
+        None
+    }
+}
+
+/// 扫一遍 /24，把本账号那台手机认出来：先试上次的地址，再并行探活 10191，逐个验身份
+fn claim_own(sh: &Arc<Shared>) -> Option<String> {
+    let last = sh.cfg.lock().unwrap().last_ip.clone();
+    if !last.trim().is_empty() {
+        if let Some(ip) = probe_own(sh, &last) {
+            return Some(ip);
+        }
+    }
+    let base = local_base()?;
+    let me = local_ip(&format!("{base}.1"));
+    let mut hs = Vec::new();
+    for n in 1..=254u16 {
+        let ip = format!("{base}.{n}");
+        if ip == me {
+            continue;
+        }
+        hs.push(std::thread::spawn(move || {
+            let sa: SocketAddr = format!("{ip}:{HANDSHAKE_PORT}").parse().ok()?;
+            TcpStream::connect_timeout(&sa, Duration::from_millis(300))
+                .ok()
+                .map(|_| ip)
+        }));
+    }
+    let mut live = Vec::new();
+    for h in hs {
+        if let Ok(Some(ip)) = h.join() {
+            live.push(ip);
+        }
+    }
+    log(&format!("[scan] {} 里 {} 台主机 10191 应答", base, live.len()));
+    for ip in live {
+        if sh.stop.load(Ordering::Relaxed) || !auto_allowed(sh) {
+            return None;
+        }
+        if let Some(ip) = probe_own(sh, &ip) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// 自动连接开着的时候，断线后就靠这个把设备重新认回来：认到就回主循环握手，
+/// 认不到就退避再扫（3s、6s、10s 封顶）。用户点断开或关掉开关立刻退。
+fn auto_claim(sh: &Arc<Shared>) {
+    if !auto_allowed(sh) {
+        return;
+    }
+    let mut round = 0u32;
+    loop {
+        if sh.stop.load(Ordering::Relaxed) || !auto_allowed(sh) {
+            log("[auto] 自动连接已关，停止重连");
+            return;
+        }
+        if sh.want_drop.swap(false, Ordering::Relaxed) {
+            log("[auto] 用户点了断开，停止重连");
+            return;
+        }
+        round += 1;
+        if round == 1 || round % 5 == 0 {
+            log(&format!("[auto] 第 {round} 轮重新认领设备"));
+        }
+        sh.set_state(1, if round == 1 { "正在重新寻找设备…" } else { "正在自动重连…" });
+        if let Some(ip) = claim_own(sh) {
+            let old = {
+                let mut c = sh.cfg.lock().unwrap();
+                let old = c.last_ip.clone();
+                if old != ip {
+                    c.last_ip = ip.clone();
+                    c.save();
+                }
+                old
+            };
+            if old != ip {
+                log(&format!("[auto] 手机换了地址 {old} -> {ip}"));
+            }
+            log(&format!("[auto] 认到本账号设备 {ip}，开始握手"));
+            *sh.ip.lock().unwrap() = ip;
+            *sh.token.lock().unwrap() = String::new();
+            return;
+        }
+        let wait = if round == 1 { 3 } else if round == 2 { 6 } else { 10 };
+        std::thread::sleep(Duration::from_secs(wait));
+    }
+}
+
 /// 本机所在的 /24 网段，例如 192.168.1
 fn local_base() -> Option<String> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -2888,6 +3046,13 @@ pub fn spawn(sh: Arc<Shared>) {
                         if moved {
                             continue;
                         }
+                        // 自动连接开着：手机多半只是还没回到网上，退避扫网重新认领，
+                        // 不落「连不上」的终态；用户点断开或关掉开关就立刻停
+                        if auto_allowed(&sh) && !sh.stop.load(Ordering::Relaxed) {
+                            log(&format!("[auto] 预握手没连上（{e}），进入自动重连"));
+                            auto_claim(&sh);
+                            continue;
+                        }
                         let name = sh.display_name();
                         *sh.ip.lock().unwrap() = String::new();
                         let why = format!("连不上 {name}：{e}");
@@ -2903,6 +3068,7 @@ pub fn spawn(sh: Arc<Shared>) {
             match ws_connect(&ip, &token) {
                 Ok(io) => {
                     log("[ws] 握手成功，开始保活");
+                    AUTO_TRIES.store(0, Ordering::Relaxed);
                     sh.set_state(2, "已连接");
                     sh.remember(&ip);
                     // 「已连接」不再往状态栏写：左侧设备卡上名字、IP、绿点已经说明白了
@@ -2932,10 +3098,14 @@ pub fn spawn(sh: Arc<Shared>) {
                         detach_idle(&sh, "已断开连接");
                         continue;
                     }
-                    // 手机侧断开：同样停在未连接页等用户决定
+                    // 手机侧断开（切 Wi-Fi、锁屏、走出信号）：停在未连接页
                     let name = sh.display_name();
                     log(&format!("[ws] {name} 断开了连接，停在未连接页"));
                     detach_idle(&sh, &format!("{name} 断开了连接"));
+                    // 「自动连接同账号设备」开着并且已登录：断线后重新扫网认领，而不是死敲旧 IP
+                    if auto_allowed(&sh) {
+                        auto_claim(&sh);
+                    }
                 }
                 Err(e) => {
                     log(&format!("[ws] 连接失败: {e}"));
@@ -2953,6 +3123,13 @@ pub fn spawn(sh: Arc<Shared>) {
                                 continue;
                             }
                         }
+                    }
+                    // 自动连接开着：手机多半只是还没回到网上，不落「连不上」的终态，
+                    // 退避后再扫网认领；用户点断开或关掉开关就立刻停
+                    if auto_allowed(&sh) && !sh.stop.load(Ordering::Relaxed) {
+                        log(&format!("[auto] 本次没连上（{e}），进入自动重连"));
+                        auto_claim(&sh);
+                        continue;
                     }
                     // 连不上就停下，等用户再点一次，不去敲网段里别的设备
                     let name = sh.display_name();
