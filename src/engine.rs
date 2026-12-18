@@ -2908,11 +2908,15 @@ fn local_base() -> Option<String> {
     }
 }
 
-/// 扫一遍局域网：谁在 10191 上应答，就是一台在网的同账号设备。
-/// 只做 TCP 连通性探测，不调官方接口、不惊动手机、不改配置。
+/// 扫一遍局域网：谁在 10191 上应答，且回包证明是本账号的设备，才算一台可连的设备。
+/// 已登录账号时会多发一帧静默探路验身份（别人家的手机不会因此弹确认）；
+/// 没登录时退回只看端口连通。不调官方接口、不改配置。
 pub fn scan_lan(sh: Arc<Shared>) {
     std::thread::spawn(move || {
         let Some(base) = local_base() else { return };
+        // 本机自己也可能在 10191 上应答（自连），列表里不能出现自己
+        let me = local_ip(&format!("{base}.1"));
+        let can_verify = !sh.cfg.lock().unwrap().account_open_id.trim().is_empty();
         let mut found: Vec<Dev> = Vec::new();
         let mut hs = Vec::new();
         for last in 1..=254u16 {
@@ -2928,6 +2932,14 @@ pub fn scan_lan(sh: Arc<Shared>) {
         }
         for h in hs {
             if let Ok(Some(ip)) = h.join() {
+                if ip == me {
+                    continue;
+                }
+                // 已登录账号：只收凭证能对上的设备。实测 192.168.1.60 是别人的手机
+                // （account=139****3275、回 bytes:[2]），摆进列表只会导致误点
+                if can_verify && probe_own(&sh, &ip).is_none() {
+                    continue;
+                }
                 found.push(Dev {
                     ip,
                     name: String::new(),

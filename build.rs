@@ -40,8 +40,32 @@ fn find_rc() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=assets/vdrop.rc");
     println!("cargo:rerun-if-changed=assets/vdrop.ico");
+    println!("cargo:rerun-if-changed=changelog.md");
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    // 版本号手写在三处（Cargo.toml、vdrop.rc、changelog.md），漏改过一次：
+    // 界面显示 2026.12.81，而 changelog 已经写到 83。这里做一次一致性校验。
+    let cur = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    if let Ok(cl) = std::fs::read_to_string(manifest.join("changelog.md")) {
+        if let Some(top) = cl
+            .lines()
+            .find(|l| l.starts_with("## 2026.") || l.starts_with("## 2027."))
+        {
+            let top = top.trim_start_matches("# ").trim();
+            let top = top.split('—').next().unwrap_or(top).trim();
+            if !cur.is_empty() && !top.starts_with(&cur) {
+                println!(
+                    "cargo:warning=版本号不一致：Cargo.toml 是 {cur}，changelog 最新一条是 {top}。三处都要改（Cargo.toml、assets/vdrop.rc、changelog.md）"
+                );
+            }
+        }
+    }
+    if let Ok(rc) = std::fs::read_to_string(manifest.join("assets").join("vdrop.rc")) {
+        if !cur.is_empty() && !rc.contains(&format!("\"{cur}\"")) {
+            println!("cargo:warning=assets/vdrop.rc 里没有 {cur}，exe 文件属性会和界面显示的版本不一致");
+        }
+    }
+
     let assets = manifest.join("assets");
 
     let Some(rc) = find_rc() else {
