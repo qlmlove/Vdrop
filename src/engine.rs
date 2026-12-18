@@ -65,6 +65,8 @@ pub struct State {
 pub struct Dev {
     pub ip: String,
     pub name: String,
+    /// 手机回报的脱敏账号（`138****5678`）。IP 用户看不出来是谁的手机，这个能
+    pub acct: String,
 }
 
 /// 局域网搜索页用：不管账号是谁的，10191 应答就列出来，`own` 标出是不是本账号
@@ -72,6 +74,8 @@ pub struct Dev {
 pub struct LanDev {
     pub ip: String,
     pub name: String,
+    /// 手机回报的脱敏账号，用来区分是谁的手机
+    pub acct: String,
     pub own: bool,
 }
 
@@ -158,10 +162,11 @@ impl Shared {
             vec![Dev {
                 ip: cfg.last_ip.clone(),
                 name: if cfg.last_name.is_empty() {
-                    "vivo 设备".to_string()
+                    "vivo 手机".to_string()
                 } else {
                     cfg.last_name.clone()
                 },
+                acct: String::new(),
             }]
         } else {
             Vec::new()
@@ -2760,7 +2765,15 @@ fn hs_read(tcp: &mut TcpStream) -> Result<(serde_json::Value, String), String> {
 /// 探路帧手机不弹确认（官方自己每帧都先发 22），所以扫到别人家的手机也不会打扰对方。
 /// 判据：回包 open_Id 是我们自己的回声、不作数；认 `account`（手机侧脱敏号）
 /// 尾号 + extra_info 里的 auth_status:true。
-fn probe_own(sh: &Arc<Shared>, ip: &str) -> Option<String> {
+/// 脱敏号里露出来的尾部数字（`138****5678` → `98`，`139****3275` → `3275`），用来给人认手机
+fn tail4(acct: &str) -> String {
+    let d: String = acct.chars().rev().take_while(|c| c.is_ascii_digit()).take(4).collect();
+    d.chars().rev().collect()
+}
+
+/// 对一台设备发一帧静默探路，读回它的身份：`(是不是本账号, 手机脱敏号)`。
+/// 帧不带任何可见提示，对方手机不会弹确认（实测 .17/.21 两台都没弹）。
+fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String)> {
     let (name, mac, oid) = {
         let c = sh.cfg.lock().unwrap();
         (c.name.clone(), c.mac.clone(), c.account_open_id.clone())
@@ -2813,10 +2826,16 @@ fn probe_own(sh: &Arc<Shared>, ip: &str) -> Option<String> {
         "[scan] {ip} 回包 account={racc} target={tid} auth={auth} 尾号={mine} oid={same_oid} | {}",
         text.chars().take(200).collect::<String>()
     ));
-    if auth && (mine || same_oid) {
-        Some(ip.to_string())
-    } else {
-        None
+    // 别人的手机也带脱敏号回来，留着给界面显示「这是谁的手机」；
+    // 能不能连另说：只有 auth 且身份对得上才算本账号
+    Some((auth && (mine || same_oid), racc.to_string()))
+}
+
+/// 只看「是不是本账号那台」，认到就回它的地址
+fn probe_own(sh: &Arc<Shared>, ip: &str) -> Option<String> {
+    match probe_ident(sh, ip) {
+        Some((true, _)) => Some(ip.to_string()),
+        _ => None,
     }
 }
 
@@ -2948,12 +2967,17 @@ pub fn scan_lan(sh: Arc<Shared>) {
                 }
                 // 已登录账号：只收凭证能对上的设备。实测 192.168.1.60 是别人的手机
                 // （account=139****3275、回 bytes:[2]），摆进列表只会导致误点
-                if can_verify && probe_own(&sh, &ip).is_none() {
-                    continue;
+                let mut acct = String::new();
+                if can_verify {
+                    match probe_ident(&sh, &ip) {
+                        Some((true, a)) => acct = a,
+                        _ => continue,
+                    }
                 }
                 found.push(Dev {
                     ip,
                     name: String::new(),
+                    acct,
                 });
             }
         }
@@ -2964,8 +2988,10 @@ pub fn scan_lan(sh: Arc<Shared>) {
         for d in found.iter_mut() {
             d.name = if d.ip == last_ip && !last_name.is_empty() {
                 last_name.clone()
+            } else if d.acct.is_empty() {
+                "vivo 手机".to_string()
             } else {
-                "vivo 设备".to_string()
+                format!("vivo 手机（尾号 {}）", tail4(&d.acct))
             };
         }
         found.sort_by_key(|d| d.ip != last_ip);
@@ -3012,14 +3038,25 @@ pub fn scan_all(sh: Arc<Shared>) {
                 if ip == me {
                     continue;
                 }
-                let own = if can_verify { probe_own(&sh, &ip).is_some() } else { false };
+                // 一次探路同时拿「是不是本账号」和「脱敏号」，别对同一台发两遍
+                let (own, acct) = if can_verify {
+                    match probe_ident(&sh, &ip) {
+                        Some((o, a)) => (o, a),
+                        None => (false, String::new()),
+                    }
+                } else {
+                    (false, String::new())
+                };
                 out.push(LanDev {
                     name: if own && !last_name.is_empty() {
                         last_name.clone()
+                    } else if acct.is_empty() {
+                        "vivo 手机".to_string()
                     } else {
-                        "vivo 设备".to_string()
+                        format!("vivo 手机（尾号 {}）", tail4(&acct))
                     },
                     ip,
+                    acct,
                     own,
                 });
             }
@@ -3029,7 +3066,7 @@ pub fn scan_all(sh: Arc<Shared>) {
             "[lan] 局域网搜索 {} 台: {:?}",
             out.len(),
             out.iter()
-                .map(|d| format!("{}({})", d.ip, if d.own { "本账号" } else { "其他" }))
+                .map(|d| format!("{}({},{})", d.ip, if d.own { "本账号" } else { "其他" }, if d.acct.is_empty() { "无号" } else { d.acct.as_str() }))
                 .collect::<Vec<_>>()
         ));
         *sh.all_devs.lock().unwrap() = out;

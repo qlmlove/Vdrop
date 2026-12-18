@@ -648,6 +648,8 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
     hits.login_man = Rect::new(0.0, 0.0, 0.0, 0.0);
     hits.login_qr = Rect::new(0.0, 0.0, 0.0, 0.0);
     hits.login_qr_btn = Rect::new(0.0, 0.0, 0.0, 0.0);
+    // 这一页是侧栏常驻页，上面没有「上一层」，所以不留返回键
+    hits.login_back = Rect::new(0.0, 0.0, 0.0, 0.0);
     hits.scan = Rect::new(0.0, 0.0, 0.0, 0.0);
     for i in 0..4 {
         hits.conn[i] = Rect::new(0.0, 0.0, 0.0, 0.0);
@@ -662,20 +664,28 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
         let g = app.sh.cfg.lock().unwrap();
         (!g.account_token.is_empty(), g.account_name.clone())
     };
+    // 握手成功时手机自己会报一次脱敏账号，列表里这台就靠它认
+    let phone_acc = app.sh.phone_user.lock().map(|s| s.clone()).unwrap_or_default();
+    let (phase, msg, qr) = {
+        let g = app.sh.st.lock().unwrap();
+        (
+            g.phase,
+            g.msg.clone(),
+            g.qr.as_ref().map(|q| (q.n, q.cells.clone())),
+        )
+    };
 
-    hits.login_back = Rect::new(side_w + 20.0, TITLE_H + 12.0, 76.0, 30.0);
-    btn_ghost(c, hits.login_back, "返回", hover == H_LOGIN_BACK, false);
-    c.left("连接设备", side_w + 108.0, TITLE_H + 14.0, 240.0, 26.0, 15.0, true, C_TEXT);
+    c.left("连接设备", side_w + 20.0, TITLE_H + 14.0, 240.0, 26.0, 15.0, true, C_TEXT);
 
     // 三种方式互斥：同一时刻只连一台设备，所以是切换而不是三张并列卡片
     let labels = ["登录账号", "扫码连接", "局域网搜索"];
     let seg_w = 132.0f32;
     let gap = 8.0f32;
     let total = seg_w * 3.0 + gap * 2.0;
-    let bx = side_w + (vw - side_w - total) / 2.0;
-    let by = TITLE_H + 60.0;
+    let sx = side_w + (vw - side_w - total) / 2.0;
+    let sy = TITLE_H + 52.0;
     for i in 0..3usize {
-        let r = Rect::new(bx + i as f32 * (seg_w + gap), by, seg_w, 34.0);
+        let r = Rect::new(sx + i as f32 * (seg_w + gap), sy, seg_w, 34.0);
         hits.tabs[i] = r;
         let on = tab as usize == i;
         let hot = hover == H_TAB0 + i as u8;
@@ -700,60 +710,137 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
 
     let cx = side_w + 20.0;
     let cw = vw - side_w - 40.0;
-    let top = by + 52.0;
-    let bottom = vh - 36.0;
-    let body_h = (bottom - top).max(180.0);
+    let top = sy + 50.0;
+    let body_h = (vh - 30.0 - top).max(240.0);
+    let card = Rect::new(cx, top, cw, body_h);
+    c.round(card.x, card.y, card.w, card.h, 12.0, C_WHITE);
+    c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 12.0, C_LINE, 1.0);
+
+    // 三个标签共用一套骨架：标题 → 一段说明 → 同一位置的按钮 → 内容区。
+    // 按钮一律落在 card.y + 92，切标签时不会上下跳
+    let (title, desc) = match tab {
+        0 => (
+            "登录 vivo 账号",
+            "登录后同一账号下的设备直接连，手机不弹确认；断线会自动重连",
+        ),
+        1 => (
+            "手机扫码连接",
+            "不登录也能连：手机扫这台电脑上的码，只连本机（办公套件同一时间只连一部设备）",
+        ),
+        _ => (
+            "局域网搜索",
+            "通过局域网搜索接入同一网络的同账号设备；不是本账号的手机，需要对方在手机上点一次允许",
+        ),
+    };
+    c.left(title, card.x + 20.0, card.y + 14.0, card.w - 40.0, 22.0, 13.5, true, C_TEXT);
+    c.text(
+        desc,
+        card.x + 20.0,
+        card.y + 42.0,
+        card.w - 40.0,
+        40.0,
+        10.0,
+        false,
+        C_MUTE,
+        AL_LEFT,
+        VA_TOP,
+        true,
+        false,
+    );
+
+    let btn_y = card.y + 92.0;
+    let btn_r = Rect::new(card.x + 20.0, btn_y, 168.0, 36.0);
+    let body_y = card.y + 146.0;
+    let row_w = card.w - 40.0;
 
     if tab == 0 {
         if logged {
-            // 已登录：这一页只给一个去处，设备列表在「同账号设备」整页里
-            let card = Rect::new(cx, top, cw, body_h.min(230.0));
-            c.round(card.x, card.y, card.w, card.h, 12.0, C_WHITE);
-            c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 12.0, C_LINE, 1.0);
+            // 已登录：同账号设备当场列在这里，不再要求先点一下「查看」
+            hits.scan = btn_r;
+            btn_ghost(c, hits.scan, "刷新设备列表", hover == H_SCAN, false);
+            let who = if acct_name.is_empty() {
+                "当前账号已登录".to_string()
+            } else {
+                format!("当前账号：{acct_name}")
+            };
             c.left(
-                if acct_name.is_empty() { "vivo 账号已登录" } else { acct_name.as_str() },
-                card.x + 20.0,
-                card.y + 20.0,
-                card.w - 40.0,
-                22.0,
-                13.0,
-                true,
-                C_TEXT,
-            );
-            c.text(
-                "同一账号下的设备会列在「同账号设备」页，点哪台连哪台；断线后自动重连",
-                card.x + 20.0,
-                card.y + 50.0,
-                card.w - 40.0,
-                36.0,
+                &who,
+                btn_r.x + 184.0,
+                btn_y + 9.0,
+                card.w - 224.0,
+                18.0,
                 10.0,
                 false,
                 C_MUTE,
-                AL_LEFT,
-                VA_TOP,
-                true,
-                false,
             );
-            hits.resume = Rect::new(card.x + 20.0, card.y + 96.0, 172.0, 36.0);
-            btn_primary(c, hits.resume, "查看同账号设备", true, hover == H_RESUME);
-            c.left(
-                "要换账号：退出登录后回到这一页重新扫",
-                card.x + 20.0,
-                card.y + 148.0,
-                card.w - 40.0,
-                18.0,
-                9.5,
-                false,
-                C_DIM,
-            );
+
+            let devs = app.sh.devs.lock().map(|d| d.clone()).unwrap_or_default();
+            let cur_ip = app.sh.ip.lock().map(|s| s.clone()).unwrap_or_default();
+            if devs.is_empty() {
+                c.left(
+                    "正在扫描局域网…（手机锁屏或在后台时可能扫不到）",
+                    card.x + 20.0,
+                    body_y + 6.0,
+                    row_w,
+                    18.0,
+                    10.5,
+                    false,
+                    C_MUTE,
+                );
+            }
+            for (i, d) in devs.iter().take(4).enumerate() {
+                let row = Rect::new(card.x + 20.0, body_y + i as f32 * 54.0, row_w, 48.0);
+                c.round(row.x, row.y, row.w, row.h, 8.0, C_SOFT);
+                c.left(&d.name, row.x + 16.0, row.y + 7.0, row.w - 220.0, 16.0, 10.5, true, C_TEXT);
+                let sub = if !d.acct.is_empty() {
+                    format!("手机号 {}", d.acct)
+                } else if d.ip == cur_ip && !phone_acc.is_empty() {
+                    // 刚重连上时列表还是缓存的旧条目，用手机握手时自报的脱敏号兜底
+                    format!("手机号 {phone_acc}")
+                } else {
+                    "手机号未识别".to_string()
+                };
+                c.left(&sub, row.x + 16.0, row.y + 25.0, row.w - 220.0, 14.0, 9.0, false, C_MUTE);
+                let (tag, col) = if d.ip == cur_ip && !cur_ip.is_empty() {
+                    if phase == 2 {
+                        ("已连接", C_OK)
+                    } else {
+                        ("连接中", C_WARN)
+                    }
+                } else {
+                    ("可连接", C_DIM)
+                };
+                c.text(
+                    tag,
+                    row.x + row.w - 152.0,
+                    row.y + 15.0,
+                    64.0,
+                    18.0,
+                    9.5,
+                    false,
+                    col,
+                    AL_LEFT,
+                    VA_MID,
+                    false,
+                    false,
+                );
+                let br = Rect::new(row.x + row.w - 76.0, row.y + 12.0, 58.0, 24.0);
+                hits.conn[i] = br;
+                if hover == H_CONN0 + i as u8 {
+                    c.round(br.x, br.y, br.w, br.h, 4.0, C_ACCENT_SOFT);
+                }
+                c.center("连接", br.x, br.y, br.w, br.h, 9.5, true, C_ACCENT);
+            }
         } else if (state == 2 || state == 6) && !scan.is_empty() {
-            // 二维码区：只在点了按钮之后才有
+            // 已经有码：码画在内容区，按钮原位换成「重新获取」
+            hits.login_qr_btn = btn_r;
+            let qs = 196.0f32;
+            let oy = body_y;
             if let Ok(code) = qrcode::QrCode::new(scan.as_bytes()) {
                 let n = code.width();
-                let cell = ((cw.min(body_h - 160.0).min(246.0)) / n as f32).floor().max(1.0);
+                let cell = (qs / n as f32).floor().max(1.0);
                 let side = cell * n as f32;
-                let ox = side_w + (vw - side_w - side) / 2.0;
-                let oy = top + 6.0;
+                let ox = card.x + (card.w - side) / 2.0;
                 c.fill(ox - 12.0, oy - 12.0, side + 24.0, side + 24.0, C_WHITE);
                 let colors = code.to_colors();
                 for y in 0..n {
@@ -765,58 +852,71 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
                 }
                 if state == 6 {
                     // 失效：把码盖掉，写明原因，点码或点按钮都重新申请
-                    hits.login_qr = Rect::new(ox - 12.0, oy - 12.0, side + 24.0, side + 24.0);
-                    c.fill(ox - 12.0, oy - 12.0, side + 24.0, side + 24.0, C_WHITE);
-                    c.center("二维码已失效", ox - 12.0, oy + side / 2.0 - 40.0, side + 24.0, 22.0, 12.5, true, C_TEXT);
-                    c.center("点这里重新申请一张", ox - 12.0, oy + side / 2.0 - 14.0, side + 24.0, 16.0, 9.5, false, C_MUTE);
+                    let mask = Rect::new(ox - 12.0, oy - 12.0, side + 24.0, side + 24.0);
+                    hits.login_qr = mask;
+                    c.fill(mask.x, mask.y, mask.w, mask.h, C_WHITE);
+                    c.center("二维码已失效", mask.x, oy + side / 2.0 - 40.0, mask.w, 22.0, 12.5, true, C_TEXT);
+                    c.center("点这里重新申请一张", mask.x, oy + side / 2.0 - 14.0, mask.w, 16.0, 9.5, false, C_MUTE);
                     let br = Rect::new(ox + side / 2.0 - 70.0, oy + side / 2.0 + 12.0, 140.0, 34.0);
                     btn_primary(c, br, "点击刷新", true, hover == H_LOGIN_QR);
                 }
-                let ty = oy + side + 16.0;
-                c.center("用 vivo 手机「相机」或「设置-账号」扫这个码", side_w, ty, vw - side_w, 18.0, 11.0, false, C_TEXT);
-                c.center("扫完在手机上点「确认登录」", side_w, ty + 22.0, vw - side_w, 16.0, 9.5, false, C_MUTE);
-                hits.login_qr_btn = Rect::new(side_w + (vw - side_w - 132.0) / 2.0, ty + 46.0, 132.0, 34.0);
-                btn_ghost(c, hits.login_qr_btn, "重新获取", hover == H_LQR, true);
+                let ty = oy + side + 14.0;
+                c.center(
+                    "用 vivo 手机「相机」或「设置-账号」扫这个码",
+                    card.x,
+                    ty,
+                    card.w,
+                    18.0,
+                    10.5,
+                    false,
+                    C_TEXT,
+                );
+                c.center("扫完在手机上点「确认登录」", card.x, ty + 22.0, card.w, 16.0, 9.5, false, C_MUTE);
             }
+            btn_ghost(c, btn_r, "重新获取", hover == H_LQR, true);
         } else {
             // 没点按钮之前不出码，也不调官方接口
-            let card = Rect::new(cx, top, cw, body_h.min(224.0));
-            c.round(card.x, card.y, card.w, card.h, 12.0, C_WHITE);
-            c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 12.0, C_LINE, 1.0);
-            c.left("用 vivo 账号登录", card.x + 20.0, card.y + 20.0, card.w - 40.0, 22.0, 13.0, true, C_TEXT);
-            c.text(
-                "登录后同一账号下的设备直接连，手机不弹确认；不想登录就切到「扫码连接」或「局域网搜索」",
-                card.x + 20.0,
-                card.y + 50.0,
-                card.w - 40.0,
-                38.0,
-                10.0,
-                false,
-                C_MUTE,
-                AL_LEFT,
-                VA_TOP,
-                true,
-                false,
-            );
+            hits.login_qr_btn = btn_r;
+            if state == 1 {
+                btn_ghost(c, btn_r, "正在申请…", hover == H_LQR, true);
+            } else {
+                btn_primary(c, btn_r, "获取登录二维码", true, hover == H_LQR);
+            }
             let (txt, col) = match state {
-                1 => ("正在申请二维码…".to_string(), C_DIM),
+                1 => ("正在向手机申请二维码…".to_string(), C_DIM),
                 3 => (
-                    format!("已扫码，请在手机上点「确认登录」{}", if nick.is_empty() { String::new() } else { format!("（{nick}）") }),
+                    format!(
+                        "已扫码，请在手机上点「确认登录」{}",
+                        if nick.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（{nick}）")
+                        }
+                    ),
                     C_DIM,
                 ),
                 4 => ("登录成功".to_string(), C_OK),
-                5 => ("登录失败".to_string(), C_ERR),
+                5 => ("登录失败，可以重新获取".to_string(), C_ERR),
                 6 => ("二维码已失效".to_string(), C_WARN),
-                _ => ("点下面按钮获取登录二维码".to_string(), C_DIM),
+                _ => ("点按钮申请二维码，手机扫码后确认即可".to_string(), C_DIM),
             };
-            c.left(&txt, card.x + 20.0, card.y + 96.0, card.w - 40.0, 18.0, 10.5, false, col);
+            c.left(
+                &txt,
+                btn_r.x + 184.0,
+                btn_y + 9.0,
+                card.w - 224.0,
+                18.0,
+                10.0,
+                false,
+                col,
+            );
             if state == 5 && !err.is_empty() {
                 c.text(
                     &err,
                     card.x + 20.0,
-                    card.y + 116.0,
-                    card.w - 40.0,
-                    26.0,
+                    body_y,
+                    row_w,
+                    60.0,
                     9.5,
                     false,
                     C_ERR,
@@ -825,183 +925,138 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
                     true,
                     false,
                 );
-            }
-            hits.login_qr_btn = Rect::new(card.x + 20.0, card.y + 148.0, 168.0, 36.0);
-            if state == 1 {
-                btn_ghost(c, hits.login_qr_btn, "正在申请…", hover == H_LQR, true);
             } else {
-                btn_primary(c, hits.login_qr_btn, "获取登录二维码", true, hover == H_LQR);
-            }
-        }
-    } else if tab == 1 {
-        // 不登录：手机扫电脑上的码，只连这一台
-        let (qr, phase, msg) = {
-            let g = app.sh.st.lock().unwrap();
-            (g.qr.as_ref().map(|q| (q.n, q.cells.clone())), g.phase, g.msg.clone())
-        };
-        let card = Rect::new(cx, top, cw, body_h.min(400.0));
-        c.round(card.x, card.y, card.w, card.h, 12.0, C_WHITE);
-        c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 12.0, C_LINE, 1.0);
-        c.left("不登录，手机扫码连这台电脑", card.x + 20.0, card.y + 18.0, card.w - 40.0, 22.0, 12.5, true, C_TEXT);
-        let side = 190.0f32;
-        let qx = card.x + (card.w - side) / 2.0;
-        let qy = card.y + 52.0;
-        let has_qr = qr.is_some();
-        match qr {
-            Some((n, cells)) if n > 0 => {
-                let cell = side / n as f32;
-                c.fill(qx - 8.0, qy - 8.0, side + 16.0, side + 16.0, C_WHITE);
-                for y in 0..n {
-                    for x in 0..n {
-                        if cells[y * n + x] {
-                            c.fill(qx + x as f32 * cell, qy + y as f32 * cell, cell + 0.4, cell + 0.4, C_TEXT);
-                        }
-                    }
-                }
-                c.center("用手机「相机」或「扫一扫」扫码", card.x, qy + side + 14.0, card.w, 18.0, 10.5, false, C_MUTE);
-            }
-            _ => {
-                // 还没申请码就不画空框：只留说明，避免一块灰底占位
-                let tip = if phase == 1 {
-                    "正在向手机申请二维码…"
-                } else {
-                    "点下面的按钮生成二维码，手机扫一下就上了"
-                };
-                c.center(tip, card.x, qy + side / 2.0 - 10.0, card.w, 20.0, 11.0, false, C_MUTE);
-                c.center(
-                    "扫码不需要登录账号，连上之后仍可用账号方式自动重连",
-                    card.x,
-                    qy + side / 2.0 + 12.0,
-                    card.w,
+                c.left(
+                    "扫码不需要登录，登录只是为了让同账号设备以后能自动连上",
+                    card.x + 20.0,
+                    body_y,
+                    row_w,
                     18.0,
-                    10.0,
+                    9.5,
                     false,
                     C_DIM,
                 );
             }
         }
-        hits.qr = Rect::new(card.x + (card.w - 168.0) / 2.0, card.y + card.h - 56.0, 168.0, 36.0);
+    } else if tab == 1 {
+        hits.qr = btn_r;
+        let has_qr = qr.is_some();
         if phase == 1 && msg.contains("二维码") {
-            btn_ghost(c, hits.qr, "正在申请…", hover == H_QR, true);
+            btn_ghost(c, btn_r, "正在申请…", hover == H_QR, true);
         } else {
-            btn_primary(c, hits.qr, if has_qr { "重新获取二维码" } else { "获取连接二维码" }, true, hover == H_QR);
+            btn_primary(
+                c,
+                btn_r,
+                if has_qr {
+                    "重新获取二维码"
+                } else {
+                    "获取连接二维码"
+                },
+                true,
+                hover == H_QR,
+            );
+        }
+        match qr {
+            Some((n, cells)) if n > 0 => {
+                let qs = 190.0f32;
+                let cell = qs / n as f32;
+                let ox = card.x + (card.w - qs) / 2.0;
+                let oy = body_y;
+                c.fill(ox - 8.0, oy - 8.0, qs + 16.0, qs + 16.0, C_WHITE);
+                for y in 0..n {
+                    for x in 0..n {
+                        if cells[y * n + x] {
+                            c.fill(ox + x as f32 * cell, oy + y as f32 * cell, cell + 0.4, cell + 0.4, C_TEXT);
+                        }
+                    }
+                }
+                let ty = oy + qs + 14.0;
+                c.center("用手机「相机」或「扫一扫」扫码", card.x, ty, card.w, 18.0, 10.5, false, C_TEXT);
+                c.center("扫完手机会直接连上这台电脑，不用登录", card.x, ty + 22.0, card.w, 16.0, 9.5, false, C_MUTE);
+            }
+            _ => {
+                // 还没出码：留一块有内容的空态，不是空白也不是假二维码
+                let qs = 190.0f32;
+                let ox = card.x + (card.w - qs) / 2.0;
+                let oy = body_y;
+                c.round(ox, oy, qs, qs, 10.0, C_SOFT);
+                let (l1, l2) = if phase == 1 {
+                    ("正在向手机申请二维码…", "手机端会弹一次连接请求")
+                } else {
+                    ("二维码在这里显示", "点按钮生成，手机扫码即可")
+                };
+                c.center(l1, ox, oy + qs / 2.0 - 16.0, qs, 20.0, 11.0, true, C_DIM);
+                c.center(l2, ox, oy + qs / 2.0 + 8.0, qs, 18.0, 9.5, false, C_MUTE);
+            }
         }
     } else {
-        // 局域网搜索：不区分账号，全列出来
+        // 局域网搜索：不区分账号，全列出来；靠脱敏手机号认手机，不摆 IP
         let all = app.sh.all_devs.lock().map(|d| d.clone()).unwrap_or_default();
-        hits.scan = Rect::new(cx, top, 152.0, 36.0);
+        hits.scan = btn_r;
         btn_primary(c, hits.scan, "搜索局域网设备", true, hover == H_SCAN);
-        c.left(
-            "同 WLAN 下的设备全部列出，不区分是谁的账号",
-            cx + 168.0,
-            top + 9.0,
-            cw - 168.0,
-            18.0,
-            10.0,
-            false,
-            C_MUTE,
-        );
-        let ly = top + 52.0;
         if all.is_empty() {
-            c.left("点上面的按钮开始搜索", cx, ly + 6.0, cw, 18.0, 10.5, false, C_MUTE);
-        } else {
-            for (i, d) in all.iter().take(4).enumerate() {
-                let row = Rect::new(cx, ly + i as f32 * 54.0, cw, 48.0);
-                c.round(row.x, row.y, row.w, row.h, 8.0, C_WHITE);
-                c.round_line(row.x + 0.5, row.y + 0.5, row.w - 1.0, row.h - 1.0, 8.0, C_LINE, 1.0);
-                c.left(&d.name, row.x + 16.0, row.y + 7.0, row.w - 200.0, 16.0, 10.5, true, C_TEXT);
-                c.left(&d.ip, row.x + 16.0, row.y + 25.0, row.w - 200.0, 14.0, 9.0, false, C_MUTE);
-                let (tag, col) = if d.own { ("本账号", C_OK) } else { ("其他账号", C_DIM) };
-                c.text(&tag, row.x + row.w - 148.0, row.y + 15.0, 60.0, 18.0, 9.5, false, col, AL_LEFT, VA_MID, false, false);
-                let br = Rect::new(row.x + row.w - 74.0, row.y + 12.0, 56.0, 24.0);
-                hits.conn[i] = br;
-                if hover == H_CONN0 + i as u8 {
-                    c.round(br.x, br.y, br.w, br.h, 4.0, C_ACCENT_SOFT);
-                }
-                c.center("连接", br.x, br.y, br.w, br.h, 9.5, true, C_ACCENT);
-            }
-            let ty = ly + all.len().min(4) as f32 * 54.0 + 6.0;
             c.left(
-                "「本账号」的设备点连接手机不弹确认；「其他账号」的设备需要在对方手机上点一次允许",
-                cx,
+                "点按钮搜索同一网络里的 vivo 手机",
+                card.x + 20.0,
+                body_y + 6.0,
+                row_w,
+                18.0,
+                10.5,
+                false,
+                C_MUTE,
+            );
+        }
+        for (i, d) in all.iter().take(4).enumerate() {
+            let row = Rect::new(card.x + 20.0, body_y + i as f32 * 54.0, row_w, 48.0);
+            c.round(row.x, row.y, row.w, row.h, 8.0, C_SOFT);
+            c.left(&d.name, row.x + 16.0, row.y + 7.0, row.w - 240.0, 16.0, 10.5, true, C_TEXT);
+            let sub = if !d.acct.is_empty() {
+                format!("手机号 {}", d.acct)
+            } else if d.own && !phone_acc.is_empty() {
+                format!("手机号 {phone_acc}")
+            } else {
+                "手机号未识别（登录账号后可识别）".to_string()
+            };
+            c.left(&sub, row.x + 16.0, row.y + 25.0, row.w - 240.0, 14.0, 9.0, false, C_MUTE);
+            let (tag, col) = if d.own {
+                ("本账号", C_OK)
+            } else {
+                ("其他账号", C_DIM)
+            };
+            c.text(
+                tag,
+                row.x + row.w - 172.0,
+                row.y + 15.0,
+                60.0,
+                18.0,
+                9.5,
+                false,
+                col,
+                AL_LEFT,
+                VA_MID,
+                false,
+                false,
+            );
+            let br = Rect::new(row.x + row.w - 96.0, row.y + 12.0, 76.0, 24.0);
+            hits.conn[i] = br;
+            if hover == H_CONN0 + i as u8 {
+                c.round(br.x, br.y, br.w, br.h, 4.0, C_ACCENT_SOFT);
+            }
+            c.center("连接", br.x, br.y, br.w, br.h, 9.5, true, C_ACCENT);
+        }
+        if !all.is_empty() {
+            let ty = body_y + all.len().min(4) as f32 * 54.0 + 4.0;
+            c.left(
+                "「本账号」的设备点连接手机不弹确认；「其他账号」的设备要在对方手机上点一次允许",
+                card.x + 20.0,
                 ty,
-                cw,
+                row_w,
                 32.0,
                 9.5,
                 false,
                 C_DIM,
             );
         }
-    }
-}
-
-/// 「同账号设备」整页列表：点账号卡进来，右侧整块区域列设备
-fn draw_dev_list(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, vh: f32) {
-    let hover = *app.hover.lock().unwrap();
-    hits.device = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.disc = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.qr = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.primary = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.ghost = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.resume = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.login_acc = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.login_man = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.login_qr = Rect::new(0.0, 0.0, 0.0, 0.0);
-    hits.login_qr_btn = Rect::new(0.0, 0.0, 0.0, 0.0);
-    for i in 0..3 {
-        hits.tabs[i] = Rect::new(0.0, 0.0, 0.0, 0.0);
-    }
-    for i in 0..4 {
-        hits.conn[i] = Rect::new(0.0, 0.0, 0.0, 0.0);
-    }
-
-    let devs = app.sh.devs.lock().map(|d| d.clone()).unwrap_or_default();
-    let cur_ip = app.sh.ip.lock().map(|s| s.clone()).unwrap_or_default();
-    let phase = app.sh.st.lock().map(|g| g.phase).unwrap_or(0);
-
-    hits.login_back = Rect::new(side_w + 20.0, TITLE_H + 12.0, 76.0, 30.0);
-    btn_ghost(c, hits.login_back, "返回", hover == H_LOGIN_BACK, false);
-    c.left("同账号设备", side_w + 108.0, TITLE_H + 14.0, 240.0, 26.0, 15.0, true, C_TEXT);
-    hits.scan = Rect::new(vw - 20.0 - 76.0, TITLE_H + 12.0, 76.0, 30.0);
-    btn_ghost(c, hits.scan, "刷新", hover == H_SCAN, false);
-
-    let cx = side_w + 20.0;
-    let cw = vw - side_w - 40.0;
-    let top = TITLE_H + 64.0;
-    c.left(
-        "登录账号下的设备，同一 WLAN 内才会出现；点「连接」即发起握手",
-        cx,
-        top,
-        cw,
-        18.0,
-        10.0,
-        false,
-        C_MUTE,
-    );
-
-    let ly = top + 30.0;
-    if devs.is_empty() {
-        c.left("正在扫描局域网…（手机锁屏或在后台时可能扫不到）", cx, ly + 8.0, cw, 18.0, 10.5, false, C_MUTE);
-        return;
-    }
-    for (i, d) in devs.iter().take(4).enumerate() {
-        let row = Rect::new(cx, ly + i as f32 * 58.0, cw, 52.0);
-        c.round(row.x, row.y, row.w, row.h, 8.0, C_WHITE);
-        c.round_line(row.x + 0.5, row.y + 0.5, row.w - 1.0, row.h - 1.0, 8.0, C_LINE, 1.0);
-        c.left(&d.name, row.x + 16.0, row.y + 8.0, row.w - 200.0, 17.0, 11.0, true, C_TEXT);
-        c.left(&d.ip, row.x + 16.0, row.y + 27.0, row.w - 200.0, 15.0, 9.5, false, C_MUTE);
-        let (tag, col) = if d.ip == cur_ip && !cur_ip.is_empty() {
-            if phase == 2 { ("已连接", C_OK) } else { ("连接中", C_WARN) }
-        } else {
-            ("可连接", C_DIM)
-        };
-        c.text(&tag, row.x + row.w - 152.0, row.y + 17.0, 64.0, 18.0, 9.5, false, col, AL_LEFT, VA_MID, false, false);
-        let br = Rect::new(row.x + row.w - 76.0, row.y + 14.0, 58.0, 24.0);
-        hits.conn[i] = br;
-        if hover == H_CONN0 + i as u8 {
-            c.round(br.x, br.y, br.w, br.h, 4.0, C_ACCENT_SOFT);
-        }
-        c.center("连接", br.x, br.y, br.w, br.h, 9.5, true, C_ACCENT);
     }
 }
 
@@ -1037,7 +1092,6 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         1 => "设置",
         2 => "任务接力",
         3 => "连接设备",
-        4 => "同账号设备",
         _ => "文件传输",
     };
     c.left(section, side_w + 20.0, 0.0, 260.0, TITLE_H, 12.0, true, C_TEXT);
@@ -1200,13 +1254,13 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         c.left(label, r.x + 38.0, r.y, r.w - 42.0, r.h, 12.5, on, if on { C_ACCENT } else { C_TEXT });
     };
     let nav_y = card.y + card.h + 18.0 + list_h + if list_h > 0.0 { 14.0 } else { 0.0 };
-    hits.nav_t = Rect::new(8.0, nav_y, side_w - 16.0, 40.0);
+    // 顺序按用得多排：连接设备在最上（第一次用就得先进这里）
+    hits.nav_c = Rect::new(8.0, nav_y, side_w - 16.0, 40.0);
+    nav(c, hits.nav_c, "连接设备", page == 3, hover == H_NAV_C, 3);
+    hits.nav_t = Rect::new(8.0, nav_y + 44.0, side_w - 16.0, 40.0);
     nav(c, hits.nav_t, "文件传输", page == 0, hover == H_NAV_T, 0);
-    hits.nav_r = Rect::new(8.0, nav_y + 44.0, side_w - 16.0, 40.0);
+    hits.nav_r = Rect::new(8.0, nav_y + 88.0, side_w - 16.0, 40.0);
     nav(c, hits.nav_r, "任务接力", page == 2, hover == H_NAV_R, 2);
-    // 已连接时也要能回到「连接设备」页换连法，所以给一个常驻入口
-    hits.nav_c = Rect::new(8.0, nav_y + 88.0, side_w - 16.0, 40.0);
-    nav(c, hits.nav_c, "连接设备", page == 3 || page == 4, hover == H_NAV_C, 3);
 
     // 侧栏底部：设置固定在下方（上方一条分割线），再往下是版本条
     let foot_line = vh - FOOT_BAR_H;
@@ -1308,14 +1362,6 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         c.fill(side_w, TITLE_H, vw - side_w, vh - TITLE_H, C_WHITE);
         c.fill(side_w, TITLE_H - 1.0, vw - side_w, 1.0, C_LINE);
         draw_login(app, c, hits, side_w, vw, vh);
-        return;
-    }
-
-    if page == 4 {
-        // 同账号设备：整页列表，从账号卡进来
-        c.fill(side_w, TITLE_H, vw - side_w, vh - TITLE_H, C_WHITE);
-        c.fill(side_w, TITLE_H - 1.0, vw - side_w, 1.0, C_LINE);
-        draw_dev_list(app, c, hits, side_w, vw, vh);
         return;
     }
 
@@ -4315,7 +4361,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             H_TAB0 | H_TAB1 | H_TAB2 => {
                 // 三种方式互斥切换，切过去不自作主张出码
-                *app.login_tab.lock().unwrap() = hits_id - H_TAB0;
+                let t = hits_id - H_TAB0;
+                *app.login_tab.lock().unwrap() = t;
+                // 切到「登录账号」且已登录：当场扫一遍列出同账号设备，不用再点一次
+                if t == 0 && !app.sh.cfg.lock().unwrap().account_token.is_empty() {
+                    engine::scan_lan(Arc::clone(&app.sh));
+                }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             H_LQR => {
@@ -4341,17 +4392,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             H_ACCOUNT => {
-                // 已登录：点账号卡直接进「同账号设备」整页列表；没登录才去登录页
-                let logged = !app.sh.cfg.lock().unwrap().account_token.is_empty();
-                if logged {
-                    *app.page.lock().unwrap() = 4;
+                // 不管登没登录都进「连接设备 → 登录账号」：已登录就在那一栏直接列设备
+                *app.page.lock().unwrap() = 3;
+                *app.login_tab.lock().unwrap() = 0;
+                if !app.sh.cfg.lock().unwrap().account_token.is_empty() {
                     engine::scan_lan(Arc::clone(&app.sh));
-                } else {
-                    *app.page.lock().unwrap() = 3;
-                    *app.login_tab.lock().unwrap() = 0;
-                    if let Ok(mut g) = LOGIN.lock() {
-                        g.state = 0;
-                    }
+                } else if let Ok(mut g) = LOGIN.lock() {
+                    g.state = 0;
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -4379,15 +4426,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_RESUME => {
-                    // 连接设备页的「查看同账号设备」/ 未连接页的「去连接设备」
-                    let page_now = *app.page.lock().unwrap();
-                    if page_now == 3 {
-                        *app.page.lock().unwrap() = 4;
-                        engine::scan_lan(Arc::clone(&app.sh));
-                    } else {
-                        *app.page.lock().unwrap() = 3;
-                        *app.login_tab.lock().unwrap() = 0;
-                    }
+                    // 未连接页的「去连接设备」：进三选一页
+                    *app.page.lock().unwrap() = 3;
+                    *app.login_tab.lock().unwrap() = 0;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_CHG0 => open_name_dialog(app_ptr),
