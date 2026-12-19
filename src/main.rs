@@ -112,6 +112,8 @@ const H_ROPEN0: u8 = 100; // 100..104 最近传输每一行的「用默认程序
 // 确认框的 confirm 永远回不到 false，弹窗就卡死关不掉
 const H_CFM_OK: u8 = 120; // 清空确认框「清空」
 const H_CFM_NO: u8 = 121; // 清空确认框「取消」
+const H_CLEARROW: u8 = 122; // 最近传输右上角「清空」
+const H_LOGOUT: u8 = 123; // 账号卡菜单里的「退出登录」
 const H_FS0: u8 = 32; // 32..34 设置里三档字号
 
 #[derive(Clone, Copy, Default)]
@@ -187,6 +189,10 @@ struct Hits {
     hist_body: [Rect; 10],
     /// 接力历史右上角「清空」
     clear_hist: Rect,
+    /// 最近传输右上角「清空」（只清列表，不动磁盘文件）
+    clear_rows: Rect,
+    /// 账号卡弹出来的「退出登录」
+    logout: Rect,
     /// 最近传输每行右侧的两个图标：打开所在文件夹 / 用默认程序打开
     row_dir: [Rect; 5],
     row_open: [Rect; 5],
@@ -237,6 +243,9 @@ impl Hits {
         }
         if self.account.has(x, y) {
             return H_ACCOUNT;
+        }
+        if self.logout.has(x, y) {
+            return H_LOGOUT;
         }
         if self.device.has(x, y) {
             return H_DEVICE;
@@ -291,6 +300,9 @@ impl Hits {
         }
         if self.clear_hist.has(x, y) {
             return H_CLEARH;
+        }
+        if self.clear_rows.has(x, y) {
+            return H_CLEARROW;
         }
         for (i, r) in self.row_dir.iter().enumerate() {
             if r.has(x, y) {
@@ -375,6 +387,10 @@ struct App {
     tt: Mutex<(usize, f32, f32, u64, bool)>,
     /// 「清空接力记录」的二次确认框开着没
     confirm: Mutex<bool>,
+    /// 确认框这次清的是哪一样：false 接力记录 / true 最近传输
+    confirm_rows: Mutex<bool>,
+    /// 已登录时点账号卡弹出来的小菜单（里面就一项「退出登录」）开着没
+    acct_menu: Mutex<bool>,
 }
 
 /// 接力记录被截断时，鼠标停住后浮出来的完整内容。
@@ -656,6 +672,8 @@ fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {
                     ));
                     // 登录完顺手在局域网里认一遍设备，列表马上有东西可点
                     engine::scan_lan(Arc::clone(&sh));
+                    // 头像单独取一次图，界面下一轮重画就贴上
+                    engine::spawn_avatar(Arc::clone(&sh), l.avatar.clone());
                     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                     return;
                 }
@@ -1188,15 +1206,27 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     };
     c.round(ac.x, ac.y, ac.w, ac.h, 8.0, if hover == H_ACCOUNT { 0xF1F5FF } else { C_WHITE });
     c.round_line(ac.x + 0.5, ac.y + 0.5, ac.w - 1.0, ac.h - 1.0, 8.0, C_LINE, 1.0);
-    c.circle(ac.x + 22.0, ac.y + 26.0, 11.0, if ac_logged { C_OK } else { C_ACCENT });
-    c.center("V", ac.x + 11.0, ac.y + 15.0, 22.0, 22.0, 10.5, true, C_WHITE);
+    // 登录后贴真实头像；没登录或图还没取回来，还是那个圆底「V」
+    let av = engine::avatar_path();
+    let has_av = ac_logged && av.exists();
+    if has_av {
+        let r = Rect::new(ac.x + 11.0, ac.y + 15.0, 22.0, 22.0);
+        c.round(r.x, r.y, r.w, r.h, 5.0, C_SIDE);
+        if !c.image(&av.display().to_string(), r.x, r.y, r.w, r.h) {
+            c.circle(ac.x + 22.0, ac.y + 26.0, 11.0, C_OK);
+            c.center("V", ac.x + 11.0, ac.y + 15.0, 22.0, 22.0, 10.5, true, C_WHITE);
+        }
+    } else {
+        c.circle(ac.x + 22.0, ac.y + 26.0, 11.0, if ac_logged { C_OK } else { C_ACCENT });
+        c.center("V", ac.x + 11.0, ac.y + 15.0, 22.0, 22.0, 10.5, true, C_WHITE);
+    }
     let (ac_t1, ac_t2) = if ac_logged {
         let t1 = if ac_nick.is_empty() {
             "vivo 账号已登录".to_string()
         } else {
             ac_nick
         };
-        (t1, "点此重新登录".to_string())
+        (t1, "已登录 · 点这里管理".to_string())
     } else {
         (
             "登录 vivo 账号".to_string(),
@@ -1468,6 +1498,12 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             let list_top = drop.y + drop.h + 38.0 * fsc;
             c.left("最近传输", cx, drop.y + drop.h + 16.0 * fsc, 200.0, 16.0, 10.0, false, C_MUTE);
             let shown = app.rows.lock().unwrap().len().clamp(0, 5);
+            // 有记录才给「清空」；空列表点它没意义
+            if shown > 0 {
+                let bw = 56.0 * fsc;
+                hits.clear_rows = Rect::new(cx + cw - bw, drop.y + drop.h + 12.0 * fsc, bw, 24.0 * fsc);
+                btn_ghost(c, hits.clear_rows, "清空", hover == H_CLEARROW, false);
+            }
             let avail_h = (foot_y - 16.0) - list_top;
             let row_h = 42.0 * fsc;
             // 空的时候留三行高给那句提示；有内容就按实际行数长，别撑出一大片白
@@ -2180,34 +2216,63 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         line(c, b.y + 50.0, "地址", if ip.is_empty() { "—" } else { &ip });
     }
 
-    // 清空前的二次确认：删了就找不回来，顺带把图片缓存也清掉
+    // 账号卡点开后的「退出登录」：浮在设备卡上面，所以放到最后画
+    if *app.acct_menu.lock().unwrap() {
+        let logged = !app.sh.cfg.lock().unwrap().account_token.is_empty();
+        if logged {
+            let m = Rect::new(12.0, TITLE_H + 10.0 + 52.0 + 4.0, SIDE_W - 24.0, 34.0);
+            c.round(m.x, m.y + 3.0, m.w, m.h, 8.0, 0xD6DAE0);
+            c.round(m.x, m.y, m.w, m.h, 8.0, C_WHITE);
+            c.round_line(m.x + 0.5, m.y + 0.5, m.w - 1.0, m.h - 1.0, 8.0, C_LINE, 1.0);
+            if hover == H_LOGOUT {
+                c.round(m.x + 4.0, m.y + 4.0, m.w - 8.0, m.h - 8.0, 6.0, 0xFDF0EF);
+            }
+            c.left("退出登录", m.x + 14.0, m.y, m.w - 20.0, m.h, 11.0, false, C_ERR);
+            hits.logout = m;
+        }
+    }
+
+    // 清空前的二次确认：接力记录删了就找不回来，顺带把图片缓存也清掉；
+    // 最近传输只清列表，磁盘上的文件一个不动
     if *app.confirm.lock().unwrap() {
-        let n = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
-        let pn = engine::pic_cache_count();
+        let rows_mode = *app.confirm_rows.lock().unwrap();
+        let (title, how, second, second_hot) = if rows_mode {
+            let n = app.rows.lock().map(|r| r.len()).unwrap_or(0);
+            (
+                "清空最近传输？".to_string(),
+                format!("将清掉这张列表里的 {n} 条记录，任务接力的记录不受影响。"),
+                "只清记录，接收目录里的文件一个都不删，还在原来的位置。".to_string(),
+                false,
+            )
+        } else {
+            let n = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
+            let pn = engine::pic_cache_count();
+            let how = if n > 0 {
+                format!("将删除全部 {n} 条记录，手机和电脑两边的接力历史一起清空。")
+            } else {
+                "当前没有接力记录。".to_string()
+            };
+            let pic_line = if pn > 0 {
+                format!("图片接力缓存里的 {pn} 张图片也会一起删掉，删了找不回来。")
+            } else {
+                "图片接力缓存是空的。".to_string()
+            };
+            ("清空接力记录？".to_string(), how, pic_line, true)
+        };
         // 整窗压一层灰，先让下面这层「退后」
         c.fill_alpha(0.0, 0.0, vw, vh, 0x000000, 0.28);
-        let how = if n > 0 {
-            format!("将删除全部 {n} 条记录，手机和电脑两边的接力历史一起清空。")
-        } else {
-            "当前没有接力记录。".to_string()
-        };
-        let pic_line = if pn > 0 {
-            format!("图片接力缓存里的 {pn} 张图片也会一起删掉，删了找不回来。")
-        } else {
-            "图片接力缓存是空的。".to_string()
-        };
         // 框的大小按文案实际折行后的高度算，字号调大也不会两行叠在一起
         let dw = (384.0 * fsc).min(vw - 60.0).max(300.0);
         let inner_w = dw - 44.0;
         let title_h = 24.0 * fsc;
         let h1 = c.wrap_h(&how, 10.5, false, inner_w);
-        let h2 = c.wrap_h(&pic_line, 10.5, false, inner_w);
+        let h2 = c.wrap_h(&second, 10.5, false, inner_w);
         let dh = 18.0 + title_h + 10.0 + h1 + 8.0 + h2 + 26.0 + 32.0 + 18.0;
         let d = Rect::new((vw - dw) / 2.0, ((vh - dh) / 2.0).max(20.0), dw, dh);
         c.round(d.x, d.y + 2.0, d.w, d.h, 12.0, 0xDDDDDD);
         c.round(d.x, d.y, d.w, d.h, 12.0, C_WHITE);
         c.round_line(d.x + 0.5, d.y + 0.5, d.w - 1.0, d.h - 1.0, 12.0, C_LINE, 1.0);
-        c.left("清空接力记录？", d.x + 22.0, d.y + 18.0, inner_w, title_h, 13.0, true, C_TEXT);
+        c.left(&title, d.x + 22.0, d.y + 18.0, inner_w, title_h, 13.0, true, C_TEXT);
         c.text(
             &how,
             d.x + 22.0,
@@ -2223,14 +2288,14 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             false,
         );
         c.text(
-            &pic_line,
+            &second,
             d.x + 22.0,
             d.y + 18.0 + title_h + 10.0 + h1 + 8.0,
             inner_w,
             h2,
             10.5,
             false,
-            C_WARN,
+            if second_hot { C_WARN } else { C_MUTE },
             AL_LEFT,
             VA_TOP,
             true,
@@ -4087,6 +4152,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 last: Mutex::new((255, String::new(), 0, 0, 0, 0)),
                 tt: Mutex::new((0, 0.0, 0.0, 0, false)),
                 confirm: Mutex::new(false),
+                confirm_rows: Mutex::new(false),
+                acct_menu: Mutex::new(false),
             });
             let leaked = Box::into_raw(app);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, leaked as isize);
@@ -4117,6 +4184,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else {
                 // 已登录：启动就在局域网里认一遍同账号设备，只探端口、不调官方接口
                 engine::scan_lan(Arc::clone(&app.sh));
+                // 上次登录拿到的头像地址：本地没有这张图就补一次（URL 没变不会重复下）
+                let av = app.sh.cfg.lock().unwrap().account_avatar.clone();
+                engine::spawn_avatar(Arc::clone(&app.sh), av);
             }
             // 启动后不主动找你、也不主动调官方接口：二维码等用户点了才申请，
             // 避免无谓的接口调用被限流
@@ -4444,6 +4514,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if *app.confirm.lock().unwrap() && hits_id != H_CFM_OK && hits_id != H_CFM_NO {
                 return 0;
             }
+            // 账号菜单开着时，点到菜单和账号卡以外的地方就先收起来（这次点击照常生效）
+            if *app.acct_menu.lock().unwrap() && hits_id != H_LOGOUT && hits_id != H_ACCOUNT {
+                *app.acct_menu.lock().unwrap() = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
             match hits_id {
                 H_CLOSE => {
                     ShowWindow(hwnd, SW_HIDE);
@@ -4520,13 +4595,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             H_ACCOUNT => {
-                // 不管登没登录都进「连接设备 → 登录账号」：已登录就在那一栏直接列设备
-                *app.page.lock().unwrap() = 3;
-                *app.login_tab.lock().unwrap() = 0;
                 if !app.sh.cfg.lock().unwrap().account_token.is_empty() {
-                    engine::scan_lan(Arc::clone(&app.sh));
-                } else if let Ok(mut g) = LOGIN.lock() {
+                    // 已登录：点卡片是开/关「退出登录」菜单，不再跳登录页
+                    let mut m = app.acct_menu.lock().unwrap();
+                    *m = !*m;
+                } else {
+                    // 没登录：进「连接设备 → 登录账号」
+                    *app.page.lock().unwrap() = 3;
+                    *app.login_tab.lock().unwrap() = 0;
+                    if let Ok(mut g) = LOGIN.lock() {
+                        g.state = 0;
+                    }
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            H_LOGOUT => {
+                // 退出登录：令牌、昵称、头像地址一起清掉，头像缓存也删，
+                // 下次换账号不会贴错图。设备保持现状，用户要断自己点「断开」
+                {
+                    let mut g = app.sh.cfg.lock().unwrap();
+                    g.account_token.clear();
+                    g.account_open_id.clear();
+                    g.account_name.clear();
+                    g.account_avatar.clear();
+                    g.save();
+                }
+                engine::clear_avatar();
+                engine::log("[account] 已退出登录");
+                engine::clear_account_devices(Arc::clone(&app.sh));
+                *app.acct_menu.lock().unwrap() = false;
+                {
+                    let mut g = app.sh.st.lock().unwrap();
+                    g.msg = "已退出登录".into();
+                }
+                if let Ok(mut g) = LOGIN.lock() {
                     g.state = 0;
+                    g.scan.clear();
+                    g.nick.clear();
+                    g.err.clear();
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -4762,26 +4868,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 H_CLEARH => {
                     // 先问一句，删了回不来
+                    *app.confirm_rows.lock().unwrap() = false;
+                    *app.confirm.lock().unwrap() = true;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_CLEARROW => {
+                    // 最近传输：只清这张列表，磁盘上的文件不动，确认框换成对应的文案
+                    *app.confirm_rows.lock().unwrap() = true;
                     *app.confirm.lock().unwrap() = true;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_CFM_NO => {
                     *app.confirm.lock().unwrap() = false;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
-                }                H_CFM_OK => {
+                }
+                H_CFM_OK => {
                     *app.confirm.lock().unwrap() = false;
-                    engine::clear_hist(&app.sh);
-                    let gone = engine::clear_pic_cache();
-                    *app.hist_scroll.lock().unwrap() = 0.0;
-                    *app.tt.lock().unwrap() = (0, 0.0, 0.0, 0, false);
-                    set_tip(
-                        app,
-                        if gone > 0 {
-                            format!("接力记录已清空，图片缓存也删掉了 {gone} 张")
-                        } else {
-                            "接力记录已清空".into()
-                        },
-                    );
+                    let rows_mode = *app.confirm_rows.lock().unwrap();
+                    if rows_mode {
+                        // 只丢记录。接收目录里的东西一个都不删，也不碰接力历史
+                        let n = app.rows.lock().map(|mut r| {
+                            let n = r.len();
+                            r.clear();
+                            n
+                        })
+                        .unwrap_or(0);
+                        set_tip(app, format!("最近传输已清空 {n} 条记录，文件都还在"));
+                    } else {
+                        engine::clear_hist(&app.sh);
+                        let gone = engine::clear_pic_cache();
+                        *app.hist_scroll.lock().unwrap() = 0.0;
+                        *app.tt.lock().unwrap() = (0, 0.0, 0.0, 0, false);
+                        set_tip(
+                            app,
+                            if gone > 0 {
+                                format!("接力记录已清空，图片缓存也删掉了 {gone} 张")
+                            } else {
+                                "接力记录已清空".into()
+                            },
+                        );
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 _ => {}

@@ -2098,6 +2098,153 @@ fn pic_cache_dir() -> std::path::PathBuf {
     data_dir().join("图片接力缓存")
 }
 
+// ---------------- 账号头像 ----------------
+
+/// 头像缓存放程序目录下，和 config.json 挨着；同时用一个文本记下这张图对应的 URL，
+/// URL 换了（换账号）才重新下载，不然每次启动都去拉一遍
+pub fn avatar_path() -> std::path::PathBuf {
+    data_dir().join("avatar.img")
+}
+
+fn avatar_url_path() -> std::path::PathBuf {
+    data_dir().join("avatar.url")
+}
+
+/// 登录拿到头像地址后调这里：后台把图取回来落盘，界面下一轮重画就能贴上。
+/// 取不到就什么也不做，账号卡继续显示那个「V」。
+pub fn spawn_avatar(sh: Arc<Shared>, url: String) {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    let p = avatar_path();
+    let known = std::fs::read_to_string(avatar_url_path()).unwrap_or_default();
+    if p.exists() && known.trim() == url {
+        return;
+    }
+    std::thread::spawn(move || {
+        match http_get_bytes(&url) {
+            Ok(b) if b.len() > 64 => match std::fs::write(&p, &b) {
+                Ok(_) => {
+                    let _ = std::fs::write(avatar_url_path(), &url);
+                    log(&format!("[avatar] 头像已缓存，{} 字节", b.len()));
+                    sh.dirty.store(true, Ordering::Relaxed);
+                }
+                Err(e) => log(&format!("[avatar] 写缓存失败: {e}")),
+            },
+            Ok(b) => log(&format!("[avatar] 取回来只有 {} 字节，不用", b.len())),
+            Err(e) => log(&format!("[avatar] 下载失败: {e}")),
+        }
+    });
+}
+
+/// 退出登录时把头像一起清掉，下次换账号不会贴错图
+pub fn clear_avatar() {
+    let _ = std::fs::remove_file(avatar_path());
+    let _ = std::fs::remove_file(avatar_url_path());
+}
+
+/// 取一个公开的 https 资源（头像这类），只发 GET、不带任何 cookie。
+/// 走系统 WinHTTP，证书和代理都交给它，程序里不用另搭一套。
+fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Networking::WinHttp::*;
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "只支持 https 地址".to_string())?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    unsafe {
+        let agent: Vec<u16> = "Vdrop/1.0\0".encode_utf16().collect();
+        let sess = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if sess.is_null() {
+            return Err("WinHttpOpen 失败".into());
+        }
+        let _s = WinHttpHandle(sess);
+
+        let hostw: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+        let conn = WinHttpConnect(sess, hostw.as_ptr(), 443, 0);
+        if conn.is_null() {
+            return Err("WinHttpConnect 失败".into());
+        }
+        let _c = WinHttpHandle(conn);
+
+        let verb: Vec<u16> = "GET\0".encode_utf16().collect();
+        let pathw: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let req = WinHttpOpenRequest(
+            conn,
+            verb.as_ptr(),
+            pathw.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            return Err("WinHttpOpenRequest 失败".into());
+        }
+        let _r = WinHttpHandle(req);
+
+        if WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 {
+            return Err(format!(
+                "WinHttpSendRequest 失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if WinHttpReceiveResponse(req, std::ptr::null_mut()) == 0 {
+            return Err(format!(
+                "WinHttpReceiveResponse 失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut status: u32 = 0;
+        let mut sz: u32 = 4;
+        let _ = WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            &mut status as *mut u32 as *mut core::ffi::c_void,
+            &mut sz,
+            std::ptr::null_mut(),
+        );
+        if status != 200 {
+            return Err(format!("HTTP {status}"));
+        }
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(req, &mut avail) == 0 || avail == 0 {
+                break;
+            }
+            let mut buf = vec![0u8; avail as usize];
+            let mut got: u32 = 0;
+            if WinHttpReadData(
+                req,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                avail,
+                &mut got,
+            ) == 0
+            {
+                break;
+            }
+            buf.truncate(got as usize);
+            out.extend_from_slice(&buf);
+            // 头像用不着大图，超过 2MB 就不收了
+            if out.len() > 2 * 1024 * 1024 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// 用户点「复制」：把图片本身放进剪贴板（CF_DIB + CF_BITMAP），
 /// 这样能直接粘到聊天窗口，不是粘一个文件
 pub fn copy_image(path: &str) -> bool {
@@ -3198,6 +3345,18 @@ pub fn scan_lan(sh: Arc<Shared>) {
         *sh.devs.lock().unwrap() = found;
         sh.dirty.store(true, Ordering::Relaxed);
     });
+}
+
+/// 退出登录时调：把「同账号设备」列表清掉。这些设备是靠令牌认出来的，
+/// 令牌没了就不该再摆在列表里让人点
+pub fn clear_account_devices(sh: Arc<Shared>) {
+    let mut d = sh.devs.lock().unwrap();
+    if !d.is_empty() {
+        log(&format!("[account] 退出登录，清掉 {} 台同账号设备", d.len()));
+        d.clear();
+    }
+    drop(d);
+    sh.dirty.store(true, Ordering::Relaxed);
 }
 
 /// 局域网搜索页用：/24 全量扫，10191 应答就列出来，**不按账号过滤**。

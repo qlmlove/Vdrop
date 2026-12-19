@@ -51,7 +51,8 @@ fn main() {
             .lines()
             .find(|l| l.starts_with("## 2026.") || l.starts_with("## 2027."))
         {
-            let top = top.trim_start_matches("# ").trim();
+            // 标题是 `## 2026.12.98 — 2026-12-19` 这种，先剥掉所有 #，再取破折号前面那段
+            let top = top.trim_start_matches('#').trim();
             let top = top.split('—').next().unwrap_or(top).trim();
             if !cur.is_empty() && !top.starts_with(&cur) {
                 println!(
