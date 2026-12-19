@@ -356,6 +356,8 @@ Wireshark 抓了官方客户端启动后自动连上手机那一次（手机零�
 
 ## 14. 连接与登录页重构（2026-12-18，已实施 2026.12.85 ~ 2026.12.88）
 
+> 动剪贴板之前先读 **14.8**：手机 → 电脑只有 10380 一条明文通道，占 8904 会把这条路堵死。
+
 ### 14.1 现状的三个毛病
 
 1. 入口分散：账号登录在「登录页」（`page 3`），设备配对二维码在「文件传输 → 连接手机」卡，「局域网搜索」连按钮都没有，只是启动时后台扫一次。
@@ -438,29 +440,86 @@ Wireshark 抓了官方客户端启动后自动连上手机那一次（手机零�
 - 连接码过期时间与失效后的官方表现（是否直接换成新码、是否给倒计时）。
 - 「其他账号」设备点「连接」触发对方确认，这种「能连但要对方点允许」是否保留在列表里。
 
-### 14.8 手机→电脑剪贴板：8904 relay 通道现状（2026.12.93）
+### 14.8 剪贴板接力：完整链路、最终实现与红线（2026.12.94 定稿）
 
-这一条是「手机复制、电脑收到」的唯一链路，卡在载荷加密上。
+这一节是为了防止再次「改坏 → 又花一天去解一套根本不需要解的加密」。动剪贴板之前先读完。
 
-**已确认的协议事实**（证据：官方 `log/relay_log/relay.log` 明文日志 + `official_clip.pcapng` 抓包对齐到毫秒）
+#### 14.8.1 结论与红线
 
-1. 手机复制后不是走 10380 的 `CLIPBOARD_TEXT`，而是走 **8904**，业务号 `business=2`。
-2. 通道握手顺序：手机连上 8904 先发 `business=100`（1489 字节帧 / 载荷 1459）→ PC 回自己的 `business=100`（官方载荷 49 字节，其中 JSON 39 字节）→ PC 再发 `business=2` 剪贴板广播（官方载荷 316 字节 / JSON 300 字节）→ 手机回 `business=100`（105 字节帧 / 载荷 75，明文 `{"command":2,"anywhereSwitch":false,"clipboardSwitch":true}`）→ 双方各发 `business=101` 心跳。只有走到这一步，官方日志才出现 `[phone] clipboard start listen!`。
-3. 手机回包长度 = 明文长度 + 18；PC 回包长度 = 明文长度 + 10；`business=2` 帧长度 = 明文 + 16。长度基本保持，说明是**流式加密**而不是 CBC 补齐。
-4. 加密实现来自 Crypto++（`vivorelay.exe` 里保留 `CTR_ModePolicy` / `CBC_Encryption` / `GCM_Base` 符号）。PC 与手机各自的 `key`/`iv` 由 `SHADOW_LIKE` 下发（PC 侧 32 / 16 字符，手机侧 32 / 16 字符）。
-5. 手机是否来连 8904，取决于 PC 的 `SHADOW_LIKE.appInfo` 是否给 `anywhere_control` / `super_clipboard` 带 `isSupported:true`；补齐后手机在 vdrop 启动 20 秒内连上（实测端口 42846）。
+- **手机 → 电脑只有一条路：10380 上的 `CLIPBOARD_TEXT` 明文消息。** 从 0.1.29 起一直如此。
+- **不要监听 8904，不要在 8904 上回应任何业务包。** 只要 8904 上有进程应答（`business=100` 或 `business=101` 都算），手机就会把剪贴板切到 relay 上的加密 `business=2`，**同时停掉 10380 的 `CLIPBOARD_TEXT` 推送**。`business=2` 的载荷加密没解开，于是表现为「手机复制，电脑收不到」。
+- `SHADOW_LIKE` 的 `appInfo` 里**不要出现 `anywhere_control` / `super_clipboard` 的端口**（`RELAY_BIND` 保持 0），否则手机会主动来连 8904。
+- 不要再花时间破 8904 的加密。它属于「图片剪贴板 / relay 业务」那条链，本程序只做文字，用不上。
 
-**没解开的部分（结论已修正，见文末）**
+#### 14.8.2 数据链路
 
-载荷加密参数未知。已穷举 `AES-128/256 × CBC/ECB/CTR/CFB × key 取 ascii32/ascii16/md5/sha256 × iv 取 ascii16/md5/sha256 前缀/全零 × 起点 0~24`，共 40 余组合，全部不匹配。
+| 方向 | 通道 | 消息形态 | 落点 |
+| --- | --- | --- | --- |
+| 手机 → 电脑 | 10380（手机连 PC 的 ws） | `CLIPBOARD_TEXT:<文本>`，长文本分片 `{"currentShard":n,"msgId":"…","shardValue":"…","total":m}` | 写系统剪贴板、记一条接力历史（`kind=0, dir=0`） |
+| 电脑 → 手机 | 10380（PC 连手机的 ws） | 同样 `CLIPBOARD_TEXT` 分片 JSON | 手机侧写它自己的剪贴板 |
+| （不用） | 8904 relay | `business=100/101/2`，载荷加密 | 一旦启用就抢走剪贴板，见 14.8.1 |
 
-**真正的原因（2026.12.94 实测）**
+两个特殊行为要保留：
 
-手机→电脑剪贴板本来就不走 8904。从 0.1.29 起一直走 **10380 的 `CLIPBOARD_TEXT` 明文 JSON**，这条一直是通的。
+- **回声去重**：电脑推给手机的文本，手机会原样回推一条，日志打 `[relay] 手机回显同一段内容，忽略`。这是正常的，不是失败。
+- **分片**：`currentShard/total` 拼完整再落剪贴板；单片的 `shardValue` 就是全文。
 
-问题出在 2026.12.80：那一版开始由本程序自己监听 8904、并回应 `business=101` 心跳。**只要 8904 上有东西应答，手机侧就把剪贴板切成 relay 上的加密 `business=2`，同时不再往 10380 推 `CLIPBOARD_TEXT`**；而 `business=2` 的加密解不开，于是表现为「不通」。偶发的「能同步一次」，正是 8904 没接住、手机临时回落到 10380 的那几次。
+#### 14.8.3 8904 relay 帧格式（仅备查，本程序不用）
 
-修复：**不再监听 8904，`SHADOW_LIKE` 里也不报 relay 端口**，让手机老老实实走 10380 明文。实测撤掉后，手机连复制三段（26 / 11 / 54 字）全部落到电脑剪贴板，电脑推给手机也正常（`手机回显同一段内容，忽略` 是自家回声去重）。
+留档，避免下次又去抓一遍包：
+
+- 流：`[8 字节大端总长][30 字节包头][载荷]`，总长 = 帧长 − 8。
+- 包头：`ver(1) | target(6) | self(6) | business(1) | mark(4) | msgId(8) | len(4)`；`business`：`100` 注册/hello、`101` 心跳（空载荷）、`2` 业务数据（剪贴板）、`8` 文件数据。
+- 官方握手顺序：手机 `business=100`（1459）→ PC `business=100`（49，其中 JSON 39）→ PC `business=2`（316，JSON 300）→ 手机 `business=100`（75，明文 `{"command":2,"anywhereSwitch":false,"clipboardSwitch":true}`）→ 双方 `101` 心跳。走到这步官方日志才有 `[phone] clipboard start listen!`。
+- 载荷是加密的：长度 ≈ 明文 + 10（PC→手机）/ +18（手机→PC）/ +16（business=2），Crypto++ 流式实现。已穷举 `AES-128/256 × CBC/ECB/CTR/CFB × key 取 ascii32/ascii16/md5/sha256 × iv 取 ascii16/md5/sha256 前缀/全零 × 起点 0~24` 共 40 余组合，全部不匹配。**结论：不值得再试。**
+
+#### 14.8.4 走过的弯路（同类问题的排错顺序）
+
+1. **12.80**：为「图片剪贴板」引入 8904 监听 + `business=101` 心跳回应。功能没做成，反而把 10380 的剪贴板抢哑了。后来图片那条链整体撤掉，8904 改成由本程序独占（不再委托官方 relay），问题一直留着（具体提交用 `git log -S spawn_relay_probe` 查）。
+2. **12.91**：以为是「手机等 PC 主动要」，在 10380 上试探 `CLIPBOARD_READ_TEXT` / `CLIPBOARD_START_POLLING`，手机 4 条全无回包。这几条只是官方 Electron 内部 IPC 名，网络上无效。
+3. **12.92 / 12.93**：认定「必须解开 8904 的 `business=2` 加密」，花大量时间解密失败；顺手给 `appInfo` 补 `isSupported:true`，反而让手机更积极地来连 8904，把问题坐实。
+4. **正确的第一步应该是**：先查「以前通过没有」——`dist/relay_history.json` 里 `kind=0 & dir=0` 的条数、`Vdrop.log` 里 `<- CLIPBOARD_TEXT` 的出现次数和时间点。这一步一查就能看到 10:47～11:14 有十几条、14:38/14:41 还有两条，结论立刻从「从没通过」变成「某次改动把它掐断了」，方向就不会错。
+
+**排错顺序（以后照这个来）**：先找「曾经通过」的证据 → 用 `git log -S` 定位改动点 → 对照改动前后的日志差异 → 再谈协议。
+
+#### 14.8.5 当前实现要点（对照代码）
+
+- `spawn_relay_probe()`：只写 `RELAY_BIND = 0` 并打日志 `[relay] 不监听 8904：剪贴板走 10380 明文通道`，**不调用** `spawn_ws_probe`。
+- `shadow_like()`：`RELAY_BIND` 为 0 时 `appInfo` 只剩 `vivo_relay`，不带 `anywhere_control` / `super_clipboard` 的端口。
+- `pc_config()`：`clipboard_switch` 必须为 `true`，手机才推。
+- 10380 收包：`CLIPBOARD_TEXT` 两种形态（裸文本 / 分片 JSON）都要兼容；收到后 `set_clipboard` → 记 `last_clip` → `push_hist(kind=0, dir=0)` → 提示「手机复制的内容已放进剪贴板」。
+- 电脑侧监听：本机剪贴板变化 → 分片 `CLIPBOARD_TEXT` 推给手机，并把内容记进 `clip_echo` 用于压掉回声。
+- 12.93 留下的 `business=100` hello、`isSupported` 逻辑保留为死代码，只在主动占 8904 时才可能走到，日常不执行。
+
+#### 14.8.6 每次改动后的回归清单
+
+1. 启动日志出现 `[relay] 不监听 8904：剪贴板走 10380 明文通道`。
+2. `Get-NetTCPConnection -LocalPort 8904` 结果为空（没有 Listen）。出现 Listen 就说明又被占了，必然复发。
+3. 手机连续复制 3 段不同文字，日志出现 3 条 `[relay] 手机剪贴板 N 字`，系统剪贴板是最后一段。
+4. 电脑 `Set-Clipboard` 一段文字，日志出现 `[relay] 电脑剪贴板推给手机`，手机剪贴板同步更新。
+5. `dist/relay_history.json` 里 `kind=0 & dir=0`（手机→电脑剪贴板）条数递增。
+
+五项里有任何一项不满足，先回到 14.8.1 的红线检查，不要再去碰 8904。
+
+#### 14.8.7 取证文件与命令
+
+| 用途 | 位置 |
+| --- | --- |
+| 本程序运行日志（`CLIPBOARD_TEXT`、`手机剪贴板 N 字`、`不监听 8904`） | `vdrop/dist/Vdrop.log` |
+| 接力历史（`kind=0 & dir=0` 是手机→电脑剪贴板） | `vdrop/dist/relay_history.json` |
+| 8904 上收到的原始字节 | `vdrop/dist/relay_capture.bin` |
+| 官方 relay 解析日志（帧长度、business 号、`recv clipboard msg`） | `%APPDATA%\pcsuite\log\relay_log\relay.log` |
+| 官方剪贴板事件（含字数、方向） | `%APPDATA%\pcsuite\log\relay_log\clipboard_YYYY-MM-DD.log` |
+
+```powershell
+# 端口检查：8904 不该有 Listen
+Get-NetTCPConnection -LocalPort 8904 -ErrorAction SilentlyContinue
+# 看手机推来的次数
+Select-String -Path vdrop\dist\Vdrop.log -Pattern '<- CLIPBOARD_TEXT|手机剪贴板 \d+ 字'
+# 看手机→电脑成功的条数
+(Get-Content vdrop\dist\relay_history.json -Raw | ConvertFrom-Json |
+  Where-Object { $_.kind -eq 0 -and $_.dir -eq 0 }).Count
+```
 
 
 ---
