@@ -2210,14 +2210,12 @@ fn pic_cache_dir() -> std::path::PathBuf {
 
 // ---------------- 账号头像 ----------------
 
-/// 头像缓存放程序目录下，和 config.json 挨着；同时用一个文本记下这张图对应的 URL，
-/// URL 换了（换账号）才重新下载，不然每次启动都去拉一遍
+/// 头像缓存就放程序目录下，和 config.json 挨着。
+/// 扩展名给真实的 `.jpg`——以前叫 `.img`，Windows 会把它当光盘映像，图标是个光驱样子。
+/// 要不要重新下载看配置里的 `accountAvatar`：地址变了，调用方先 clear_avatar 再拉，
+/// 这里只认「本地有没有图」，不再单独存一份 URL 记录。
 pub fn avatar_path() -> std::path::PathBuf {
-    data_dir().join("avatar.img")
-}
-
-fn avatar_url_path() -> std::path::PathBuf {
-    data_dir().join("avatar.url")
+    data_dir().join("avatar.jpg")
 }
 
 /// 登录拿到头像地址后调这里：后台把图取回来落盘，界面下一轮重画就能贴上。
@@ -2227,31 +2225,40 @@ pub fn spawn_avatar(sh: Arc<Shared>, url: String) {
     if url.is_empty() {
         return;
     }
+    // 老版本留下的一对 .img / .url 顺手清掉，不再维护
+    let _ = std::fs::remove_file(data_dir().join("avatar.img"));
+    let _ = std::fs::remove_file(data_dir().join("avatar.url"));
     let p = avatar_path();
-    let known = std::fs::read_to_string(avatar_url_path()).unwrap_or_default();
-    if p.exists() && known.trim() == url {
+    if p.exists() {
         return;
     }
     std::thread::spawn(move || {
         match http_get_bytes(&url) {
-            Ok(b) if b.len() > 64 => match std::fs::write(&p, &b) {
-                Ok(_) => {
-                    let _ = std::fs::write(avatar_url_path(), &url);
-                    log(&format!("[avatar] 头像已缓存，{} 字节", b.len()));
-                    sh.dirty.store(true, Ordering::Relaxed);
+            Ok(b) if b.len() > 64 => {
+                // 不是 JPEG 就不写，免得盘上躺一个扩展名骗人的文件
+                if b.starts_with(&[0xFF, 0xD8]) {
+                    match std::fs::write(&p, &b) {
+                        Ok(_) => {
+                            log(&format!("[avatar] 头像已缓存，{} 字节", b.len()));
+                            sh.dirty.store(true, Ordering::Relaxed);
+                        }
+                        Err(e) => log(&format!("[avatar] 写缓存失败: {e}")),
+                    }
+                } else {
+                    log(&format!("[avatar] 取回来的 {} 字节不是 JPEG，不存", b.len()));
                 }
-                Err(e) => log(&format!("[avatar] 写缓存失败: {e}")),
-            },
+            }
             Ok(b) => log(&format!("[avatar] 取回来只有 {} 字节，不用", b.len())),
             Err(e) => log(&format!("[avatar] 下载失败: {e}")),
         }
     });
 }
 
-/// 退出登录时把头像一起清掉，下次换账号不会贴错图
+/// 退出登录、或换了个头像地址时把缓存清掉，下次换账号不会贴错图
 pub fn clear_avatar() {
     let _ = std::fs::remove_file(avatar_path());
-    let _ = std::fs::remove_file(avatar_url_path());
+    let _ = std::fs::remove_file(data_dir().join("avatar.img"));
+    let _ = std::fs::remove_file(data_dir().join("avatar.url"));
 }
 
 /// 取一个公开的 https 资源（头像这类），只发 GET、不带任何 cookie。

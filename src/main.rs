@@ -647,12 +647,20 @@ fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {
                     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 }
                 Ok(passport::Step::Done(l)) => {
+                    let mut avatar_changed = false;
                     if let Ok(mut cfg) = sh.cfg.lock() {
                         cfg.account_token = l.token.clone();
                         cfg.account_open_id = l.openid.clone();
                         cfg.account_name = l.nick.clone();
-                        cfg.account_avatar = l.avatar.clone();
+                        // 只拿地址跟配置里的比，不为这事单独存文件
+                        if cfg.account_avatar != l.avatar {
+                            avatar_changed = true;
+                            cfg.account_avatar = l.avatar.clone();
+                        }
                         cfg.save();
+                    }
+                    if avatar_changed {
+                        engine::clear_avatar();
                     }
                     if let Ok(mut g) = LOGIN.lock() {
                         g.state = 4;
