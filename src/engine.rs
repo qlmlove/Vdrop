@@ -5,12 +5,14 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+
+use cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 
 pub const GATEWAY: &str = "psuite.vivo.com.cn";
 const USER_ID: &str = "71f6033b2caa9784";
@@ -136,6 +138,44 @@ pub struct Shared {
 /// 自动重连连续失败次数，只用于日志降噪（不必每 3 秒写一行）
 static AUTO_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// 全局实例：8904 的收包线程手里只有监听 socket，没有 Shared，
+/// 手机从那条通道推来的剪贴板要落历史、进剪贴板，就得从这里拿
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+/// 8904 上给手机的 hello 只发一次，避免手机回 business=100 时又触发一轮
+static HELLO_SENT: AtomicBool = AtomicBool::new(false);
+
+/// 手机从 8904 推来的剪贴板：解密后写进电脑剪贴板，并记一条接力历史
+fn relay_take_clip(text: String) {
+    let Some(sh) = SHARED.get() else {
+        log("[relay] 收到剪贴板但实例还没就绪，丢弃");
+        return;
+    };
+    if !sh.on_clip.load(Ordering::Relaxed) {
+        log("[relay] 剪贴板接力开关是关的，收到也丢掉");
+        return;
+    }
+    let echoed = sh
+        .clip_echo
+        .lock()
+        .map(|e| clip_same(&e, &text))
+        .unwrap_or(false);
+    if echoed {
+        log("[relay] 手机回显同一段内容，忽略");
+        return;
+    }
+    log(&format!("[relay] 手机剪贴板 {} 字", text.chars().count()));
+    set_clipboard(&text);
+    if let Ok(mut echo) = sh.clip_echo.lock() {
+        *echo = text.clone();
+    }
+    let brief: String = text.chars().take(80).collect();
+    *sh.last_clip.lock().unwrap() = brief.clone();
+    push_hist(sh, 0, 0, brief, text, String::new());
+    sh.relay_clip.store(true, Ordering::Relaxed);
+    *sh.notice.lock().unwrap() = Some(("手机复制的内容已放进剪贴板".into(), 1));
+}
+
 /// 断线后要不要自己重连：必须「已登录账号」且「自动连接同账号设备」开着
 fn auto_allowed(sh: &Arc<Shared>) -> bool {
     let c = sh.cfg.lock().unwrap();
@@ -171,7 +211,7 @@ impl Shared {
         } else {
             Vec::new()
         };
-        Arc::new(Self {
+        let me = Arc::new(Self {
             devs: Mutex::new(seed_devs),
             all_devs: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
@@ -208,7 +248,9 @@ impl Shared {
             on_pic: AtomicBool::new(true),
             last_code: Mutex::new((String::new(), String::new())),
             clip_echo: Mutex::new(String::new()),
-        })
+        });
+        let _ = SHARED.set(me.clone());
+        me
     }
 
     /// 上次的设备还在配置里，就把它的地址拿出来先试一次（token 由预握手现取）
@@ -1026,6 +1068,88 @@ fn relay_heartbeat(src: &str, dst: &str) -> Vec<u8> {
     p
 }
 
+/// 8904 的通用包：8 字节大端总长 + 30 字节包头 + 载荷
+/// 包头：ver(1) src(6) dst(6) business(1) mark(4) msgId(8) len(4)
+fn relay_pkt(src: &str, dst: &str, business: u8, mark: &[u8; 4], msg: &[u8; 8], payload: &[u8]) -> Vec<u8> {
+    let total = 30 + payload.len();
+    let mut p = vec![0u8; 8 + total];
+    p[0..8].copy_from_slice(&(total as u64).to_be_bytes());
+    p[8] = 1;
+    for (i, b) in src.as_bytes().iter().take(6).enumerate() {
+        p[9 + i] = *b;
+    }
+    for (i, b) in dst.as_bytes().iter().take(6).enumerate() {
+        p[15 + i] = *b;
+    }
+    p[21] = business;
+    p[22..26].copy_from_slice(mark);
+    p[26..34].copy_from_slice(msg);
+    p[34..38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    p[38..].copy_from_slice(payload);
+    p
+}
+
+/// business=2 的载荷是按 SHADOW_LIKE 下发的 key/iv 加密的。
+/// key 是 32 字符，先按 AES-256 解；不行再取前 16 字节按 AES-128 解。
+/// 载荷前面偶尔带几字节小头，0/4/8/16 四个起点都试一遍，取第一段像文本的。
+fn relay_clip_text(payload: &[u8]) -> Option<String> {
+    let (k, iv) = SESS_KEY.lock().unwrap().clone()?;
+    let ivb = iv.as_bytes();
+    if ivb.len() != 16 {
+        log("[relay] 会话 iv 长度不对，跳过解密");
+        return None;
+    }
+    let kb = k.as_bytes().to_vec();
+    let sanity = |s: &str| {
+        let total = s.chars().count();
+        if total == 0 {
+            return false;
+        }
+        let good = s
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ' || !c.is_ascii())
+            .count();
+        good * 100 / total >= 85
+    };
+    for off in [0usize, 4, 8, 16] {
+        if payload.len() <= off {
+            continue;
+        }
+        let body = &payload[off..];
+        if body.len() % 16 != 0 {
+            continue;
+        }
+        for alg in 0..2 {
+            let pt = if alg == 0 {
+                if kb.len() != 32 {
+                    continue;
+                }
+                cbc::Decryptor::<aes::Aes256>::new_from_slices(&kb, ivb)
+                    .ok()
+                    .and_then(|d| d.decrypt_padded_vec_mut::<Pkcs7>(body).ok())
+            } else {
+                cbc::Decryptor::<aes::Aes128>::new_from_slices(&kb[..16], ivb)
+                    .ok()
+                    .and_then(|d| d.decrypt_padded_vec_mut::<Pkcs7>(body).ok())
+            };
+            if let Some(pt) = pt {
+                let s = String::from_utf8_lossy(&pt).to_string();
+                let name = if alg == 0 { "AES-256" } else { "AES-128" };
+                log(&format!(
+                    "[relay] business=2 {name} off={off} 解出 {} 字节: {}",
+                    s.len(),
+                    s.chars().take(60).collect::<String>()
+                ));
+                if sanity(&s) {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    log("[relay] business=2 解密失败（key/iv 或载荷结构对不上）");
+    None
+}
+
 fn spawn_relay_probe() {
     // 8904 是手机连过来的主通道，自己听。图片那条链（官方 relay + vdfsServer
     // + 9199 中枢）已经整体去掉，这里不再拉起任何官方组件。
@@ -1205,6 +1329,39 @@ fn spawn_ws_probe(slot: &'static AtomicU16, port: u16, tag: &'static str, fwd: O
                                         "[{tag}] 包 ver={ver} {src}->{dst} business={business} len={nlen} 实收{}",
                                         pkt.len() - 30
                                     ));
+                                    // 通道握手：手机连上后先发 business=100（它的设备信息），
+                                    // PC 侧要回自己的 hello（39 字节 JSON），手机收到才把剪贴板监听打开
+                                    if business == 100 && !HELLO_SENT.load(Ordering::Relaxed) {
+                                        let psrc =
+                                            PC_DEVID.lock().unwrap().clone().unwrap_or_default();
+                                        let pdst =
+                                            PHONE_DEVID.lock().unwrap().clone().unwrap_or_default();
+                                        let mark = [0u8; 4];
+                                        let mut msg = [0u8; 8];
+                                        msg.copy_from_slice(&pkt[18..26]);
+                                        let hello = br#"{"command":1,"anywhereSwitch":false,"clipboardSwitch":true}"#;
+                                        for i in 0..2 {
+                                            let f =
+                                                relay_pkt(&psrc, &pdst, 100, &mark, &msg, hello);
+                                            match s.write_all(&f) {
+                                                Ok(_) => log(&format!(
+                                                    "[relay] 已发 business=100 hello 第{}条 {}B",
+                                                    i + 1,
+                                                    hello.len()
+                                                )),
+                                                Err(e) => {
+                                                    log(&format!("[relay] 发 hello 失败: {e}"))
+                                                }
+                                            }
+                                        }
+                                        HELLO_SENT.store(true, Ordering::Relaxed);
+                                    }
+                                    // 剪贴板：手机把文本推到 business=2，载荷按会话密钥加密
+                                    if business == 2 && pkt.len() > 30 {
+                                        if let Some(t) = relay_clip_text(&pkt[30..]) {
+                                            relay_take_clip(t);
+                                        }
+                                    }
                                     if let Ok(exe) = std::env::current_exe() {
                                         if let Some(dir) = exe.parent() {
                                             if let Ok(mut fh) = std::fs::OpenOptions::new()
@@ -2426,11 +2583,13 @@ fn shadow_like(sh: &Arc<Shared>, remote: &str) -> String {
     if rp > 0 {
         apps.push(serde_json::json!({
             "appName": "anywhere_control",
+            "isSupported": true,
             "port": rp,
             "version": 100
         }));
         apps.push(serde_json::json!({
             "appName": "super_clipboard",
+            "isSupported": true,
             "switchEnable": true,
             "port": rp,
             "version": 100
@@ -3184,6 +3343,9 @@ pub fn spawn(sh: Arc<Shared>) {
                         q.push(shadow_like(&sh, &ip));
                         q.push(shadow_ready());
                         // relay 真的连上（手机挂在 8904）才报 1；否则报 0，手机就不往这条通道推图片
+                        // 先报 0 再报真实状态：手机收到「relay 掉线」才会重建 8904，
+                        // 不然它会一直认为上次那条连接还活着，再也不来连
+                        q.push("RELAY_CONNECT_STATUS:0".to_string());
                         let live = RELAY_LIVE.load(Ordering::Relaxed);
                         RELAY_TOLD.store(live, Ordering::Relaxed);
                         q.push(if live {

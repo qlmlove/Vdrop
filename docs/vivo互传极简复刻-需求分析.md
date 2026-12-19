@@ -438,6 +438,25 @@ Wireshark 抓了官方客户端启动后自动连上手机那一次（手机零�
 - 连接码过期时间与失效后的官方表现（是否直接换成新码、是否给倒计时）。
 - 「其他账号」设备点「连接」触发对方确认，这种「能连但要对方点允许」是否保留在列表里。
 
+### 14.8 手机→电脑剪贴板：8904 relay 通道现状（2026.12.93）
+
+这一条是「手机复制、电脑收到」的唯一链路，卡在载荷加密上。
+
+**已确认的协议事实**（证据：官方 `log/relay_log/relay.log` 明文日志 + `official_clip.pcapng` 抓包对齐到毫秒）
+
+1. 手机复制后不是走 10380 的 `CLIPBOARD_TEXT`，而是走 **8904**，业务号 `business=2`。
+2. 通道握手顺序：手机连上 8904 先发 `business=100`（1489 字节帧 / 载荷 1459）→ PC 回自己的 `business=100`（官方载荷 49 字节，其中 JSON 39 字节）→ PC 再发 `business=2` 剪贴板广播（官方载荷 316 字节 / JSON 300 字节）→ 手机回 `business=100`（105 字节帧 / 载荷 75，明文 `{"command":2,"anywhereSwitch":false,"clipboardSwitch":true}`）→ 双方各发 `business=101` 心跳。只有走到这一步，官方日志才出现 `[phone] clipboard start listen!`。
+3. 手机回包长度 = 明文长度 + 18；PC 回包长度 = 明文长度 + 10；`business=2` 帧长度 = 明文 + 16。长度基本保持，说明是**流式加密**而不是 CBC 补齐。
+4. 加密实现来自 Crypto++（`vivorelay.exe` 里保留 `CTR_ModePolicy` / `CBC_Encryption` / `GCM_Base` 符号）。PC 与手机各自的 `key`/`iv` 由 `SHADOW_LIKE` 下发（PC 侧 32 / 16 字符，手机侧 32 / 16 字符）。
+5. 手机是否来连 8904，取决于 PC 的 `SHADOW_LIKE.appInfo` 是否给 `anywhere_control` / `super_clipboard` 带 `isSupported:true`；补齐后手机在 vdrop 启动 20 秒内连上（实测端口 42846）。
+
+**没解开的部分**
+
+载荷加密参数未知。已穷举 `AES-128/256 × CBC/ECB/CTR/CFB × key 取 ascii32/ascii16/md5/sha256 × iv 取 ascii16/md5/sha256 前缀/全零 × 起点 0~24`，共 40 余组合，全部不匹配。所以现在 vdrop 发出的 `business=100` hello（59 字节明文 JSON）手机不解包、不进入监听，`business=2` 的剪贴板帧也从来不会推过来。
+
+结论：**手机→电脑剪贴板仍未打通**，缺的是这一步加密算法；要拿到它，得反编译手机端 apk 或对 `vivorelay.exe` 下断点跟一次 encrypt 调用。
+
+
 ---
 
 ## 附：依据

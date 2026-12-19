@@ -1,8 +1,8 @@
 1 ICON "vdrop.ico"
 
 1 VERSIONINFO
-FILEVERSION 2026,12,90,0
-PRODUCTVERSION 2026,12,90,0
+FILEVERSION 2026,12,93,0
+PRODUCTVERSION 2026,12,93,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,12 +15,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Vdrop"
             VALUE "FileDescription", "Vdrop 文件互传"
-            VALUE "FileVersion", "2026.12.90"
+            VALUE "FileVersion", "2026.12.93"
             VALUE "InternalName", "vdrop"
             VALUE "LegalCopyright", "Copyright (C) 2026"
             VALUE "OriginalFilename", "vdrop.exe"
             VALUE "ProductName", "Vdrop"
-            VALUE "ProductVersion", "2026.12.90"
+            VALUE "ProductVersion", "2026.12.93"
         END
     END
     BLOCK "VarFileInfo"
