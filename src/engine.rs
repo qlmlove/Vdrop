@@ -84,8 +84,6 @@ pub struct Shared {
     pub devs: Mutex<Vec<Dev>>,
     /// 局域网搜索页的全量结果（含别人的设备），own 标同账号
     pub all_devs: Mutex<Vec<LanDev>>,
-    /// 设备名缓存：mobileDeviceId → 手机自报的名字（dev_names.json）
-    pub dev_names: Mutex<std::collections::HashMap<String, String>>,
     /// 引擎那边改了要显示的东西，界面下一圈重画
     pub dirty: AtomicBool,
     pub st: Mutex<State>,
@@ -176,7 +174,6 @@ impl Shared {
         Arc::new(Self {
             devs: Mutex::new(seed_devs),
             all_devs: Mutex::new(Vec::new()),
-            dev_names: Mutex::new(load_names()),
             dirty: AtomicBool::new(false),
             st: Mutex::new(State {
                 phase: 0,
@@ -1531,19 +1528,6 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 if let Some(mid) = mid {
                                     *PHONE_DEVID.lock().unwrap() = Some(mid);
                                 }
-                                // 手机名就在同一块 mobileDeviceInfo 里，配着 id 一起记下来
-                                let pair = v
-                                    .get("data")
-                                    .and_then(|d| d.get("mobileDeviceInfo"))
-                                    .and_then(|m| {
-                                        let id = m.get("mobileDeviceId").and_then(|x| x.as_str())?;
-                                        let nm =
-                                            m.get("mobileDeviceName").and_then(|x| x.as_str())?;
-                                        Some((id.to_string(), nm.to_string()))
-                                    });
-                                if let Some((id, nm)) = pair {
-                                    remember_name(sh, &id, &nm);
-                                }
                             }
                         }
                         if text.contains("UPDATE_DEVICE_INFO") {
@@ -2126,60 +2110,6 @@ pub fn open_file(path: &str) -> bool {
 
 fn hist_path() -> std::path::PathBuf {
     data_dir().join("relay_history.json")
-}
-
-/// 设备名缓存 mobileDeviceId → 手机自报的名字。
-/// 手机名只在连上之后由它自己在 SHADOW_LIKE:startup 里报，探路回包没有这个字段；
-/// 存下来之后，局域网搜索列出来的设备也能显示真名，而不是「未知名设备」
-fn names_path() -> std::path::PathBuf {
-    data_dir().join("dev_names.json")
-}
-
-fn load_names() -> std::collections::HashMap<String, String> {
-    let mut m = std::collections::HashMap::new();
-    let Ok(s) = std::fs::read_to_string(names_path()) else {
-        return m;
-    };
-    let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(&s) else {
-        return m;
-    };
-    for (k, v) in o {
-        if let Some(name) = v.as_str() {
-            if !k.trim().is_empty() && !name.trim().is_empty() {
-                m.insert(k, name.to_string());
-            }
-        }
-    }
-    m
-}
-
-fn save_names(m: &std::collections::HashMap<String, String>) {
-    let mut o = serde_json::Map::new();
-    for (k, v) in m {
-        o.insert(k.clone(), serde_json::Value::String(v.clone()));
-    }
-    let p = names_path();
-    let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, serde_json::Value::Object(o).to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, &p);
-    }
-}
-
-/// 手机报名字时调一次：有变化才落盘
-fn remember_name(sh: &Arc<Shared>, id: &str, name: &str) {
-    if id.trim().is_empty() || name.trim().is_empty() {
-        return;
-    }
-    let mut g = match sh.dev_names.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    if g.get(id).map(|x| x == name).unwrap_or(false) {
-        return;
-    }
-    g.insert(id.to_string(), name.to_string());
-    save_names(&g);
-    log(&format!("[name] 记住设备名 {id} = {name}"));
 }
 
 fn save_hist(h: &[Hist]) {
@@ -2837,7 +2767,7 @@ fn hs_read(tcp: &mut TcpStream) -> Result<(serde_json::Value, String), String> {
 /// 尾号 + extra_info 里的 auth_status:true。
 /// 对一台设备发一帧静默探路，读回它的身份：`(是不是本账号, 手机脱敏号)`。
 /// 帧不带任何可见提示，对方手机不会弹确认（实测 .17/.21 两台都没弹）。
-fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String, String)> {
+fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String)> {
     let (name, mac, oid) = {
         let c = sh.cfg.lock().unwrap();
         (c.name.clone(), c.mac.clone(), c.account_open_id.clone())
@@ -2891,15 +2821,14 @@ fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String, String)> {
         text.chars().take(400).collect::<String>()
     ));
     // 别人的手机也带脱敏号回来，留着给界面显示「这是谁的手机」；
-    // 能不能连另说：只有 auth 且身份对得上才算本账号。
-    // target_id 就是手机的 mobileDeviceId，配合 dev_names.json 才能把名字补齐
-    Some((auth && (mine || same_oid), racc.to_string(), tid.to_string()))
+    // 能不能连另说：只有 auth 且身份对得上才算本账号
+    Some((auth && (mine || same_oid), racc.to_string()))
 }
 
 /// 只看「是不是本账号那台」，认到就回它的地址
 fn probe_own(sh: &Arc<Shared>, ip: &str) -> Option<String> {
     match probe_ident(sh, ip) {
-        Some((true, _, _)) => Some(ip.to_string()),
+        Some((true, _)) => Some(ip.to_string()),
         _ => None,
     }
 }
@@ -3033,28 +2962,15 @@ pub fn scan_lan(sh: Arc<Shared>) {
                 // 已登录账号：只收凭证能对上的设备。实测 192.168.1.60 是别人的手机
                 // （account=139****3275、回 bytes:[2]），摆进列表只会导致误点
                 let mut acct = String::new();
-                let mut tid = String::new();
                 if can_verify {
                     match probe_ident(&sh, &ip) {
-                        Some((true, a, t)) => {
-                            acct = a;
-                            tid = t;
-                        }
+                        Some((true, a)) => acct = a,
                         _ => continue,
                     }
                 }
-                let cached = if tid.is_empty() {
-                    String::new()
-                } else {
-                    sh.dev_names
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(&tid).cloned())
-                        .unwrap_or_default()
-                };
                 found.push(Dev {
                     ip,
-                    name: cached,
+                    name: String::new(),
                     acct,
                 });
             }
@@ -3064,10 +2980,6 @@ pub fn scan_lan(sh: Arc<Shared>) {
             (c.last_ip.clone(), c.last_name.clone())
         };
         for d in found.iter_mut() {
-            if !d.name.is_empty() {
-                // 缓存里已有手机自报的名字，直接用
-                continue;
-            }
             d.name = if d.ip == last_ip && !last_name.is_empty() {
                 last_name.clone()
             } else {
@@ -3119,31 +3031,20 @@ pub fn scan_all(sh: Arc<Shared>) {
                 if ip == me {
                     continue;
                 }
-                // 一次探路同时拿「是不是本账号」「脱敏号」「手机设备号（target_id）」
-                let (own, acct, tid) = if can_verify {
+                // 一次探路同时拿「是不是本账号」和「脱敏号」，别对同一台发两遍
+                let (own, acct) = if can_verify {
                     match probe_ident(&sh, &ip) {
-                        Some((o, a, t)) => (o, a, t),
-                        None => (false, String::new(), String::new()),
+                        Some((o, a)) => (o, a),
+                        None => (false, String::new()),
                     }
                 } else {
-                    (false, String::new(), String::new())
-                };
-                // 名字：手机只在连上之后才自报（SHADOW_LIKE:startup 的 mobileDeviceName），
-                // 10191 探路回包里没有这个字段。所以按 target_id 去 dev_names.json 查，
-                // 查到了就显示真名，查不到如实写「未知名设备」
-                let cached = if tid.is_empty() {
-                    String::new()
-                } else {
-                    sh.dev_names
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(&tid).cloned())
-                        .unwrap_or_default()
+                    (false, String::new())
                 };
                 out.push(LanDev {
-                    name: if !cached.is_empty() {
-                        cached
-                    } else if own && !last_name.is_empty() {
+                    // 昵称只有本账号那台拿得到（手机自己报的 deviceName）。
+                    // 别人的手机在 10191 回包里不带昵称字段，只有 account/open_Id/target_id，
+                    // 硬编一个「vivo 设备」就是编，这里如实写「未知名设备」
+                    name: if own && !last_name.is_empty() {
                         last_name.clone()
                     } else {
                         "未知名设备".to_string()
