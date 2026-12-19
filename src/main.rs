@@ -314,7 +314,7 @@ impl Hits {
 struct Row {
     name: String,
     size: u64,
-    /// 0 发送中 / 1 成功 / 2 失败
+    /// 0 发送中 / 1 成功 / 2 失败 / 3 已接收
     status: u8,
     time: String,
 }
@@ -1425,7 +1425,9 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             let shown = app.rows.lock().unwrap().len().clamp(0, 5);
             let avail_h = (foot_y - 16.0) - list_top;
             let row_h = 42.0 * fsc;
-            let list_h = (shown.max(3) as f32 * row_h).min(avail_h);
+            // 空的时候留三行高给那句提示；有内容就按实际行数长，别撑出一大片白
+            let want = if shown == 0 { 3 } else { shown };
+            let list_h = (want as f32 * row_h).min(avail_h);
             let list = Rect::new(cx, list_top, cw, list_h);
             c.round(list.x, list.y, list.w, list.h, 10.0, C_WHITE);
             c.round_line(list.x + 0.5, list.y + 0.5, list.w - 1.0, list.h - 1.0, 10.0, C_LINE, 1.0);
@@ -1442,6 +1444,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     let (st, col) = match r.status {
                         1 => ("已发送", C_OK),
                         2 => ("失败", C_ERR),
+                        3 => ("已接收", C_OK),
                         _ => ("发送中", C_WARN),
                     };
                     c.text(
@@ -4093,6 +4096,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // 引擎要求重画（比如刚扫完局域网）
                 if app.sh.dirty.swap(false, Ordering::Relaxed) {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                // 手机发过来的文件补进「最近传输」那一栏，状态是「已接收」。
+                // 只在文件传输页有这一栏，但 rows 是先存着，切过去也能看到
+                {
+                    let got: Vec<(String, u64)> = app
+                        .sh
+                        .recv_rows
+                        .lock()
+                        .map(|mut v| std::mem::take(&mut *v))
+                        .unwrap_or_default();
+                    if !got.is_empty() {
+                        let mut rows = app.rows.lock().unwrap();
+                        for (name, size) in got {
+                            rows.insert(
+                                0,
+                                Row { name, size, status: 3, time: now_hhmm() },
+                            );
+                        }
+                        rows.truncate(20);
+                        drop(rows);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 // 2) 连接状态不写状态栏：左侧设备卡的副标题（正在连接…/扫码后连接/IP）和
                 //    那个小圆点一直在显示它，状态栏只负责「一次性的一件事」

@@ -99,6 +99,8 @@ pub struct Shared {
     pub cfg: Mutex<Config>,
     /// 界面每轮取一次，取走即清空
     pub notice: Mutex<Option<(String, u8)>>,
+    /// 手机发过来的文件，界面每轮取走，补进「最近传输」那几行（名字 + 字节数）
+    pub recv_rows: Mutex<Vec<(String, u64)>>,
     /// 要发到手机 WS 上的文本，由保活线程每圈取走发送
     pub outbox: Mutex<Vec<String>>,
     pub want_pair: AtomicBool,
@@ -228,6 +230,7 @@ impl Shared {
             sid: Mutex::new(String::new()),
             cfg: Mutex::new(cfg),
             notice: Mutex::new(None),
+            recv_rows: Mutex::new(Vec::new()),
             outbox: Mutex::new(Vec::new()),
             want_pair: AtomicBool::new(false),
             want_drop: AtomicBool::new(false),
@@ -3985,11 +3988,22 @@ fn pull_inner(sh: &Arc<Shared>, items: &[Incoming], id: &str) -> Result<String, 
         }
         std::fs::write(&target, data).map_err(|e| format!("写 {} 失败: {e}", target.display()))?;
         // 手机「分享」一段文字过来时就是一个 txt，别当文件处理
-        if let Some(t) = relay_text(&fname, data) {
-            // 只认手机那边「文本分享」产生的这个文件名，免得用户真传的 txt 文档被塞进剪贴板
-            if fname.contains("文本分享") {
-                handle_share_text(sh, &t);
+        // 只认手机那边「文本分享」产生的这个文件名，免得用户真传的 txt 文档被塞进剪贴板
+        let text_share = relay_text(&fname, data)
+            .filter(|_| fname.contains("文本分享"))
+            .map(|t| handle_share_text(sh, &t))
+            .unwrap_or(false);
+        // 落的文件本身也要进「文件传输」页的「最近传输」，否则只有接收目录里多了个文件、
+        // 那一栏还是「还没有传过文件」。界面每轮取走，自己补进列表（状态显示「已接收」）
+        if !text_share {
+            if let Ok(mut rows) = sh.recv_rows.lock() {
+                rows.push((fname.clone(), data.len() as u64));
+                if rows.len() > 50 {
+                    let cut = rows.len() - 50;
+                    rows.drain(0..cut);
+                }
             }
+            sh.dirty.store(true, Ordering::Relaxed);
         }
         saved += 1;
     }
