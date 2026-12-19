@@ -450,11 +450,17 @@ Wireshark 抓了官方客户端启动后自动连上手机那一次（手机零�
 4. 加密实现来自 Crypto++（`vivorelay.exe` 里保留 `CTR_ModePolicy` / `CBC_Encryption` / `GCM_Base` 符号）。PC 与手机各自的 `key`/`iv` 由 `SHADOW_LIKE` 下发（PC 侧 32 / 16 字符，手机侧 32 / 16 字符）。
 5. 手机是否来连 8904，取决于 PC 的 `SHADOW_LIKE.appInfo` 是否给 `anywhere_control` / `super_clipboard` 带 `isSupported:true`；补齐后手机在 vdrop 启动 20 秒内连上（实测端口 42846）。
 
-**没解开的部分**
+**没解开的部分（结论已修正，见文末）**
 
-载荷加密参数未知。已穷举 `AES-128/256 × CBC/ECB/CTR/CFB × key 取 ascii32/ascii16/md5/sha256 × iv 取 ascii16/md5/sha256 前缀/全零 × 起点 0~24`，共 40 余组合，全部不匹配。所以现在 vdrop 发出的 `business=100` hello（59 字节明文 JSON）手机不解包、不进入监听，`business=2` 的剪贴板帧也从来不会推过来。
+载荷加密参数未知。已穷举 `AES-128/256 × CBC/ECB/CTR/CFB × key 取 ascii32/ascii16/md5/sha256 × iv 取 ascii16/md5/sha256 前缀/全零 × 起点 0~24`，共 40 余组合，全部不匹配。
 
-结论：**手机→电脑剪贴板仍未打通**，缺的是这一步加密算法；要拿到它，得反编译手机端 apk 或对 `vivorelay.exe` 下断点跟一次 encrypt 调用。
+**真正的原因（2026.12.94 实测）**
+
+手机→电脑剪贴板本来就不走 8904。从 0.1.29 起一直走 **10380 的 `CLIPBOARD_TEXT` 明文 JSON**，这条一直是通的。
+
+问题出在 2026.12.80：那一版开始由本程序自己监听 8904、并回应 `business=101` 心跳。**只要 8904 上有东西应答，手机侧就把剪贴板切成 relay 上的加密 `business=2`，同时不再往 10380 推 `CLIPBOARD_TEXT`**；而 `business=2` 的加密解不开，于是表现为「不通」。偶发的「能同步一次」，正是 8904 没接住、手机临时回落到 10380 的那几次。
+
+修复：**不再监听 8904，`SHADOW_LIKE` 里也不报 relay 端口**，让手机老老实实走 10380 明文。实测撤掉后，手机连复制三段（26 / 11 / 54 字）全部落到电脑剪贴板，电脑推给手机也正常（`手机回显同一段内容，忽略` 是自家回声去重）。
 
 
 ---

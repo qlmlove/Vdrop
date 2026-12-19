@@ -1151,9 +1151,12 @@ fn relay_clip_text(payload: &[u8]) -> Option<String> {
 }
 
 fn spawn_relay_probe() {
-    // 8904 是手机连过来的主通道，自己听。图片那条链（官方 relay + vdfsServer
-    // + 9199 中枢）已经整体去掉，这里不再拉起任何官方组件。
-    spawn_ws_probe(&RELAY_BIND, 8904, "relay", None);
+    // 8904 一挂上，手机侧就把剪贴板切成 relay 上的加密 business=2；
+    // 那条链子的加密解不开。0.1.29 以来手机→电脑一直走 10380 的明文
+    // CLIPBOARD_TEXT，所以这里故意不监听、也不向手机报 relay 端口，
+    // 让手机继续用明文那条路。
+    RELAY_BIND.store(0, Ordering::Relaxed);
+    log("[relay] 不监听 8904：剪贴板走 10380 明文通道");
 }
 
 
