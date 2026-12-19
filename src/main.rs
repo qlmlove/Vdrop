@@ -580,14 +580,7 @@ static LOGIN: Mutex<LoginUi> = Mutex::new(LoginUi {
 });
 
 fn logline(s: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("Vdrop.log")
-    {
-        let _ = writeln!(f, "{s}");
-    }
+    engine::log(s);
 }
 
 fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {

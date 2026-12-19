@@ -577,6 +577,22 @@ fn uuid() -> String {
 
 static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// 日志抬头：YYYY-MM-DD HH:MM:SS.mmm（本地时间）
+fn log_stamp() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    unsafe {
+        let mut t: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+        )
+    }
+}
+
+const LOG_MAX: u64 = 2_000_000; // 单文件上限 2MB，超了就轮转成 .1
+
 pub fn log(msg: &str) {
     let p = LOG_PATH.get_or_init(|| {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -584,10 +600,54 @@ pub fn log(msg: &str) {
             .map(|d| d.join("Vdrop.log"))
             .unwrap_or_else(|| std::path::PathBuf::from("Vdrop.log"))
     });
+    if let Ok(md) = std::fs::metadata(p) {
+        if md.len() > LOG_MAX {
+            let mut bak = p.clone().into_os_string();
+            bak.push(".1");
+            let _ = std::fs::rename(p, std::path::PathBuf::from(bak));
+        }
+    }
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "{}", msg);
+        let _ = writeln!(f, "[{}] {}", log_stamp(), msg);
     }
+}
+
+// 同样的文本帧连续来（例如每秒一条 {"state":"normal"}）只记首条，
+// 内容变了再补一行"重复 N 次"，避免心跳把日志刷满
+static WS_LAST: std::sync::Mutex<Option<(String, u32)>> = std::sync::Mutex::new(None);
+
+fn log_ws_text(brief: &str) {
+    // 链路心跳（手机每几秒发一条 {"state":"normal"}）不记，状态变了才记
+    if brief.trim() == r#"{"state":"normal"}"# {
+        return;
+    }
+    let mut flush: Option<(String, u32)> = None;
+    {
+        let mut g = match WS_LAST.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        match g.as_mut() {
+            Some((prev, n)) if prev == brief => {
+                *n += 1;
+                return;
+            }
+            Some((prev, n)) => {
+                if *n > 1 {
+                    flush = Some((prev.chars().take(160).collect(), *n));
+                }
+                *g = Some((brief.to_string(), 1));
+            }
+            None => {
+                *g = Some((brief.to_string(), 1));
+            }
+        }
+    }
+    if let Some((head, times)) = flush {
+        log(&format!("[ws] <- 上面「{head}」连续出现 {times} 次，只记首条"));
+    }
+    log(&format!("[ws] <- {brief}"));
 }
 // ---------------- 云端配对 ----------------
 
@@ -1662,7 +1722,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                     0x1 => {
                         let text = String::from_utf8_lossy(&payload).to_string();
                         let brief: String = text.chars().take(2000).collect();
-                        log(&format!("[ws] <- {brief}"));
+                        log_ws_text(&brief);
                         if text.contains("masterKey") || text.contains("master_key") {
                             log(&format!("[ws] !! 文本帧里出现 masterKey（{} 字节）：{text}", text.len()));
                         }

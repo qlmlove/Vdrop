@@ -244,16 +244,9 @@ fn trunc(s: &str) -> String {
     s.chars().take(160).collect()
 }
 
-/// 写一行诊断日志到工作目录的 Vdrop.log（与主程序的日志同一个文件）
+/// 写一行诊断日志（走主程序的 engine::log，同一个文件、同一套时间戳）
 fn plog(s: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("Vdrop.log")
-    {
-        let _ = writeln!(f, "{s}");
-    }
+    crate::engine::log(s);
 }
 
 /// 日志里不留真 token
