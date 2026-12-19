@@ -106,8 +106,10 @@ const H_TAB2: u8 = 82;
 const H_LQR: u8 = 83; // 连接设备页：获取登录二维码
 const H_OPENH0: u8 = 40; // 40..49 接力历史每一行的「打开」，按可视行数算
 const H_COPYH0: u8 = 60; // 60..69 接力历史每一行的「复制」
-const H_CFM_OK: u8 = 30; // 清空确认框「清空」
-const H_CFM_NO: u8 = 31; // 清空确认框「取消」
+// 这两个必须避开登录页的 30/31：撞号时 match 先命中登录分支，
+// 确认框的 confirm 永远回不到 false，弹窗就卡死关不掉
+const H_CFM_OK: u8 = 120; // 清空确认框「清空」
+const H_CFM_NO: u8 = 121; // 清空确认框「取消」
 const H_FS0: u8 = 32; // 32..34 设置里三档字号
 
 #[derive(Clone, Copy, Default)]
