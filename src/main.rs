@@ -106,6 +106,8 @@ const H_TAB2: u8 = 82;
 const H_LQR: u8 = 83; // 连接设备页：获取登录二维码
 const H_OPENH0: u8 = 40; // 40..49 接力历史每一行的「打开」，按可视行数算
 const H_COPYH0: u8 = 60; // 60..69 接力历史每一行的「复制」
+const H_RDIR0: u8 = 90; // 90..94 最近传输每一行的「打开所在文件夹」
+const H_ROPEN0: u8 = 100; // 100..104 最近传输每一行的「用默认程序打开」
 // 这两个必须避开登录页的 30/31：撞号时 match 先命中登录分支，
 // 确认框的 confirm 永远回不到 false，弹窗就卡死关不掉
 const H_CFM_OK: u8 = 120; // 清空确认框「清空」
@@ -185,6 +187,9 @@ struct Hits {
     hist_body: [Rect; 10],
     /// 接力历史右上角「清空」
     clear_hist: Rect,
+    /// 最近传输每行右侧的两个图标：打开所在文件夹 / 用默认程序打开
+    row_dir: [Rect; 5],
+    row_open: [Rect; 5],
     /// 清空二次确认框里的两个按钮
     cfm_ok: Rect,
     cfm_no: Rect,
@@ -287,6 +292,16 @@ impl Hits {
         if self.clear_hist.has(x, y) {
             return H_CLEARH;
         }
+        for (i, r) in self.row_dir.iter().enumerate() {
+            if r.has(x, y) {
+                return H_RDIR0 + i as u8;
+            }
+        }
+        for (i, r) in self.row_open.iter().enumerate() {
+            if r.has(x, y) {
+                return H_ROPEN0 + i as u8;
+            }
+        }
         for (i, r) in self.open_hist.iter().enumerate() {
             if r.has(x, y) {
                 return H_OPENH0 + i as u8;
@@ -317,6 +332,8 @@ struct Row {
     /// 0 发送中 / 1 成功 / 2 失败 / 3 已接收
     status: u8,
     time: String,
+    /// 这份文件在磁盘上的位置：用来「打开所在文件夹」和「用默认程序打开」
+    path: String,
 }
 
 struct App {
@@ -487,6 +504,31 @@ fn btn_ghost(c: &mut Canvas, r: Rect, label: &str, hot: bool, accent: bool) {
     c.round_line(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 6.0, C_LINE, 1.0);
     let fg = if accent { C_ACCENT } else { C_TEXT };
     c.center(label, r.x, r.y, r.w, r.h, 11.0, false, fg);
+}
+
+/// 最近传输行里的「打开所在文件夹」：一个文件夹轮廓
+fn icon_folder(c: &mut Canvas, r: Rect, hot: bool) {
+    if hot {
+        c.round(r.x, r.y, r.w, r.h, 6.0, C_HOVER);
+    }
+    let fg = if hot { C_TEXT } else { C_MUTE };
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    // 先把上面那个小标签画出来，不然跟一个空方块分不清
+    c.round_line(cx - 7.0, cy - 6.2, 6.0, 3.6, 1.0, fg, 1.3);
+    c.round_line(cx - 7.0, cy - 3.9, 14.0, 9.9, 1.6, fg, 1.3);
+}
+
+/// 「用默认程序打开」：一个方框 + 一支往右上走的箭头，外链的意思
+fn icon_open(c: &mut Canvas, r: Rect, hot: bool) {
+    if hot {
+        c.round(r.x, r.y, r.w, r.h, 6.0, C_HOVER);
+    }
+    let fg = if hot { C_TEXT } else { C_MUTE };
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    c.round_line(cx - 7.0, cy - 2.4, 9.0, 9.0, 1.6, fg, 1.3);
+    c.line(cx + 0.4, cy + 0.6, cx + 6.9, cy - 6.0, fg, 1.3);
+    c.line(cx + 6.9, cy - 6.0, cx + 2.3, cy - 6.0, fg, 1.3);
+    c.line(cx + 6.9, cy - 6.0, cx + 6.9, cy - 1.4, fg, 1.3);
 }
 
 /// 开关：一条胶囊 + 一个白点。关掉和没接入的那几项都是灰的
@@ -1443,18 +1485,22 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     if i > 0 {
                         c.fill(list.x + 14.0, y, list.w - 28.0, 1.0, C_SOFT);
                     }
-                    c.left(&r.name, list.x + 16.0, y + 7.0, list.w - 200.0, 18.0, 11.5, false, C_TEXT);
+                    // 右侧两个图标：文件夹（打开所在文件夹）、外链箭头（默认程序打开）
+                    let ic = 24.0 * fsc;
+                    let open_r = Rect::new(list.x + list.w - 12.0 - ic, y + (row_h - ic) / 2.0, ic, ic);
+                    let dir_r = Rect::new(open_r.x - 6.0 - ic, open_r.y, ic, ic);
                     let (st, col) = match r.status {
                         1 => ("已发送", C_OK),
                         2 => ("失败", C_ERR),
                         3 => ("已接收", C_OK),
                         _ => ("发送中", C_WARN),
                     };
+                    // 状态文字让到图标左边，名字再让开状态
                     c.text(
                         st,
-                        list.x + list.w - 90.0,
+                        dir_r.x - 76.0,
                         y + 7.0,
-                        74.0,
+                        68.0,
                         18.0,
                         10.5,
                         false,
@@ -1464,12 +1510,21 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                         false,
                         false,
                     );
+                    let name_w = (dir_r.x - 84.0) - (list.x + 16.0);
+                    c.left(&r.name, list.x + 16.0, y + 7.0, name_w, 18.0, 11.5, false, C_TEXT);
                     let meta = if r.size > 0 {
                         format!("{} · {}", fmt_size(r.size), r.time)
                     } else {
                         r.time.clone()
                     };
-                    c.left(&meta, list.x + 16.0, y + 24.0, list.w - 40.0, 16.0, 10.0, false, C_MUTE);
+                    c.left(&meta, list.x + 16.0, y + 24.0, name_w, 16.0, 10.0, false, C_MUTE);
+                    // 没有路径就不画图标，点也无从点起
+                    if !r.path.is_empty() {
+                        icon_folder(c, dir_r, hover == H_RDIR0 + i as u8);
+                        icon_open(c, open_r, hover == H_ROPEN0 + i as u8);
+                        hits.row_dir[i] = dir_r;
+                        hits.row_open[i] = open_r;
+                    }
                 }
             }
         } else {
@@ -2337,7 +2392,13 @@ unsafe fn do_send(app_ptr: *mut App, files: Vec<PathBuf>) {
             let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
             rows.insert(
                 0,
-                Row { name, size, status: 0, time: now_stamp() },
+                Row {
+                    name,
+                    size,
+                    status: 0,
+                    time: now_stamp(),
+                    path: f.display().to_string(),
+                },
             );
         }
         rows.truncate(20);
@@ -2362,6 +2423,24 @@ unsafe fn do_send(app_ptr: *mut App, files: Vec<PathBuf>) {
 unsafe fn open_recv_dir(app: &App) {
     let _ = std::fs::create_dir_all(&app.recv_dir);
     std::process::Command::new("explorer").arg(app.recv_dir.clone()).spawn().ok();
+}
+
+/// 在资源管理器里打开文件所在目录，并把这个文件选中；
+/// 文件已经被挪走或删了，就退一步只开父目录，父目录也没有才算失败
+fn reveal_file(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    if p.is_file() {
+        return std::process::Command::new("explorer")
+            .arg(format!("/select,{}", p.display()))
+            .spawn()
+            .is_ok();
+    }
+    match p.parent() {
+        Some(dir) if dir.exists() => {
+            std::process::Command::new("explorer").arg(dir).spawn().is_ok()
+        }
+        _ => false,
+    }
 }
 
 // ---------------- 注册表、托盘 ----------------
@@ -4104,7 +4183,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // 手机发过来的文件补进「最近传输」那一栏，状态是「已接收」。
                 // 只在文件传输页有这一栏，但 rows 是先存着，切过去也能看到
                 {
-                    let got: Vec<(String, u64)> = app
+                    let got: Vec<(String, u64, String)> = app
                         .sh
                         .recv_rows
                         .lock()
@@ -4112,10 +4191,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         .unwrap_or_default();
                     if !got.is_empty() {
                         let mut rows = app.rows.lock().unwrap();
-                        for (name, size) in got {
+                        for (name, size, path) in got {
                             rows.insert(
                                 0,
-                                Row { name, size, status: 3, time: now_stamp() },
+                                Row { name, size, status: 3, time: now_stamp(), path },
                             );
                         }
                         rows.truncate(20);
@@ -4580,6 +4659,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         set_tip(app, "没能打开系统设置".into());
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                id if id >= H_RDIR0 && id < H_RDIR0 + 5 => {
+                    // 「打开所在文件夹」：文件还在就定位到它，不在了就退到父目录
+                    let vi = (id - H_RDIR0) as usize;
+                    let path = app
+                        .rows
+                        .lock()
+                        .map(|r| r.get(vi).map(|x| x.path.clone()).unwrap_or_default())
+                        .unwrap_or_default();
+                    if !path.is_empty() && !reveal_file(&path) {
+                        set_tip(app, "这个文件已经不在了".into());
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+                id if id >= H_ROPEN0 && id < H_ROPEN0 + 5 => {
+                    let vi = (id - H_ROPEN0) as usize;
+                    let path = app
+                        .rows
+                        .lock()
+                        .map(|r| r.get(vi).map(|x| x.path.clone()).unwrap_or_default())
+                        .unwrap_or_default();
+                    if !path.is_empty() && !engine::open_file(&path) {
+                        set_tip(app, "这个文件已经不在了".into());
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 id if id >= H_OPENH0 && id < H_OPENH0 + 10 => {
                     // 第 vi 行现在对应哪条记录，看绘制时记下的映射

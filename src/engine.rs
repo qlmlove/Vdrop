@@ -99,8 +99,8 @@ pub struct Shared {
     pub cfg: Mutex<Config>,
     /// 界面每轮取一次，取走即清空
     pub notice: Mutex<Option<(String, u8)>>,
-    /// 手机发过来的文件，界面每轮取走，补进「最近传输」那几行（名字 + 字节数）
-    pub recv_rows: Mutex<Vec<(String, u64)>>,
+    /// 手机发过来的文件，界面每轮取走，补进「最近传输」那几行（名字 + 字节数 + 落盘路径）
+    pub recv_rows: Mutex<Vec<(String, u64, String)>>,
     /// 要发到手机 WS 上的文本，由保活线程每圈取走发送
     pub outbox: Mutex<Vec<String>>,
     pub want_pair: AtomicBool,
@@ -4027,7 +4027,11 @@ fn pull_inner(sh: &Arc<Shared>, items: &[Incoming], id: &str) -> Result<String, 
         // 那一栏还是「还没有传过文件」。界面每轮取走，自己补进列表（状态显示「已接收」）
         if !text_share {
             if let Ok(mut rows) = sh.recv_rows.lock() {
-                rows.push((fname.clone(), data.len() as u64));
+                rows.push((
+                    fname.clone(),
+                    data.len() as u64,
+                    target.display().to_string(),
+                ));
                 if rows.len() > 50 {
                     let cut = rows.len() - 50;
                     rows.drain(0..cut);
