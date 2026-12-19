@@ -13,7 +13,9 @@
 - 账号卡第二行文案从「点此重新登录」改成「已登录 · 点这里管理」
 - **日志带毫秒时间戳，心跳不再刷屏**：`Vdrop.log` 每行前置 `[YYYY-MM-DD HH:MM:SS.mmm]`。主程序的 `logline`、登录模块的 `plog` 都收敛到 `engine::log` 一处，一律写到 exe 所在目录——以前这两处写在**当前工作目录**，从源码目录启动就会在 `vdrop\` 下留一个 `Vdrop.log`，这正是工作空间里那个 0.2KB 日志的来历。单文件超过 2MB 自动轮转为 `Vdrop.log.1`。手机的 `{"state":"normal"}` 链路心跳不再记录（几秒一条，纯噪音），其他文本帧连续重复时只记首条，内容变了再补一行「上面××连续出现 N 次」
 - **日志里的会话密钥只留前 6 位**：`engine::log` 出口统一过 `redact`，命中 `"key":"` / `"key": "` / `"iv":"` / `"iv": "` / `key=` / `iv=` 就把值截到 6 位再补 `***`。`SHADOW_LIKE` 整帧打印和「会话密钥」那一行都被盖住了，样例 `"iv":"23f147***","key":"ad15d8***"`
-- **新增体积优先构建档 `[profile.release-small]`**：fat LTO + 单 codegen unit，`cargo build --profile release-small` 出 2095 KB，常规 release 是 2420 KB，省 325 KB（13%），编译从十几秒涨到三分半。**特意不去符号、不改 `panic`**——先试的 `strip = true` + `panic = "abort"` + fat LTO 版本 1.4 MB 左右，生成出来当场被火绒删掉，所以放弃这条路
+- **release 直接开 fat LTO**：`[profile.release]` 改成 `lto = "fat"` + `codegen-units = 1`，产物从 2420 KB 降到 2095 KB（省 325 KB / 13%），代价是编译从十几秒变成两分半。中途加过一档并存的 `[profile.release-small]`，Cargo 为它单开 `target\release-small`，光构建缓存多占约 600 MB、产物却只有一份在用，已撤掉，只留 release 一档
+- **特意不去符号、不改 `panic`**——先试的 `strip = true` + `panic = "abort"` + fat LTO 版本 1.4 MB 左右，生成出来当场被火绒删掉，放弃这条路
+- **文档脱敏**：`docs\vivo互传极简复刻-需求分析.md`、README、changelog 里的真实手机号尾号、openid、蓝牙 MAC、手机 deviceId、局域网 IP、设备昵称全部换成示例值（`138****5678` / `0123456789abcdef` / `001122334455` / `1a2b3c` / `192.168.1.50` / `某某的vivo X300 Pro`），需求分析开头加了脱敏说明。抓包片段的字段结构保留，值不再对应真实账号或设备
 
 ### 说明
 
