@@ -91,11 +91,9 @@ cd vdrop
 cargo build --release
 ```
 
-产物 `target\release\vdrop.exe`，约 2.05 MB，编译一次两分半左右。
+产物 `target\release\vdrop.exe`，约 2.4 MB，编译十几秒。
 
-只有这一个 profile：`[profile.release]` 开了 fat LTO、单 codegen unit，拿编译时间换体积。曾经并存过一档 `[profile.release-small]`，但 Cargo 会给每个 profile 单独开 `target\<profile>` 目录，光构建缓存就多占 600 MB，而产物实际只有一份在用，已经撤掉——需要小体积就直接编 release。
-
-这个 profile **特意不去符号表、不改 `panic`**：早先试过 `strip = true` + `panic = "abort"` + fat LTO 的版本，体积能到 1.4 MB，但生成出来当场就被火绒删掉了。保留符号把可执行文件的形态拉回常规样子，至今没触发误报。想再压就得改用 UPX 那类壳，误报只会更多，不做。
+`[profile.release]` 是 `opt-level = "z"`、不开 LTO、16 个 codegen unit，优先编译速度。试过开 fat LTO + 单 codegen unit 能压到 2.05 MB，但每次编译从十几秒涨到两分半，拿 325 KB 换这个等待不值，回退了。也试过加 `strip = true` + `panic = "abort"`，产物能到 1.4 MB 左右，但生成出来当场被火绒删掉，不可用。
 
 产物想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`Vdrop.log`、`vdrop.ico`、`接收\`、`图片接力缓存\`。
 
