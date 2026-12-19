@@ -418,10 +418,13 @@ fn fmt_size(n: u64) -> String {
     }
 }
 
-unsafe fn now_hhmm() -> String {
+unsafe fn now_stamp() -> String {
     let mut t: SYSTEMTIME = std::mem::zeroed();
     GetLocalTime(&mut t);
-    format!("{:02}:{:02}", t.wHour, t.wMinute)
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
 }
 
 unsafe fn now_hhmmss() -> String {
@@ -1926,9 +1929,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 let has_pic = h.kind == 4 && !h.url.is_empty();
                 // 每一行都是三列：左边元信息（时间 / 类型 / 来源）、中间内容、右侧按钮。
                 // 图片行的缩略图也放在「内容」那一列，跟文字行的文字同一个起点
-                let lane_x = hl.x + 16.0 + 114.0 * fsc;
+                // 时间带年月日时分秒（19 个字符），字号降到 9.5 才塞得进 108 宽
+                let lane_x = hl.x + 16.0 + 186.0 * fsc;
                 let (meta_x, meta_y, meta_h) = (hl.x + 16.0, y, rh);
-                c.left(&h.t, meta_x, meta_y, 36.0 * fsc, meta_h, 10.0, false, C_MUTE);
+                c.left(&h.t, meta_x, meta_y, 108.0 * fsc, meta_h, 9.5, false, C_MUTE);
                 let kind = match h.kind {
                     1 => "链接",
                     2 => "验证码",
@@ -1936,10 +1940,10 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                     4 => "图片",
                     _ => "剪贴板",
                 };
-                c.left(kind, meta_x + 38.0 * fsc, meta_y, 42.0 * fsc, meta_h, 10.0, false, C_DIM);
+                c.left(kind, meta_x + 112.0 * fsc, meta_y, 42.0 * fsc, meta_h, 10.0, false, C_DIM);
                 // 只写来源（内容从哪台设备过来的），比「手机→电脑」省一半宽度
                 let from = if h.dir == 1 { "电脑" } else { "手机" };
-                c.left(from, meta_x + 82.0 * fsc, meta_y, 26.0 * fsc, meta_h, 10.0, false, C_MUTE);
+                c.left(from, meta_x + 158.0 * fsc, meta_y, 26.0 * fsc, meta_h, 10.0, false, C_MUTE);
                 // 文字类都能复制，链接类（或内容本身是链接）还能打开；
                 // 图片是本地缓存文件，只给「打开」
                 let can_copy = h.kind != 4 && !h.full.is_empty();
@@ -2333,7 +2337,7 @@ unsafe fn do_send(app_ptr: *mut App, files: Vec<PathBuf>) {
             let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
             rows.insert(
                 0,
-                Row { name, size, status: 0, time: now_hhmm() },
+                Row { name, size, status: 0, time: now_stamp() },
             );
         }
         rows.truncate(20);
@@ -4111,7 +4115,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         for (name, size) in got {
                             rows.insert(
                                 0,
-                                Row { name, size, status: 3, time: now_hhmm() },
+                                Row { name, size, status: 3, time: now_stamp() },
                             );
                         }
                         rows.truncate(20);

@@ -26,7 +26,7 @@ pub struct Qr {
 /// 一条接力记录，给任务接力页下面那块「最近接力」用
 #[derive(Clone)]
 pub struct Hist {
-    /// HH:MM
+    /// YYYY-MM-DD HH:MM:SS（12.96 起；更早的只有 HH:MM，加载时清掉）
     pub t: String,
     /// 0 剪贴板 / 1 浏览器链接 / 2 验证码 / 3 通知 / 4 图片
     pub kind: u8,
@@ -1950,14 +1950,17 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
     }
 }
 
-/// 本地时间 HH:MM，接力记录的抬头用
-fn hhmm() -> String {
+/// 本地时间 YYYY-MM-DD HH:MM:SS，接力记录的抬头用
+fn now_stamp() -> String {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     unsafe {
         let mut t: SYSTEMTIME = std::mem::zeroed();
         GetLocalTime(&mut t);
-        format!("{:02}:{:02}", t.wHour, t.wMinute)
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        )
     }
 }
 
@@ -1967,7 +1970,7 @@ fn push_hist(sh: &Arc<Shared>, kind: u8, dir: u8, text: String, full: String, ur
     h.insert(
         0,
         Hist {
-            t: hhmm(),
+            t: now_stamp(),
             kind,
             dir,
             text,
@@ -2304,6 +2307,7 @@ fn load_hist() -> Vec<Hist> {
         Err(_) => return Vec::new(),
     };
     let mut out = Vec::new();
+    let mut dropped = 0usize;
     if let Some(arr) = v.as_array() {
         for e in arr {
             let text = e.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -2312,8 +2316,14 @@ fn load_hist() -> Vec<Hist> {
                 Some(f) if !f.is_empty() => f.to_string(),
                 _ => text.clone(),
             };
+            let t = e.get("t").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            // 12.96 起时间带年月日时分秒。更早的只有 HH:MM，分不清是哪天，直接丢掉
+            if !stamp_ok(&t) {
+                dropped += 1;
+                continue;
+            }
             out.push(Hist {
-                t: e.get("t").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                t,
                 kind: e.get("kind").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
                 dir: e.get("dir").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
                 text,
@@ -2322,7 +2332,27 @@ fn load_hist() -> Vec<Hist> {
             });
         }
     }
+    if dropped > 0 {
+        log(&format!("[hist] 清掉 {dropped} 条没有日期的旧记录"));
+        save_hist(&out);
+    }
     out
+}
+
+/// 时间戳是不是 YYYY-MM-DD HH:MM:SS（就数长度和分隔符，够用）
+fn stamp_ok(t: &str) -> bool {
+    let b: Vec<char> = t.chars().collect();
+    if b.len() != 19 {
+        return false;
+    }
+    b[4] == '-'
+        && b[7] == '-'
+        && b[10] == ' '
+        && b[13] == ':'
+        && b[16] == ':'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit())
 }
 
 /// 告诉手机这台电脑开了哪些接力能力。手机只推已经打开的那几项。
