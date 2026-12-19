@@ -88,10 +88,15 @@
 
 ```powershell
 cd vdrop
-cargo build --release
+cargo build --release          # 常规版，target\release\vdrop.exe，约 2.4 MB
+cargo build --profile release-small   # 体积优先，target\release-small\vdrop.exe，约 2.05 MB
 ```
 
-产物在 `target\release\vdrop.exe`，约 1.4 MB。想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`Vdrop.log`、`vdrop.ico`、`接收\`、`图片接力缓存\`。
+两套都留着，用哪个拷哪个，代码只有一份。`release-small` 是 `[profile.release-small]`：在 release 基础上开 fat LTO、单 codegen unit，编译从十几秒变成三分半，换来约 325 KB（13%）的体积下降。
+
+这个 profile **特意不去符号表、不改 `panic`**：早先试过 `strip = true` + `panic = "abort"` + fat LTO 的版本，体积更小，但生成出来当场就被火绒删掉了。保留符号把可执行文件的形态拉回常规样子，至今没触发误报。想再压就得改用 UPX 那类壳，误报只会更多，不做。
+
+产物想直接跑就把 exe 复制到任意目录，建议单独放一个文件夹（`dist\` 就是这种用法），程序会在自己旁边生成 `config.json`、`Vdrop.log`、`vdrop.ico`、`接收\`、`图片接力缓存\`。
 
 其中 `vdrop.ico` 是通知用的应用图标：系统只认 AUMID 的 `IconUri` 指向的图标文件，指向 exe 取不到，所以启动时从 exe 里落一份到程序目录。删掉也没关系，下次启动会重新写。
 
@@ -101,7 +106,7 @@ cargo build --release
 
 手机每隔几秒发一条 `{"state":"normal"}` 的链路心跳，这种不记；其他帧如果连着重复，只记第一条，等内容变了再补一行「上面……连续出现 N 次」，所以日志里看到一大段连接握手是正常的，看到几万行一样的心跳说明这个收敛没生效。
 
-日志里会出现会话密钥（`SHADOW_LIKE` 的 `key` / `iv`）——那是链路加密用的临时值，每次连都重发，只是排查方便才打出来。
+日志里会出现会话密钥（`SHADOW_LIKE` 的 `key` / `iv`），那是链路加密用的临时值，每次连都重发。写进日志时只保留前 6 位，后面统一替换成 `***`，例如 `"iv":"23f147***","key":"ad15d8***"`；`key=xxx iv=xxx` 那种写法也一起处理。
 
 ## 使用
 

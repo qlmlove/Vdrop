@@ -593,6 +593,56 @@ fn log_stamp() -> String {
 
 const LOG_MAX: u64 = 2_000_000; // 单文件上限 2MB，超了就轮转成 .1
 
+/// 日志里的密钥只留前 6 位后再打
+fn redact(s: &str) -> String {
+    const KEYS: [&str; 6] = [
+        "\"key\":\"",
+        "\"key\": \"",
+        "\"iv\":\"",
+        "\"iv\": \"",
+        "key=",
+        "iv=",
+    ];
+    if !KEYS.iter().any(|k| s.contains(k)) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut rest = s;
+    loop {
+        let mut best: Option<(usize, &str)> = None;
+        for k in KEYS {
+            if let Some(p) = rest.find(k) {
+                if best.map_or(true, |(bp, _)| p < bp) {
+                    best = Some((p, k));
+                }
+            }
+        }
+        let Some((p, k)) = best else {
+            out.push_str(rest);
+            break;
+        };
+        let after = p + k.len();
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let end = if k.starts_with('"') {
+            tail.find('"').unwrap_or(tail.len())
+        } else {
+            tail
+                .find(|c: char| c == ' ' || c == ',' || c == '}' || c == '\n' || c == '"')
+                .unwrap_or(tail.len())
+        };
+        let val = &tail[..end];
+        if val.chars().count() > 6 {
+            out.extend(val.chars().take(6));
+            out.push_str("***");
+        } else {
+            out.push_str(val);
+        }
+        rest = &tail[end..];
+    }
+    out
+}
+
 pub fn log(msg: &str) {
     let p = LOG_PATH.get_or_init(|| {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -609,7 +659,7 @@ pub fn log(msg: &str) {
     }
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "[{}] {}", log_stamp(), msg);
+        let _ = writeln!(f, "[{}] {}", log_stamp(), redact(msg));
     }
 }
 

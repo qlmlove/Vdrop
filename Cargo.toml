@@ -66,3 +66,14 @@ lto = false
 codegen-units = 16
 panic = "unwind"
 strip = false
+
+# 体积优先：cargo build --profile release-small
+# 产物在 target\release-small\vdrop.exe
+# 只靠 LTO + 单 codegen unit 瘦身，不去符号、不改 panic，
+# 免得 strip/abort 那套形态被火绒按启发式判删（实测被删过）
+[profile.release-small]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = false

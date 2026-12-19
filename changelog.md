@@ -12,6 +12,8 @@
 - **退出登录**：清掉 `accountToken` / `accountOpenId` / `accountName` / `accountAvatar` 四个配置项并落盘，删掉头像缓存（`avatar.img` / `avatar.url`，换账号不会贴错图），清空「同账号设备」列表（`clear_account_devices`，那些设备是靠令牌认出来的），登录页状态归零
 - 账号卡第二行文案从「点此重新登录」改成「已登录 · 点这里管理」
 - **日志带毫秒时间戳，心跳不再刷屏**：`Vdrop.log` 每行前置 `[YYYY-MM-DD HH:MM:SS.mmm]`。主程序的 `logline`、登录模块的 `plog` 都收敛到 `engine::log` 一处，一律写到 exe 所在目录——以前这两处写在**当前工作目录**，从源码目录启动就会在 `vdrop\` 下留一个 `Vdrop.log`，这正是工作空间里那个 0.2KB 日志的来历。单文件超过 2MB 自动轮转为 `Vdrop.log.1`。手机的 `{"state":"normal"}` 链路心跳不再记录（几秒一条，纯噪音），其他文本帧连续重复时只记首条，内容变了再补一行「上面××连续出现 N 次」
+- **日志里的会话密钥只留前 6 位**：`engine::log` 出口统一过 `redact`，命中 `"key":"` / `"key": "` / `"iv":"` / `"iv": "` / `key=` / `iv=` 就把值截到 6 位再补 `***`。`SHADOW_LIKE` 整帧打印和「会话密钥」那一行都被盖住了，样例 `"iv":"23f147***","key":"ad15d8***"`
+- **新增体积优先构建档 `[profile.release-small]`**：fat LTO + 单 codegen unit，`cargo build --profile release-small` 出 2095 KB，常规 release 是 2420 KB，省 325 KB（13%），编译从十几秒涨到三分半。**特意不去符号、不改 `panic`**——先试的 `strip = true` + `panic = "abort"` + fat LTO 版本 1.4 MB 左右，生成出来当场被火绒删掉，所以放弃这条路
 
 ### 说明
 
