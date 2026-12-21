@@ -822,8 +822,16 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
     if tab == 0 {
         if logged {
             // 已登录：同账号设备当场列在这里，不再要求先点一下「查看」
+            let scan_busy = app.sh.scan_busy.load(Ordering::Relaxed);
+            let scan_note = app.sh.scan_note.lock().map(|s| s.clone()).unwrap_or_default();
             hits.scan = btn_r;
-            btn_ghost(c, hits.scan, "刷新设备列表", hover == H_SCAN, false);
+            btn_ghost(
+                c,
+                hits.scan,
+                if scan_busy { "搜索中…" } else { "刷新设备列表" },
+                hover == H_SCAN && !scan_busy,
+                false,
+            );
             let who = if acct_name.is_empty() {
                 "当前账号已登录".to_string()
             } else {
@@ -843,16 +851,14 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
             let devs = app.sh.devs.lock().map(|d| d.clone()).unwrap_or_default();
             let cur_ip = app.sh.ip.lock().map(|s| s.clone()).unwrap_or_default();
             if devs.is_empty() {
-                c.left(
-                    "正在扫描局域网…（手机锁屏或在后台时可能扫不到）",
-                    card.x + 20.0,
-                    body_y + 6.0,
-                    row_w,
-                    18.0,
-                    10.5,
-                    false,
-                    C_MUTE,
-                );
+                let msg: String = if scan_busy {
+                    "正在扫描 192.168.x.x 网段…（一般 2～6 秒）".into()
+                } else if !scan_note.is_empty() {
+                    scan_note.clone()
+                } else {
+                    "点「刷新设备列表」开始搜索".into()
+                };
+                c.left(&msg, card.x + 20.0, body_y + 6.0, row_w, 34.0, 10.5, false, C_MUTE);
             }
             for (i, d) in devs.iter().take(4).enumerate() {
                 let row = Rect::new(card.x + 20.0, body_y + i as f32 * 54.0, row_w, 48.0);
@@ -903,6 +909,12 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
                     ("连接", C_ACCENT)
                 };
                 c.center(bt, br.x, br.y, br.w, br.h, 9.5, true, bc);
+            }
+            // 列表非空时也把「上一轮什么时候扫完、几台」写在下面，
+            // 不然点了刷新盯着按钮也不知道有没有结束
+            if !devs.is_empty() && !scan_note.is_empty() && !scan_busy {
+                let ty = body_y + devs.len().min(4) as f32 * 54.0 + 2.0;
+                c.left(&scan_note, card.x + 20.0, ty, row_w, 32.0, 9.0, false, C_MUTE);
             }
         } else if (state == 2 || state == 6) && !scan.is_empty() {
             // 已经有码：码画在内容区，按钮原位换成「重新获取」
@@ -1067,19 +1079,25 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
         // 局域网搜索：不区分账号，全列出来；昵称 / 手机号 / IP 三个字段都摆
         let all = app.sh.all_devs.lock().map(|d| d.clone()).unwrap_or_default();
         let cur_ip = app.sh.ip.lock().map(|s| s.clone()).unwrap_or_default();
+        let scan_busy = app.sh.scan_busy.load(Ordering::Relaxed);
+        let scan_note = app.sh.scan_note.lock().map(|s| s.clone()).unwrap_or_default();
         hits.scan = btn_r;
-        btn_primary(c, hits.scan, "搜索局域网设备", true, hover == H_SCAN);
+        btn_primary(
+            c,
+            hits.scan,
+            if scan_busy { "正在搜索…" } else { "搜索局域网设备" },
+            !scan_busy,
+            hover == H_SCAN && !scan_busy,
+        );
         if all.is_empty() {
-            c.left(
-                "点按钮搜索同一网络里的 vivo 手机",
-                card.x + 20.0,
-                body_y + 6.0,
-                row_w,
-                18.0,
-                10.5,
-                false,
-                C_MUTE,
-            );
+            let msg: String = if scan_busy {
+                "正在扫描 192.168.x.x 网段…（一般 2～6 秒）".into()
+            } else if !scan_note.is_empty() {
+                scan_note.clone()
+            } else {
+                "点按钮搜索同一网络里的 vivo 手机".into()
+            };
+            c.left(&msg, card.x + 20.0, body_y + 6.0, row_w, 34.0, 10.5, false, C_MUTE);
         }
         for (i, d) in all.iter().take(4).enumerate() {
             let row = Rect::new(card.x + 20.0, body_y + i as f32 * 54.0, row_w, 48.0);
@@ -1129,7 +1147,12 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
             c.center(bt, br.x, br.y, br.w, br.h, 9.5, true, bc);
         }
         if !all.is_empty() {
-            let ty = body_y + all.len().min(4) as f32 * 54.0 + 4.0;
+            let mut ty = body_y + all.len().min(4) as f32 * 54.0 + 4.0;
+            // 列表有内容也要说清「这一轮扫完没、几台」，否则点了搜索只能干等
+            if !scan_busy && !scan_note.is_empty() {
+                c.left(&scan_note, card.x + 20.0, ty, row_w, 30.0, 9.0, false, C_MUTE);
+                ty += 22.0;
+            }
             c.left(
                 "「本账号」的设备点连接手机不弹确认；「其他账号」的设备要在对方手机上点一次允许",
                 card.x + 20.0,
@@ -4715,12 +4738,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 H_SCAN => {
                     // 局域网搜索走全量扫描；同账号列表/启动时的刷新仍按账号过滤
-                    let page_now = *app.page.lock().unwrap();
-                    let tab = *app.login_tab.lock().unwrap();
-                    if page_now == 3 && tab == 2 {
-                        engine::scan_all(Arc::clone(&app.sh));
+                    if app.sh.scan_busy.load(Ordering::Relaxed) {
+                        set_tip(app, "上一轮还在搜，等它出结果".into());
                     } else {
-                        engine::scan_lan(Arc::clone(&app.sh));
+                        let page_now = *app.page.lock().unwrap();
+                        let tab = *app.login_tab.lock().unwrap();
+                        if page_now == 3 && tab == 2 {
+                            engine::scan_all(Arc::clone(&app.sh));
+                        } else {
+                            engine::scan_lan(Arc::clone(&app.sh));
+                        }
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
