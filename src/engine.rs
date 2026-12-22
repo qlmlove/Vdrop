@@ -313,19 +313,43 @@ impl Shared {
             }
         }
         // 连接类事件也算通知：正在连的蓝色写着，连上绿色、失败红色。
-        // 登录页的二维码流程不往状态栏挤（那几句话页面里已经写着），
-        // phase 0 是复位，不占状态栏
+        // 状态栏这几句都带上设备名，光说「已连接」看不出连的是谁；
+        // 登录页的二维码流程不往状态栏挤（那几句话页面里已经写着）
+        let name = self.display_name();
         match phase {
             1 => {
                 let conn = msg.starts_with("正在连接")
                     || msg.contains("重连")
                     || msg.contains("重新寻找");
                 if conn {
-                    say(self, msg, 3);
+                    let text = if msg.contains("允许") {
+                        format!("正在连接 {name}… 手机上点「允许」")
+                    } else {
+                        format!("正在连接 {name}…")
+                    };
+                    say(self, &text, 3);
                 }
             }
-            2 => say(self, msg, 1),
-            3 => say(self, msg, 2),
+            2 => say(self, &format!("已连接 {name}"), 1),
+            3 => {
+                // 已经说清「连不上 X：原因」的句子原样用；二维码/会话那类失败也照原文
+                let whole = msg.contains("连不上")
+                    || msg.contains("二维码")
+                    || msg.contains("会话")
+                    || msg.contains("等待手机");
+                let text = if whole {
+                    msg.to_string()
+                } else {
+                    format!("连接 {name} 失败：{msg}")
+                };
+                say(self, &text, 2);
+            }
+            0 => {
+                // 手动断开要说一声，不然状态栏还挂着上一句「已连接 X」
+                if msg.contains("断开") {
+                    say(self, &format!("已断开 {name}"), 0);
+                }
+            }
             _ => {}
         }
     }
@@ -3060,6 +3084,12 @@ fn handshake(sh: &Arc<Shared>, ip: &str) -> Result<String, String> {
             // 免确认被手机挡下（回包里 connect_status:false，缺官方 sign）时
             // 不再让用户干等，立刻放一次弹窗确认
             log(&format!("[hs] 免确认没被放行（{e}），回落成手机上点允许"));
+            // 只有真被挡下才说要人去点，不然同账号设备免确认也提示「点允许」是假的
+            say(
+                sh,
+                &format!("{} 要你手机上点一次「允许」", sh.display_name()),
+                3,
+            );
             handshake_ct(sh, ip, 1)
         }
     }
@@ -3639,7 +3669,7 @@ pub fn scan_all(sh: Arc<Shared>) {
 pub fn connect_ip(sh: &Arc<Shared>, ip: &str) {
     *sh.token.lock().unwrap() = String::new();
     *sh.ip.lock().unwrap() = ip.to_string();
-    sh.set_state(1, &format!("正在连接 {ip}，手机上点「允许」…"));
+    sh.set_state(1, &format!("正在连接 {ip}…"));
 }
 
 /// 挂断当前会话，停在未连接页：不自动出码、也不自动去敲手机，等用户选入口。/// 电脑端点「断开」和手机侧主动断开都走这里，两边行为保持一致。
@@ -3696,8 +3726,6 @@ pub fn spawn(sh: Arc<Shared>) {
                         if let Some(why) = e.strip_prefix("拒绝|") {
                             *sh.ip.lock().unwrap() = String::new();
                             sh.set_state(3, why);
-                            // 结果只走状态栏左侧那条提示，不往页面里写
-                            say(&sh, &why, 2);
                             std::thread::sleep(Duration::from_millis(300));
                             continue;
                         }
@@ -3729,8 +3757,6 @@ pub fn spawn(sh: Arc<Shared>) {
                         *sh.ip.lock().unwrap() = String::new();
                         let why = format!("连不上 {name}：{e}");
                         sh.set_state(3, &why);
-                        // 「为什么没连上」不是设备卡能表达的，这一条要告诉用户
-                        say(&sh, &why, 2);
                         std::thread::sleep(Duration::from_millis(300));
                         continue;
                     }
@@ -3743,7 +3769,6 @@ pub fn spawn(sh: Arc<Shared>) {
                     AUTO_TRIES.store(0, Ordering::Relaxed);
                     sh.set_state(2, "已连接");
                     sh.remember(&ip);
-                    // 「已连接」不再往状态栏写：左侧设备卡上名字、IP、绿点已经说明白了
                     // 告诉手机本机名字，手机界面上的电脑名就取这里
                     if let Ok(mut q) = sh.outbox.lock() {
                         // 先声明能力，再报身份，官方的顺序也是这样
@@ -3810,8 +3835,8 @@ pub fn spawn(sh: Arc<Shared>) {
                     let name = sh.display_name();
                     *sh.ip.lock().unwrap() = String::new();
                     let why = format!("连不上 {name}：{e}");
+                    // set_state 里会把「连不上 X」原样写进状态栏，这里不用再说一次
                     sh.set_state(3, &why);
-                    say(&sh, &why, 2);
                     std::thread::sleep(Duration::from_millis(300));
                 }
             }
