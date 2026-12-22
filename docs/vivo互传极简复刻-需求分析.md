@@ -530,17 +530,19 @@ Select-String -Path vdrop\dist\Vdrop.log -Pattern '<- CLIPBOARD_TEXT|手机剪�
 
 状态栏这句「谁有消息谁写、界面照着画」被反复改坏过，这里把最终口径固定下来，改代码前先对照这一节。
 
-### 15.1 数据通路：只有一个槽
+### 15.1 数据通路：只有一个变量
 
 | 角色 | 做什么 | 字段 |
 | --- | --- | --- |
-| 后台线程（扫描、连接、复制结果等） | 把「要显示什么」写进共享槽，后写覆盖先写 | `engine::Shared.notice: Mutex<Option<(String, u8)>>` |
-| 界面定时器（`WM_TIMER`，约 16ms 一圈） | `take()` 取走，有内容就搬进显示槽并 `InvalidateRect` | `App.bar: Mutex<(String, u8)>` + `App.stamp: Mutex<String>` |
-| 界面绘制 | 只读 `App.bar` 这一个槽，槽里有什么画什么 | `draw_status_bar()` |
+| 任何想说话的代码（扫描、连接、复制、剪贴板……） | 调一次 `engine::say(&sh, 文案, 样式)`，写进去就完事，后写覆盖先写 | `engine::Shared.bar: Mutex<(String, u8, String)>` |
+| 界面定时器（`WM_TIMER`，约 16ms 一圈） | 只比对「这句话变了没」，变了 `InvalidateRect`，不做搬运 | `App.bar_seen: Mutex<String>`（上一次画出去的 `样式\|文案`） |
+| 界面绘制 | 只读 `engine::Shared.bar`，里面有什么画什么 | `draw_status_bar()` |
 
-`kind` 只有四档：`0` 普通（灰 `C_DIM`）、`1` 成功（绿 `C_OK`）、`2` 失败（红 `C_ERR`）、`3` 进行中（蓝 `C_ACCENT`，不拼时间戳）。非 `3` 的句子前面拼 `【HH:MM:SS：文案】`，时间取 `App.stamp`，在 `set_bar` 写入那一刻定下来。
+`bar` 三元组是（文案、样式、写入时刻 HH:MM:SS），时刻在 `say()` 里定下来，不用界面侧再记一个 `stamp`。`kind` 只有四档：`0` 普通（灰 `C_DIM`）、`1` 成功（绿 `C_OK`）、`2` 失败（红 `C_ERR`）、`3` 进行中（蓝 `C_ACCENT`，不拼时间戳）。非 `3` 的句子在绘制时拼成 `【HH:MM:SS：文案】`。
 
-**不要**再引入序号（`scan_msg_seq` + `scan_seq`）、定时退场（`bar_ms` + 6 秒）、待办队列这类机制。之前那套是为了解决「扫一圈不到一秒、界面可能看不见中间态」，结果是自己制造了两个 bug：序号消费块漏重绘、退场逻辑把刚写进去的结果一起抹掉。一句话写进槽里、下一句覆盖它，就够用。
+**不要**再引入中转槽（`App.bar` / `App.stamp` / `Shared.notice`）、序号（`scan_msg_seq` + `scan_seq`）、定时退场（`bar_ms` + 6 秒）、待办队列这类机制。用户的原话是「状态栏显示消息就是个全局变量，其他操作只负责往这个变量里赋值，状态栏负责持续更新这个变量」。之前那套分两级、带序号和计时的做法，自己制造了两个 bug：序号消费块漏重绘、退场逻辑把刚写进去的结果一起抹掉。
+
+另外，状态栏只负责「刚发生的一件事」，**不兼职显示连接状态**——正在连接/已连接和 IP 在左上角设备卡副标题里，两边重复写没有意义。
 
 ### 15.2 三个必须遵守的约束
 
@@ -561,6 +563,8 @@ Select-String -Path vdrop\dist\Vdrop.log -Pattern '<- CLIPBOARD_TEXT|手机剪�
 ### 15.4 版本号的单一来源
 
 版本号只写在 `Cargo.toml`：`build.rs` 用 `CARGO_PKG_VERSION` 现生成 rc 的 `FILEVERSION` / `PRODUCTVERSION` / `FileVersion` / `ProductVersion` 四行（写到 `OUT_DIR/vdrop.rc` 再交给 rc.exe），`assets\vdrop.rc` 里那四行只是占位，改了不算数。界面左下角读的是 `env!("CARGO_PKG_VERSION")`。`changelog.md` 顶部漏写同号记录时，编译输出会有一条 `cargo:warning=版本号不一致`。
+
+版本格式是 `YYYY.MD.增量`（如 `2026.12.99`），内容有变化就要抬号，不存在「这次会话不升版本」这种特例。
 
 ---
 

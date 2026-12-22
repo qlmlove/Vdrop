@@ -99,8 +99,9 @@ pub struct Shared {
     /// 最近一次配对用的 sid，手机换 IP 后靠它重新取地址
     pub sid: Mutex<String>,
     pub cfg: Mutex<Config>,
-    /// 界面每轮取一次，取走即清空
-    pub notice: Mutex<Option<(String, u8)>>,
+    /// 状态栏那一句话，全程序只有这一份：(文案, 样式, 写入时刻 HH:MM:SS)。
+    /// 任何想说话的代码都往这里写，界面照着画，写完盖掉上一句
+    pub bar: Mutex<(String, u8, String)>,
     /// 手机发过来的文件，界面每轮取走，补进「最近传输」那几行（名字 + 字节数 + 落盘路径）
     pub recv_rows: Mutex<Vec<(String, u64, String)>>,
     /// 要发到手机 WS 上的文本，由保活线程每圈取走发送
@@ -177,7 +178,7 @@ fn relay_take_clip(text: String) {
     *sh.last_clip.lock().unwrap() = brief.clone();
     push_hist(sh, 0, 0, brief, text, String::new());
     sh.relay_clip.store(true, Ordering::Relaxed);
-    *sh.notice.lock().unwrap() = Some(("手机复制的内容已放进剪贴板".into(), 1));
+    say(sh, "手机复制的内容已放进剪贴板", 1);
 }
 
 /// 断线后要不要自己重连：必须「已登录账号」且「自动连接同账号设备」开着
@@ -232,7 +233,7 @@ impl Shared {
             phone_user: Mutex::new(String::new()),
             sid: Mutex::new(String::new()),
             cfg: Mutex::new(cfg),
-            notice: Mutex::new(None),
+            bar: Mutex::new((String::new(), 0, String::new())),
             recv_rows: Mutex::new(Vec::new()),
             outbox: Mutex::new(Vec::new()),
             want_pair: AtomicBool::new(false),
@@ -579,6 +580,24 @@ fn uuid() -> String {
 // ---------------- 日志（只写程序目录） ----------------
 
 static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// 状态栏只认这一句话的写法：谁能说就往里写，后写的盖掉先写的。
+/// 状态栏那行一直在画这个变量，没有人排队、没有计时消失
+pub fn say(sh: &Arc<Shared>, text: &str, kind: u8) {
+    let time = {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        unsafe {
+            let mut t: SYSTEMTIME = std::mem::zeroed();
+            GetLocalTime(&mut t);
+            format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+        }
+    };
+    if let Ok(mut g) = sh.bar.lock() {
+        *g = (text.to_string(), kind, time);
+    }
+    sh.dirty.store(true, Ordering::Relaxed);
+}
 
 /// 日志抬头：YYYY-MM-DD HH:MM:SS.mmm（本地时间）
 fn log_stamp() -> String {
@@ -1883,8 +1902,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                 *sh.last_clip.lock().unwrap() = brief.clone();
                                 push_hist(sh, 0, 0, brief, t.clone(), String::new());
                                 sh.relay_clip.store(true, Ordering::Relaxed);
-                                *sh.notice.lock().unwrap() =
-                                    Some(("手机复制的内容已放进剪贴板".into(), 1));
+                                say(sh, "手机复制的内容已放进剪贴板", 1);
                                 }
                             }
                         }
@@ -2739,7 +2757,7 @@ fn send_clipboard(sh: &Arc<Shared>, text: &str) {
         total
     ));
     sh.relay_clip.store(true, Ordering::Relaxed);
-    *sh.notice.lock().unwrap() = Some(("电脑复制的内容已同步到手机".into(), 1));
+    say(sh, "电脑复制的内容已同步到手机", 1);
 }
 
 /// 盯着电脑剪贴板：有变化就推给手机。
@@ -3398,13 +3416,9 @@ fn local_base() -> Option<String> {
 /// 已登录账号时会多发一帧静默探路验身份（别人家的手机不会因此弹确认）；
 /// 没登录时退回只看端口连通。不调官方接口、不改配置。
 ///
-/// 跟状态栏说一句话：就写进状态栏那一个槽，后写的直接盖掉先写的。
-/// 界面每一圈把它搬进状态栏，谁也不需要排队、不需要序号
+/// 扫描时跟状态栏说一句话，直接写进那一个槽
 fn push_scan_msg(sh: &Arc<Shared>, text: &str, kind: u8) {
-    if let Ok(mut g) = sh.notice.lock() {
-        *g = Some((text.to_string(), kind));
-    }
-    sh.dirty.store(true, Ordering::Relaxed);
+    say(sh, text, kind);
 }
 
 /// 扫描收尾：放开忙碌标志，把结果交给状态栏
@@ -3645,7 +3659,7 @@ pub fn spawn(sh: Arc<Shared>) {
             if token.is_empty() {
                 sh.set_state(1, &format!("正在连接 {}…", sh.display_name()));
                 // 新一轮连接开始，先把上一轮的失败提示清掉
-                *sh.notice.lock().unwrap() = Some((String::new(), 0));
+            
                 match handshake(&sh, &ip) {
                     Ok(t) => {
                         log(&format!("[hs] 手机允许连接，token={}…", &t[..8]));
@@ -3663,7 +3677,7 @@ pub fn spawn(sh: Arc<Shared>) {
                             *sh.ip.lock().unwrap() = String::new();
                             sh.set_state(3, why);
                             // 结果只走状态栏左侧那条提示，不往页面里写
-                            *sh.notice.lock().unwrap() = Some((why.to_string(), 2));
+                            say(&sh, &why, 2);
                             std::thread::sleep(Duration::from_millis(300));
                             continue;
                         }
@@ -3696,7 +3710,7 @@ pub fn spawn(sh: Arc<Shared>) {
                         let why = format!("连不上 {name}：{e}");
                         sh.set_state(3, &why);
                         // 「为什么没连上」不是设备卡能表达的，这一条要告诉用户
-                        *sh.notice.lock().unwrap() = Some((why, 2));
+                        say(&sh, &why, 2);
                         std::thread::sleep(Duration::from_millis(300));
                         continue;
                     }
@@ -3777,7 +3791,7 @@ pub fn spawn(sh: Arc<Shared>) {
                     *sh.ip.lock().unwrap() = String::new();
                     let why = format!("连不上 {name}：{e}");
                     sh.set_state(3, &why);
-                    *sh.notice.lock().unwrap() = Some((why, 2));
+                    say(&sh, &why, 2);
                     std::thread::sleep(Duration::from_millis(300));
                 }
             }
@@ -4462,7 +4476,7 @@ fn handle_share_text(sh: &Arc<Shared>, text: &str) -> bool {
         *sh.last_clip.lock().unwrap() = brief.clone();
         push_hist(sh, 0, 0, brief, text.to_string(), String::new());
         sh.relay_clip.store(true, Ordering::Relaxed);
-        *sh.notice.lock().unwrap() = Some(("手机分享的文字已放进电脑剪贴板".into(), 1));
+        say(sh, "手机分享的文字已放进电脑剪贴板", 1);
         return true;
     }
     false
@@ -4482,7 +4496,7 @@ fn spawn_pull(sh: &Arc<Shared>, items: Vec<Incoming>) {
             Err(e) => (format!("接收失败：{e}"), false),
         };
         log(&format!("[recv] {text}"));
-        *sh2.notice.lock().unwrap() = Some((text, if ok { 1 } else { 2 }));
+        say(&sh2, &text, if ok { 1 } else { 2 });
         let mut g = sh2.st.lock().unwrap();
         let ip = sh2.ip.lock().unwrap().clone();
         g.msg = if ip.is_empty() {

@@ -365,11 +365,9 @@ struct App {
     hit: Mutex<Hits>,
     /// 「来自手机链接」那个通知小窗，同一时间只留一个
     link_toast: Mutex<HWND>,
-    /// 状态栏就这一句话。谁有消息就写这里，后写的直接盖掉先写的，
-    /// 不再分「提示」和「通知」两套、也不存在谁压着谁；写到下一句来之前一直挂着
-    bar: Mutex<(String, u8)>,
-    /// 状态栏那句话是什么时候发生的（画的时候拼在句首）
-    stamp: Mutex<String>,
+    /// 上一帧画出来的状态栏文案。只用来判断「状态栏那句话变没变」，
+    /// 变了才重画；真正的状态栏内容不在这里，在 engine::Shared.bar
+    bar_seen: Mutex<String>,
     rows: Mutex<Vec<Row>>,
     recv_dir: PathBuf,
     /// 接力列表滚上去多少像素（0 表示停在最新一条、顶到最上面）
@@ -464,14 +462,13 @@ unsafe fn now_hhmmss() -> String {
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }
 
-/// 状态栏只有一个槽：把这句话写进去，盖掉上一句。
+/// 状态栏只有一句话：写进引擎那个共享变量，界面照着它画。
 /// kind 0 普通 / 1 成功 / 2 失败 / 3 进行中
 unsafe fn set_bar(app: &App, text: String, kind: u8) {
-    *app.bar.lock().unwrap() = (text, kind);
-    *app.stamp.lock().unwrap() = now_hhmmss();
+    engine::say(&app.sh, &text, kind);
 }
 
-/// 状态栏提示：文字和发生时间一起写
+/// 状态栏提示：走同一个变量
 unsafe fn set_tip(app: &App, text: String) {
     set_bar(app, text, 0);
 }
@@ -699,21 +696,17 @@ fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {
 }
 
 /// 底部状态栏：两个页面共用一份，不然「连接设备」页会漏掉扫描进度和结果。
-/// 它只读 app.bar 这一个槽，槽里有什么就画什么，不排队、不计时
+/// 它只读 engine::Shared.bar 这一个变量，里面有话就画，没话就留白；
+/// 连接状态不在这里显示——左上角那张设备卡已经写着正在连接/已连接和 IP
 fn draw_status_bar(app: &App, c: &mut Canvas, side_w: f32, vw: f32, vh: f32) {
     let foot_y = vh - FOOT_BAR_H;
-    let (phase, msg) = status_of(app);
     let cx = side_w + 20.0;
     let cw = vw - side_w - 40.0;
     c.fill(side_w, foot_y, vw - side_w, 1.0, C_LINE);
-    let (mut text, mut kind) = {
-        let g = app.bar.lock().unwrap();
-        (g.0.clone(), g.1)
+    let (text, kind, stamp) = {
+        let g = app.sh.bar.lock().unwrap();
+        (g.0.clone(), g.1, g.2.clone())
     };
-    if text.is_empty() && phase == 1 && !msg.is_empty() {
-        text = msg;
-        kind = 3;
-    }
     if text.is_empty() {
         return;
     }
@@ -723,7 +716,6 @@ fn draw_status_bar(app: &App, c: &mut Canvas, side_w: f32, vw: f32, vh: f32) {
         3 => C_ACCENT,
         _ => C_DIM,
     };
-    let stamp = app.stamp.lock().map(|s| s.clone()).unwrap_or_default();
     // 进行中的状态不加时间戳，看着更干净
     let line = if kind == 3 || stamp.is_empty() {
         text
@@ -4166,8 +4158,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 pick: Mutex::new(std::ptr::null_mut()),
                 hit: Mutex::new(Hits::default()),
                 link_toast: Mutex::new(std::ptr::null_mut()),
-                bar: Mutex::new((String::new(), 0)),
-                stamp: Mutex::new(String::new()),
+                bar_seen: Mutex::new(String::new()),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
                 hist_scroll: Mutex::new(0.0),
@@ -4260,12 +4251,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             if !app_ptr.is_null() {
                 let app = &mut *app_ptr;
-                // 1) 引擎那边有话就说：notice 是唯一的跨线程入口，谁先写谁先上。
-                //    槽里空串只表示「没有新话」，不动已经挂着的那句
-                let pending = app.sh.notice.lock().unwrap().take();
-                if let Some((text, kind)) = pending {
-                    if !text.is_empty() {
-                        set_bar(app, text, kind);
+                // 1) 状态栏那句话变了就重画。内容在 engine::Shared.bar 里，
+                //    这里只记上一次画出去的文本，不做搬运、不排队
+                let bar_now = app.sh.bar.lock().map(|g| format!("{}|{}", g.1, g.0)).unwrap_or_default();
+                {
+                    let mut seen = app.bar_seen.lock().unwrap();
+                    if *seen != bar_now {
+                        *seen = bar_now;
+                        drop(seen);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
@@ -4378,7 +4371,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     (g.phase, g.msg.clone(), g.qr.as_ref().map(|q| q.n).unwrap_or(0), app.sh.phone_name.lock().unwrap().clone())
                 };
                 let stamp = format!("{msg}|{dev}");
-                let tip_len = app.bar.lock().unwrap().0.len();
+                let tip_len = app.sh.bar.lock().map(|g| g.0.len()).unwrap_or(0);
                 let page = *app.page.lock().unwrap() as usize;
                 let hist_n = app.sh.hist.lock().map(|h| h.len()).unwrap_or(0);
                 let mut last = app.last.lock().unwrap();
