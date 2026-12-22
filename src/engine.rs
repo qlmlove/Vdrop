@@ -3002,6 +3002,17 @@ fn shadow_ready() -> String {
 
 /// 手机的“叫醒”端口：常开，只有 PC 主动连它、并当场拿到允许，手机才会把 10380 开起来。
 const HANDSHAKE_PORT: u16 = 10191;
+
+/// 诊断用：手机的 10191 现在通不通（只看 TCP 连得上，不做握手）
+pub fn probe_phone(ip: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    let Ok(mut addrs) = (ip, HANDSHAKE_PORT).to_socket_addrs() else {
+        return false;
+    };
+    let Some(addr) = addrs.next() else { return false };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(900)).is_ok()
+}
 /// 帧头：10 字节魔数 + 4 字节大端长度 + JSON 正文
 const HS_MAGIC: &[u8; 10] = b"PAY_LOAD_1";
 
@@ -4113,6 +4124,88 @@ pub fn default_name() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Vdrop".to_string())
+}
+
+/// 诊断用：本机连这台手机会走哪块网卡，返回（网络连接名, 网卡硬件名, 本机 IP）。
+/// 没连手机时按默认路由探一块，就是程序平时会用的那块
+pub fn lan_iface(remote: &str) -> (String, String, String) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    let ip = if remote.is_empty() {
+        std::net::UdpSocket::bind("0.0.0.0:0")
+            .ok()
+            .and_then(|s| {
+                // UDP connect 不发包，只让系统按路由表选好源地址
+                s.connect(("223.5.5.5", 53)).ok()?;
+                s.local_addr().ok()
+            })
+            .map(|a| a.ip().to_string())
+            .unwrap_or_default()
+    } else {
+        local_ip(remote)
+    };
+    if ip.is_empty() {
+        return (String::new(), String::new(), String::new());
+    }
+    let want = ip.parse::<std::net::Ipv4Addr>().ok().map(|a| a.octets());
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 16 * 1024;
+        let mut buf = vec![0u8; size as usize];
+        let mut rc = GetAdaptersAddresses(
+            2,
+            flags,
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut size,
+        );
+        if rc == 111 {
+            buf = vec![0u8; size as usize];
+            rc = GetAdaptersAddresses(
+                2,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+        }
+        if rc != 0 {
+            return (String::new(), String::new(), ip);
+        }
+        // SOCKADDR_IN 前 2 字节是 family，接下来 2 字节端口，再 4 字节就是 IPv4
+        let read_w = |p: *const u16| -> String {
+            if p.is_null() {
+                return String::new();
+            }
+            let mut n = 0usize;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+        };
+        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !p.is_null() {
+            let a = &*p;
+            let mut u = a.FirstUnicastAddress;
+            while !u.is_null() {
+                let uc = &*u;
+                let sa = uc.Address.lpSockaddr as *const u8;
+                if !sa.is_null() && *(sa as *const u16) == 2 {
+                    let oct = [*sa.add(4), *sa.add(5), *sa.add(6), *sa.add(7)];
+                    if Some(oct) == want {
+                        let friendly = read_w(a.FriendlyName);
+                        let desc = read_w(a.Description);
+                        return (friendly, desc, ip);
+                    }
+                }
+                u = uc.Next;
+            }
+            p = a.Next;
+        }
+    }
+    (String::new(), String::new(), ip)
 }
 
 /// 本机蓝牙网卡地址（12 位大写十六进制）。

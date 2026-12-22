@@ -14,12 +14,20 @@ use gfx::{Canvas, AL_CENTER, AL_LEFT, AL_RIGHT, VA_MID, VA_TOP};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+};
 use windows_sys::Win32::System::Com::*;
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -86,8 +94,12 @@ const H_SW1: u8 = 21;
 const H_SW2: u8 = 22;
 const H_SW3: u8 = 23;
 const H_SW4: u8 = 24;
-const H_SUB0: u8 = 25; // 25..26 设置页二级导航：常规 / 设备互联
-const H_SUB1: u8 = 26;
+const H_SUB0: u8 = 25; // 设置页二级导航，下面几项用不连续的号，避开设备互联里的按钮
+const H_SUB1: u8 = 26; // 设备互联
+const H_SUB2: u8 = 130; // 账号（27 已被设备互联的通知按钮占了）
+const H_SUB3: u8 = 131; // 通知图标
+const H_SUB4: u8 = 132; // 诊断
+const H_SUB5: u8 = 133; // 关于
 const H_NOTI_SET: u8 = 27; // 设备互联里通知那一行的「前往系统设置」
 const H_ACCOUNT: u8 = 28; // 设备卡上方的账号卡
 const H_LOGIN_BACK: u8 = 29; // 登录页的返回
@@ -115,6 +127,7 @@ const H_CFM_NO: u8 = 121; // 清空确认框「取消」
 const H_CLEARROW: u8 = 122; // 最近传输右上角「清空」
 const H_LOGOUT: u8 = 123; // 账号卡菜单里的「退出登录」
 const H_ICON_CLEAR: u8 = 124; // 设置→设备互联：通知图标缓存「清空」
+const H_DIAG: u8 = 125; // 设置→设备互联：诊断「检查」
 const H_FS0: u8 = 32; // 32..34 设置里三档字号
 
 #[derive(Clone, Copy, Default)]
@@ -173,8 +186,8 @@ struct Hits {
     conn: [Rect; 4],
     /// 「同账号设备」旁边的刷新
     scan: Rect,
-    /// 设置页二级导航：常规 / 设备互联
-    sub: [Rect; 2],
+    /// 设置页二级导航（常规 / 设备互联 / 账号 / 通知图标 / 诊断 / 关于）
+    sub: [Rect; 6],
     /// 设备互联卡片末尾的「自动连接同账号设备」
     auto_sw: Rect,
     /// 接力历史每行的「打开」按钮（按可视行数来）
@@ -204,6 +217,8 @@ struct Hits {
     fs: [Rect; 3],
     /// 设置→设备互联：通知图标缓存的「清空」
     icon_clear: Rect,
+    /// 设置→设备互联：诊断卡片右上角的「检查」
+    diag: Rect,
 }
 
 impl Hits {
@@ -276,7 +291,14 @@ impl Hits {
         }
         for (i, r) in self.sub.iter().enumerate() {
             if r.has(x, y) {
-                return H_SUB0 + i as u8;
+                return match i {
+                    0 => H_SUB0,
+                    1 => H_SUB1,
+                    2 => H_SUB2,
+                    3 => H_SUB3,
+                    4 => H_SUB4,
+                    _ => H_SUB5,
+                };
             }
         }
         if self.auto_sw.has(x, y) {
@@ -303,6 +325,9 @@ impl Hits {
         }
         if self.icon_clear.has(x, y) {
             return H_ICON_CLEAR;
+        }
+        if self.diag.has(x, y) {
+            return H_DIAG;
         }
         if self.clear_hist.has(x, y) {
             return H_CLEARH;
@@ -393,6 +418,13 @@ struct App {
     confirm_rows: Mutex<bool>,
     /// 已登录时点账号卡弹出来的小菜单（里面就一项「退出登录」）开着没
     acct_menu: Mutex<bool>,
+    /// 设置→设备互联里诊断那张卡片的内容：(左标签, 右值, 0 正常 / 1 提醒 / 2 有问题)。
+    /// 空表示还没检查过
+    diag: Mutex<Vec<(String, String, u8)>>,
+    /// 设置页滚到哪了（设备互联那张长页要能滚到底下的诊断）
+    set_scroll: Mutex<f32>,
+    /// 设置页最多能滚多远，绘制时现算写回，滚轮按它夹住
+    set_limit: Mutex<f32>,
 }
 
 /// 接力记录被截断时，鼠标停住后浮出来的完整内容。
@@ -1295,7 +1327,17 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let card = Rect::new(card_x, ac_y + 52.0 + 8.0, card_w, 12.0 + name_h + 4.0 + 15.0 + 12.0);
     hits.device = card;
     c.round(card.x, card.y, card.w, card.h, 8.0, C_WHITE);
-    c.round_line(card.x + 0.5, card.y + 0.5, card.w - 1.0, card.h - 1.0, 8.0, C_LINE, 1.0);
+    // 没连上时这张卡就是去连接的入口，鼠标上来给个蓝边提示能点
+    let hot_entry = !connected && hover == H_DEVICE;
+    c.round_line(
+        card.x + 0.5,
+        card.y + 0.5,
+        card.w - 1.0,
+        card.h - 1.0,
+        8.0,
+        if hot_entry { C_ACCENT } else { C_LINE },
+        if hot_entry { 1.5 } else { 1.0 },
+    );
     let dot = if connected {
         C_OK
     } else if phase == 1 {
@@ -1327,7 +1369,8 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     } else if phase == 1 {
         "正在连接…".to_string()
     } else {
-        "扫码后连接".to_string()
+        // 左栏这儿没有码可扫，别说「扫码后连接」，就是点一下去连接页
+        "点一下去连接".to_string()
     };
     let sub_y = card.y + 12.0 + name_h + 4.0;
     let sub_w = if connected { name_w - 46.0 } else { name_w };
@@ -1655,12 +1698,19 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         c.fill(side_w, col_top, col_x - side_w, foot_y - col_top, C_WHITE);
         c.fill(col_x, col_top, 1.0, foot_y - col_top, C_LINE);
 
-        let subs = ["常规", "设备互联"];
+        let subs = ["常规", "设备互联", "账号", "通知图标", "诊断", "关于"];
         for (i, label) in subs.iter().enumerate() {
             let r = Rect::new(side_w + 10.0, col_top + 14.0 + i as f32 * 40.0, col_x - side_w - 20.0, 34.0);
             hits.sub[i] = r;
             let sel = sub == i as u8;
-            let hot = hover == H_SUB0 + i as u8;
+            let hot = hover == match i {
+                0 => H_SUB0,
+                1 => H_SUB1,
+                2 => H_SUB2,
+                3 => H_SUB3,
+                4 => H_SUB4,
+                _ => H_SUB5,
+            };
             if sel {
                 c.round(r.x, r.y, r.w, r.h, 8.0, C_SOFT);
             } else if hot {
@@ -1796,8 +1846,18 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 true,
                 false,
             );
-        } else {
-            // 设备互联：官方那五项接力能力，开哪项手机才推哪项。文案照官方客户端写
+        } else if sub == 1 {
+            // 设备互联：官方那五项接力能力，开哪项手机才推哪项。文案照官方客户端写。
+            // 这一页内容比窗口高，整段跟着滚轮走；上下裁到内容区，别画到工具栏和状态栏上
+            let col_top0 = col_top;
+            let off = *app.set_scroll.lock().unwrap();
+            c.clip(
+                col_x - 6.0,
+                col_top0 - 6.0,
+                vw - col_x + 12.0,
+                (foot_y + 6.0) - (col_top0 - 6.0),
+            );
+            let col_top = col_top0 - off;
             c.left("设备互联", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
             c.left("只影响这台电脑，拨动开关立刻同步给手机", px, col_top + 32.0, pw, 16.0, 10.0, false, C_MUTE);
 
@@ -1917,10 +1977,27 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 y += hs[i];
             }
 
-            // 账号单独成一张卡：它跟上面五项接力能力不是一类东西，不往同一张卡里塞
-            let ay = card.y + card.h + 34.0;
-            c.left("账号", px, ay - 22.0, pw, 18.0, 12.5, true, C_TEXT);
-            let acard = Rect::new(px, ay, pw, 74.0);
+            // 这一页有多长交给滚轮：底边含滚动偏移，减回去才是全文高度
+            let total = card.y + card.h + off - col_top0 + 14.0;
+            let view = foot_y - col_top0 + 6.0;
+            *app.set_limit.lock().unwrap() = (total - view).max(0.0);
+            c.unclip();
+        } else if sub == 2 {
+            // 账号：登录之后同一 WLAN 下能直接连上你账号里的设备
+            c.left("账号", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
+            c.left(
+                "登录 vivo 账号后，同一 WLAN 下的设备能直接连上，不用每次扫码",
+                px,
+                col_top + 32.0,
+                pw,
+                16.0,
+                10.0,
+                false,
+                C_MUTE,
+            );
+            let tx = px + 12.0 + 26.0 + 10.0;
+            let tw = pw - 12.0 - 26.0 - 10.0 - 12.0 - 46.0;
+            let acard = Rect::new(px, col_top + 56.0, pw, 74.0);
             c.round(acard.x, acard.y, acard.w, acard.h, 10.0, C_WHITE);
             c.round_line(
                 acard.x + 0.5,
@@ -1943,7 +2020,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 if acct_logged {
                     "启动时若同一 WLAN 下有你账号里的设备，直接连上去，不用再扫码"
                 } else {
-                    "需要先在设备卡上方登录 vivo 账号；没登录时这项不起作用"
+                    "需要先登录 vivo 账号；没登录时这项不起作用"
                 },
                 tx,
                 acard.y + 31.0,
@@ -1960,12 +2037,23 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             let r = Rect::new(acard.x + acard.w - 12.0 - 40.0, acard.y + 14.0, 40.0, 22.0);
             hits.auto_sw = r;
             sw_pill(c, r, acct_on, acct_logged);
-
+        } else if sub == 3 {
             // 通知图标：手机上那条通知左边是什么图，电脑就显示什么图。图是现从手机取的、
             // 存在程序目录里，这里告诉用户存了多少张、能一键清掉
-            let iy = acard.y + acard.h + 34.0;
-            c.left("通知图标", px, iy - 22.0, pw, 18.0, 12.5, true, C_TEXT);
-            let icard = Rect::new(px, iy, pw, 74.0);
+            c.left("通知图标", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
+            c.left(
+                "手机那条通知左边是什么图，电脑上就显示什么图",
+                px,
+                col_top + 32.0,
+                pw,
+                16.0,
+                10.0,
+                false,
+                C_MUTE,
+            );
+            let tx = px + 12.0 + 26.0 + 10.0;
+            let tw = pw - 12.0 - 26.0 - 10.0 - 12.0 - 46.0;
+            let icard = Rect::new(px, col_top + 56.0, pw, 74.0);
             c.round(icard.x, icard.y, icard.w, icard.h, 10.0, C_WHITE);
             c.round_line(
                 icard.x + 0.5,
@@ -2006,6 +2094,199 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 hits.icon_clear =
                     Rect::new(icard.x + icard.w - 12.0 - 56.0, icard.y + 14.0, 56.0, 22.0);
                 btn_ghost(c, hits.icon_clear, "清空", hover == H_ICON_CLEAR, false);
+            }
+        } else if sub == 4 {
+            // 诊断：官方客户端跑过之后端口可能还被它占着，这里现查一遍，出问题好定位
+            c.left("诊断", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
+            c.left(
+                "本机端口、官方客户端、到手机的通道，接力不稳时先看这里",
+                px,
+                col_top + 32.0,
+                pw,
+                16.0,
+                10.0,
+                false,
+                C_MUTE,
+            );
+            let lines = app.diag.lock().map(|g| g.clone()).unwrap_or_default();
+            // 值可能长（网卡硬件名就是一长串），先量出每行多高，卡片高度按实际算
+            let vw = pw - 128.0 - 12.0;
+            let mut rh: Vec<f32> = Vec::new();
+            for (_, val, lv) in lines.iter() {
+                rh.push(c.wrap_h(val, 10.5, *lv != 0, vw).max(20.0) + 6.0);
+            }
+            let body_h: f32 = if lines.is_empty() {
+                24.0
+            } else {
+                rh.iter().sum()
+            };
+            let dcard = Rect::new(px, col_top + 56.0, pw, 16.0 + body_h + 10.0);
+            c.round(dcard.x, dcard.y, dcard.w, dcard.h, 10.0, C_WHITE);
+            c.round_line(
+                dcard.x + 0.5,
+                dcard.y + 0.5,
+                dcard.w - 1.0,
+                dcard.h - 1.0,
+                10.0,
+                C_LINE,
+                1.0,
+            );
+            let db = Rect::new(dcard.x + dcard.w - 12.0 - 56.0, dcard.y + 12.0, 56.0, 22.0);
+            hits.diag = db;
+            btn_ghost(c, db, "检查", hover == H_DIAG, false);
+            if lines.is_empty() {
+                c.text(
+                    "点右上「检查」，看本机 8903/8904 被谁占着、官方客户端在不在跑、到手机的通道通不通",
+                    dcard.x + 14.0,
+                    dcard.y + 13.0,
+                    dcard.w - 24.0 - 64.0,
+                    24.0,
+                    10.5,
+                    false,
+                    C_MUTE,
+                    AL_LEFT,
+                    VA_TOP,
+                    true,
+                    false,
+                );
+            } else {
+                let mut ly = dcard.y + 14.0;
+                for (i, (k, val, lv)) in lines.iter().enumerate() {
+                    let hh = rh[i] - 6.0;
+                    c.left(k, dcard.x + 14.0, ly, 108.0, hh, 10.5, false, C_MUTE);
+                    let col = match lv {
+                        0 => C_DIM,
+                        1 => C_WARN,
+                        _ => C_ERR,
+                    };
+                    c.text(
+                        val,
+                        dcard.x + 128.0,
+                        ly,
+                        vw,
+                        hh,
+                        10.5,
+                        *lv != 0,
+                        col,
+                        AL_LEFT,
+                        VA_TOP,
+                        true,
+                        false,
+                    );
+                    ly += rh[i];
+                }
+            }
+            c.text(
+                "「手机 10191」那一项会向手机发一次连接试探，不影响正在用的接力。",
+                px,
+                dcard.y + dcard.h + 12.0,
+                pw,
+                32.0,
+                9.5,
+                false,
+                C_MUTE,
+                AL_LEFT,
+                VA_TOP,
+                true,
+                false,
+            );
+        } else {
+            // 关于：这个程序是什么、用什么写的
+            c.left("关于", px, col_top + 10.0, pw, 20.0, 12.5, true, C_TEXT);
+            c.left(
+                "这个程序是什么、用什么写的",
+                px,
+                col_top + 32.0,
+                pw,
+                16.0,
+                10.0,
+                false,
+                C_MUTE,
+            );
+
+            let acard = Rect::new(px, col_top + 56.0, pw, 86.0);
+            c.round(acard.x, acard.y, acard.w, acard.h, 10.0, C_WHITE);
+            c.round_line(
+                acard.x + 0.5,
+                acard.y + 0.5,
+                acard.w - 1.0,
+                acard.h - 1.0,
+                10.0,
+                C_LINE,
+                1.0,
+            );
+            let badge = Rect::new(acard.x + 14.0, acard.y + 14.0, 34.0, 34.0);
+            c.round(badge.x, badge.y, badge.w, badge.h, 9.0, C_ACCENT_SOFT);
+            c.center("V", badge.x, badge.y, badge.w, badge.h, 16.0, true, C_ACCENT);
+            c.left("vdrop", acard.x + 60.0, acard.y + 13.0, 240.0, 22.0, 14.0, true, C_TEXT);
+            c.text(
+                env!("CARGO_PKG_VERSION"),
+                acard.x,
+                acard.y + 16.0,
+                acard.w - 14.0,
+                20.0,
+                10.0,
+                false,
+                C_MUTE,
+                AL_RIGHT,
+                VA_TOP,
+                false,
+                false,
+            );
+            c.text(
+                "vivo 办公套件的极简复刻：手机的通知、复制的文字、传过来的文件，在电脑上直接处理，一个 exe 就够。",
+                acard.x + 60.0,
+                acard.y + 40.0,
+                acard.w - 60.0 - 14.0,
+                40.0,
+                10.0,
+                false,
+                C_MUTE,
+                AL_LEFT,
+                VA_TOP,
+                true,
+                false,
+            );
+
+            let ky = acard.y + acard.h + 36.0;
+            c.left("用到的库", px, ky - 24.0, pw, 18.0, 12.5, true, C_TEXT);
+            let libs: [(&str, &str); 6] = [
+                ("windows / windows-sys", "直接调 Win32：窗口、托盘、局域网、系统通知"),
+                ("Direct2D · DirectWrite", "界面全部自绘，没有用任何 UI 框架"),
+                ("rustls", "TLS，接受手机的自签证书"),
+                ("serde_json", "和手机之间的帧都是 JSON"),
+                ("rsa · aes · cbc · md-5 · base64", "登录、握手和令牌解码"),
+                ("qrcode", "扫码登录的二维码"),
+            ];
+            let kcard = Rect::new(px, ky, pw, 16.0 + libs.len() as f32 * 26.0 + 10.0);
+            c.round(kcard.x, kcard.y, kcard.w, kcard.h, 10.0, C_WHITE);
+            c.round_line(
+                kcard.x + 0.5,
+                kcard.y + 0.5,
+                kcard.w - 1.0,
+                kcard.h - 1.0,
+                10.0,
+                C_LINE,
+                1.0,
+            );
+            let mut ly = kcard.y + 12.0;
+            for (name, use_it) in libs {
+                c.left(name, kcard.x + 14.0, ly, 210.0, 22.0, 10.0, true, C_TEXT);
+                c.text(
+                    use_it,
+                    kcard.x + 230.0,
+                    ly,
+                    kcard.w - 244.0,
+                    22.0,
+                    10.0,
+                    false,
+                    C_MUTE,
+                    AL_LEFT,
+                    VA_TOP,
+                    true,
+                    false,
+                );
+                ly += 26.0;
             }
         }
     } else {
@@ -2651,6 +2932,177 @@ unsafe fn add_tray(hwnd: HWND) {
     Shell_NotifyIconW(NIM_ADD, &mut nid);
 }
 
+/// 某个 PID 的 exe 文件名，拿不到就写「?」
+unsafe fn proc_name(pid: u32) -> String {
+    if pid == 0 {
+        return "系统".to_string();
+    }
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if h.is_null() {
+        return "?".to_string();
+    }
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+    CloseHandle(h);
+    if ok == 0 {
+        return "?".to_string();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    Path::new(&full)
+        .file_name()
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or(full)
+}
+
+/// 本机有哪些进程在监听这个 TCP 端口，返回「exe(PID)」。空 = 没人占
+unsafe fn port_owners(port: u16) -> Vec<String> {
+    let af: u32 = 2; // AF_INET
+    let mut size: u32 = 0;
+    GetExtendedTcpTable(
+        std::ptr::null_mut(),
+        &mut size,
+        0,
+        af,
+        TCP_TABLE_OWNER_PID_LISTENER,
+        0,
+    );
+    if size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    let rc = GetExtendedTcpTable(
+        buf.as_mut_ptr() as *mut _,
+        &mut size,
+        0,
+        af,
+        TCP_TABLE_OWNER_PID_LISTENER,
+        0,
+    );
+    if rc != 0 {
+        return Vec::new();
+    }
+    let n = *(buf.as_ptr() as *const u32) as usize;
+    let rows = buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID;
+    let mut out = Vec::new();
+    for i in 0..n {
+        let r = &*rows.add(i);
+        let p = u16::from_be((r.dwLocalPort & 0xffff) as u16);
+        if p != port {
+            continue;
+        }
+        out.push(format!("{}({})", proc_name(r.dwOwningPid), r.dwOwningPid));
+    }
+    out
+}
+
+/// 官方客户端（pcsuite）现在有没有进程在跑
+unsafe fn official_procs() -> Vec<String> {
+    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if snap == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut e: PROCESSENTRY32W = std::mem::zeroed();
+    e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut out = Vec::new();
+    if Process32FirstW(snap, &mut e) != 0 {
+        loop {
+            let end = e.szExeFile.iter().position(|&x| x == 0).unwrap_or(0);
+            let name = String::from_utf16_lossy(&e.szExeFile[..end]);
+            let low = name.to_ascii_lowercase();
+            if low.contains("pcsuite") {
+                out.push(format!("{name}({})", e.th32ProcessID));
+            }
+            if Process32NextW(snap, &mut e) == 0 {
+                break;
+            }
+        }
+    }
+    CloseHandle(snap);
+    out
+}
+
+/// 现算一遍诊断：端口、官方客户端、到手机、手机叫醒端口
+fn diag_collect(sh: &engine::Shared) -> Vec<(String, String, u8)> {
+    let mut v: Vec<(String, String, u8)> = Vec::new();
+    unsafe {
+        // 这两个是官方客户端在 PC 侧的 relay 端口，被它占着时手机可能把接力推给它
+        for port in [8904u16, 8903] {
+            let who = port_owners(port);
+            if who.is_empty() {
+                v.push((format!("本机 {port}"), "空闲".to_string(), 0));
+            } else {
+                v.push((format!("本机 {port}"), format!("被 {} 占着", who.join("、")), 2));
+            }
+        }
+        let off = official_procs();
+        if off.is_empty() {
+            v.push(("官方客户端".to_string(), "没在运行".to_string(), 0));
+        } else {
+            v.push((
+                "官方客户端".to_string(),
+                format!("在运行：{}", off.join("、")),
+                1,
+            ));
+        }
+    }
+    let ip = sh.ip.lock().map(|x| x.clone()).unwrap_or_default();
+    let (nic, nic_hw, nic_ip) = engine::lan_iface(&ip);
+    if nic_ip.is_empty() {
+        v.push(("网络".to_string(), "没认出来".to_string(), 2));
+    } else {
+        // 左边那串是 Windows 的网络连接名（WLAN 之类），后面跟上网卡硬件名，一眼能对上设备管理器
+        let mut parts: Vec<String> = Vec::new();
+        if !nic.is_empty() {
+            parts.push(nic.clone());
+        }
+        if !nic_hw.is_empty() && nic_hw != nic {
+            parts.push(nic_hw);
+        }
+        parts.push(nic_ip.clone());
+        v.push(("网络".to_string(), parts.join(" · "), 0));
+    }
+    if ip.is_empty() {
+        v.push(("到手机".to_string(), "没连".to_string(), 2));
+        v.push((
+            "手机 10191".to_string(),
+            "没连手机，先连上再看".to_string(),
+            1,
+        ));
+    } else {
+        v.push(("到手机".to_string(), format!("已连 {ip}"), 0));
+        if engine::probe_phone(&ip) {
+            v.push(("手机 10191".to_string(), "应答".to_string(), 0));
+        } else {
+            v.push((
+                "手机 10191".to_string(),
+                "连不上：手机没开设备互联，或不在同一网络".to_string(),
+                2,
+            ));
+        }
+    }
+    v.push((
+        "vdrop 自身".to_string(),
+        "不监听端口；主动连手机 10380，连接靠这条长连接保持".to_string(),
+        0,
+    ));
+    v
+}
+
+/// 重启自己：旧进程先退，新进程隔一秒再起，避免两个实例撞单实例锁。
+/// 用 cmd 的 timeout 做延时，窗口不显示
+fn restart_app() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let line = format!("timeout /t 1 /nobreak >nul & start \"\" \"{}\"", exe.display());
+    let _ = std::process::Command::new("cmd")
+        .arg("/c")
+        .arg(line)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
 unsafe fn tray_menu(app_ptr: *mut App) {
     let app = &*app_ptr;
     let menu = CreatePopupMenu();
@@ -2658,10 +3110,12 @@ unsafe fn tray_menu(app_ptr: *mut App) {
     let m2 = wide("发送文件到手机…");
     let m3 = wide("打开接收目录");
     let m4 = wide("退出");
+    let m5 = wide("重启应用");
     AppendMenuW(menu, MF_STRING, 1, m1.as_ptr());
     AppendMenuW(menu, MF_STRING, 2, m2.as_ptr());
     AppendMenuW(menu, MF_STRING, 3, m3.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    AppendMenuW(menu, MF_STRING, 5, m5.as_ptr());
     AppendMenuW(menu, MF_STRING, 4, m4.as_ptr());
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
@@ -2680,6 +3134,11 @@ unsafe fn tray_menu(app_ptr: *mut App) {
             do_send(app_ptr, files);
         }
         3 => open_recv_dir(app),
+        // 官方客户端跑过之后端口可能被它占着，重启一次能把连接状态理干净
+        5 => {
+            restart_app();
+            PostQuitMessage(0);
+        }
         4 => PostQuitMessage(0),
         _ => {}
     }
@@ -4224,6 +4683,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 confirm: Mutex::new(false),
                 confirm_rows: Mutex::new(false),
                 acct_menu: Mutex::new(false),
+                diag: Mutex::new(Vec::new()),
+                set_scroll: Mutex::new(0.0),
+                set_limit: Mutex::new(0.0),
             });
             let leaked = Box::into_raw(app);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, leaked as isize);
@@ -4512,7 +4974,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let app = &*app_ptr;
-            if *app.page.lock().unwrap() != 2 {
+            let page = *app.page.lock().unwrap();
+            // 设置页的设备互联比窗口高，底下那张诊断要能滚到
+            if page == 1 {
+                if *app.set_sub.lock().unwrap() != 1 {
+                    return 0;
+                }
+                let delta = ((wp >> 16) & 0xffff) as i16 as i32;
+                let notches = delta as f32 / 120.0;
+                let mut lines: u32 = 3;
+                unsafe {
+                    SystemParametersInfoW(
+                        SPI_GETWHEELSCROLLLINES,
+                        0,
+                        &mut lines as *mut u32 as *mut core::ffi::c_void,
+                        0,
+                    );
+                }
+                let step = 22.0 * (lines.clamp(1, 20)) as f32;
+                let limit = *app.set_limit.lock().unwrap();
+                let mut sc = app.set_scroll.lock().unwrap();
+                *sc = (*sc - notches * step).clamp(0.0, limit);
+                drop(sc);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
+            if page != 2 {
                 return 0;
             }
             let delta = ((wp >> 16) & 0xffff) as i16 as i32;
@@ -4702,6 +5189,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
+            H_DEVICE => {
+                // 已连接时这张卡是「点开看设备信息」；没连上时它就是入口，点了去连接设备页
+                let connected = app.sh.st.lock().map(|g| g.phase == 2).unwrap_or(false);
+                if !connected {
+                    *app.page.lock().unwrap() = 3;
+                    *app.login_tab.lock().unwrap() = 0;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
             H_QR => {
                     {
                         let mut g = app.sh.st.lock().unwrap();
@@ -4720,8 +5216,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 H_CHG0 => open_name_dialog(app_ptr),
                 H_CHG1 => open_picker(app_ptr, PickMode::Local),
                 H_CHG2 => open_picker(app_ptr, PickMode::Phone),
-                H_SUB0 | H_SUB1 => {
-                    *app.set_sub.lock().unwrap() = hits_id - H_SUB0;
+                H_SUB0 | H_SUB1 | H_SUB2 | H_SUB3 | H_SUB4 | H_SUB5 => {
+                    *app.set_sub.lock().unwrap() = match hits_id {
+                        H_SUB0 => 0,
+                        H_SUB1 => 1,
+                        H_SUB2 => 2,
+                        H_SUB3 => 3,
+                        H_SUB4 => 4,
+                        _ => 5,
+                    };
+                    // 换页从顶上开始看
+                    *app.set_scroll.lock().unwrap() = 0.0;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_CONN0 | H_CONN1 | H_CONN2 | H_CONN3 => {
@@ -4831,6 +5336,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             format!("已清掉 {n} 个通知图标")
                         } else {
                             "图标缓存本来就是空的".to_string()
+                        },
+                    );
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_DIAG => {
+                    let lines = diag_collect(&app.sh);
+                    let bad = lines.iter().filter(|x| x.2 == 2).count();
+                    *app.diag.lock().unwrap() = lines;
+                    set_tip(
+                        app,
+                        if bad > 0 {
+                            format!("检查完了，{bad} 项有问题")
+                        } else {
+                            "检查完了，都对得上".to_string()
                         },
                     );
                     InvalidateRect(hwnd, std::ptr::null(), 0);
