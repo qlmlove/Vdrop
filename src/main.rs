@@ -1205,7 +1205,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let vw = (rpw as f32 / dpi_k).max(600.0);
     let vh = (rph as f32 / dpi_k).max(420.0);
     let foot_y = vh - FOOT_BAR_H;
-    let font_no = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
+    let font_no = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_DEFAULT);
     let fsc = (font_no / engine::FONT_BASE).max(0.5);
     // 字号调大时侧栏跟着加宽，设备名和 IP 才有地方放
     let side_w = SIDE_W + (fsc - 1.0) * 200.0;
@@ -1739,7 +1739,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 let y = card.y + used;
                 c.fill(card.x + 14.0, y, card.w - 28.0, 1.0, C_SOFT);
                 c.left("界面字号", card.x + 14.0, y + 12.0, card.w - 90.0, 16.0, 10.0, false, C_MUTE);
-                let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
+                let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_DEFAULT);
                 let bx = card.x + 14.0;
                 let by = y + 32.0;
                 let bh = 26.0 * fsc;
@@ -1771,7 +1771,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
                 );
                 c.center("+", hits.fs[2].x, by, w1, bh, 14.0, false, C_TEXT);
                 c.left(
-                    "每点一次一级，点中间的数字回到 12 号",
+                    "每点一次一级，点中间的数字回到 14 号",
                     bx,
                     by + bh + 6.0,
                     card.w - 28.0,
@@ -2409,7 +2409,7 @@ unsafe fn paint_main(app: &mut App) {
         c.resize(pw, ph);
         // 设置里选的字号在这一处生效，界面里所有文字都按它整体缩放
         c.set_fscale(
-            app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE) / engine::FONT_BASE,
+            app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_DEFAULT) / engine::FONT_BASE,
         );
         let mut hits = Hits::default();
         if c.begin(C_WHITE) {
@@ -4161,7 +4161,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (1.0, 1.0)
             } else {
                 let a = &*app_ptr;
-                let f = a.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
+                let f = a.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_DEFAULT);
                 (a.dpi as f32 / 96.0, (f / engine::FONT_BASE).max(0.5))
             };
             mmi.ptMinTrackSize.x = ((LOG_W + (fsc - 1.0) * 200.0) * scale).round() as i32;
@@ -4920,12 +4920,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 id if id >= H_FS0 && id < H_FS0 + 3 => {
-                    let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_BASE);
+                    let cur = app.sh.cfg.lock().map(|g| g.font).unwrap_or(engine::FONT_DEFAULT);
                     let next = match id - H_FS0 {
-                        // 一次一级，最小 9 号、最大 22 号
+                        // 一次一级，最小 9 号、最大 21.6 号（=基准的 1.8 倍）
                         0 => (cur - 1.0).max(engine::FONT_BASE * 0.75),
                         2 => (cur + 1.0).min(engine::FONT_BASE * 1.80),
-                        _ => engine::FONT_BASE,
+                        _ => engine::FONT_DEFAULT,
                     };
                     // 收一下浮点误差，别存出 12.00000023841858 这种
                     let v = (next * 10.0).round() / 10.0;

@@ -4079,12 +4079,15 @@ pub struct Config {
     /// 上次连上的手机：地址和设备名。会话 token 不落盘——每次连接现取
     pub last_ip: String,
     pub last_name: String,
-    /// 界面基准字号（号）：12 是标准，界面上其他文字都按 font/12 等比缩放
+    /// 界面基准字号（号）：14 是默认，界面上其他文字都按 font/FONT_BASE 等比缩放
     pub font: f32,
 }
 
-/// 界面基准字号的标准值，1.0 倍就是它
+/// 界面基准字号的 1.0 倍基准值，缩放比按它算
 pub const FONT_BASE: f32 = 12.0;
+
+/// 新装/没配过时的界面字号。调到 14 是因为 12 号在这个界面偏小
+pub const FONT_DEFAULT: f32 = 14.0;
 
 pub fn data_dir() -> std::path::PathBuf {
     std::env::current_exe()
@@ -4240,7 +4243,7 @@ impl Config {
             no_confirm: false,
             last_ip: String::new(),
             last_name: String::new(),
-            font: FONT_BASE,
+            font: FONT_DEFAULT,
         };
         let mut need_save = false;
         if let Ok(s) = std::fs::read_to_string(data_dir().join("config.json")) {
