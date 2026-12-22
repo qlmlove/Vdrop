@@ -1,5 +1,7 @@
 /dist
 /target
+# 项目简介页面是单独一个仓库，主仓库当它不存在
+/site
 vdrop_ui.log
 
 config.json
