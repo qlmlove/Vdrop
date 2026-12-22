@@ -2791,17 +2791,26 @@ fn send_clipboard(sh: &Arc<Shared>, text: &str) {
         shards.push(cur);
     }
     let total = shards.len();
-    for (i, part) in shards.iter().enumerate() {
-        let body = serde_json::json!({
-            "msgId": id,
-            "currentShard": i + 1,
-            "total": total,
-            "shardValue": part,
-        });
+    if total <= 1 {
+        // 只有一片就不要套分片信封：手机端收到 {"msgId":...} 这种结构不会拆，
+        // 会把整段 JSON 原样写进剪贴板。短文本直接推纯文本。
         sh.outbox
             .lock()
             .unwrap()
-            .push(format!("CLIPBOARD_TEXT:{body}"));
+            .push(format!("CLIPBOARD_TEXT:{text}"));
+    } else {
+        for (i, part) in shards.iter().enumerate() {
+            let body = serde_json::json!({
+                "msgId": id,
+                "currentShard": i + 1,
+                "total": total,
+                "shardValue": part,
+            });
+            sh.outbox
+                .lock()
+                .unwrap()
+                .push(format!("CLIPBOARD_TEXT:{body}"));
+        }
     }
     log(&format!(
         "[relay] 电脑剪贴板推给手机，{} 字，{} 片",

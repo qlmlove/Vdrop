@@ -665,7 +665,42 @@ PC 侧是客户端：主动向手机的 10380 发 TCP 连接，内核给这条�
 
 ---
 
-## 附：依据
+## 18. 剪贴板分片信封：两个方向不对称（2026-12-22，已实施 2026.12.102）
+
+### 18.1 现象
+
+电脑上复制一段短文本（当时是 `file:///C:/Users/…/vdrop` 这样一条路径），手机上粘出来的是：
+
+```
+{"currentShard":1,"msgId":"289ad4f885a53e1a","shardValue":"file:///C:/Users/…/vdrop","total":1}
+```
+
+### 18.2 原因
+
+`send_clipboard()` 把文本切成 ≤ 60,000 字节的片之后，**不判断片数就一律套信封**：
+
+```
+CLIPBOARD_TEXT:{"msgId":..,"currentShard":i+1,"total":n,"shardValue":"该片"}
+```
+
+一片的短文本也变成 `total:1` 的信封发出去。手机端（官方办公套件）收到后不按信封拆，把整段 JSON 当正文写进剪贴板，于是粘出来是一坨 JSON。
+
+### 18.3 协议事实：两个方向不对称
+
+- **手机 → 电脑**：`CLIPBOARD_TEXT:` 后面既可能是信封（vdrop 取 `shardValue`），也可能是纯文本原样。两种都收，这条一直工作正常。
+- **电脑 → 手机**：手机端不做信封解析。发信封，用户就拿到信封本身。
+
+所以「官方也用信封」这件事只在手机→电脑这个方向成立，不能顺推。
+
+### 18.4 修复口径
+
+只有真的要分片（> 60,000 字节，`shards.len() > 1`）才套信封；单片直接 `CLIPBOARD_TEXT:{原文}`。
+
+### 18.5 未验证
+
+多片（> 60 KB）经信封发给手机后能否被正确拼接，还没有实测。短文本这条路径已按「官方直接推纯文本」对齐，可复现验证。
+
+
 
 - 本机取证：`app.asar` 内 `app-connection.js` / `components-connection.js` 源码、`PcsuiteConnectSDK.dll` 字符串、`log/websocketsdk_log` 与 `log/conn_service_log` 会话记录、`Get-NetTCPConnection` 端口归属
 - asar 索引解析：前 12 字节 `<III`（`4 / pickle长度 / json长度`），json 从偏移 16 起，`base = 16 + json_len` 4 字节对齐；条目 `offset` / `size` 是**字符串**，要 `int()`。按这个正确解析后，`get_notification_icon` 命中 `child-window.js`、`module-share-preview.js` 等文件；提取脚本与结果在 `_分析工具\asar_icon.py`、`icon_logic.txt`
