@@ -366,11 +366,9 @@ struct App {
     /// 「来自手机链接」那个通知小窗，同一时间只留一个
     link_toast: Mutex<HWND>,
     /// 状态栏就这一句话。谁有消息就写这里，后写的直接盖掉先写的，
-    /// 不再分「提示」和「通知」两套、也不存在谁压着谁
+    /// 不再分「提示」和「通知」两套、也不存在谁压着谁；写到下一句来之前一直挂着
     bar: Mutex<(String, u8)>,
-    /// 这句话是几点落下的；0 表示常驻
-    bar_ms: Mutex<u64>,
-    /// 状态栏那句话是什么时候发生的
+    /// 状态栏那句话是什么时候发生的（画的时候拼在句首）
     stamp: Mutex<String>,
     rows: Mutex<Vec<Row>>,
     recv_dir: PathBuf,
@@ -467,16 +465,15 @@ unsafe fn now_hhmmss() -> String {
 }
 
 /// 状态栏只有一个槽：把这句话写进去，盖掉上一句。
-/// kind 0 普通 / 1 成功 / 2 失败 / 3 进行中；sticky 为真时不按时间退场
-unsafe fn set_bar(app: &App, text: String, kind: u8, sticky: bool) {
+/// kind 0 普通 / 1 成功 / 2 失败 / 3 进行中
+unsafe fn set_bar(app: &App, text: String, kind: u8) {
     *app.bar.lock().unwrap() = (text, kind);
     *app.stamp.lock().unwrap() = now_hhmmss();
-    *app.bar_ms.lock().unwrap() = if sticky { 0 } else { now_ms() };
 }
 
-/// 状态栏提示：文字和发生时间一起写，6 秒后自己退场
+/// 状态栏提示：文字和发生时间一起写
 unsafe fn set_tip(app: &App, text: String) {
-    set_bar(app, text, 0, false);
+    set_bar(app, text, 0);
 }
 
 unsafe fn client_px(hwnd: HWND) -> (u32, u32) {
@@ -701,6 +698,41 @@ fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {
     });
 }
 
+/// 底部状态栏：两个页面共用一份，不然「连接设备」页会漏掉扫描进度和结果。
+/// 它只读 app.bar 这一个槽，槽里有什么就画什么，不排队、不计时
+fn draw_status_bar(app: &App, c: &mut Canvas, side_w: f32, vw: f32, vh: f32) {
+    let foot_y = vh - FOOT_BAR_H;
+    let (phase, msg) = status_of(app);
+    let cx = side_w + 20.0;
+    let cw = vw - side_w - 40.0;
+    c.fill(side_w, foot_y, vw - side_w, 1.0, C_LINE);
+    let (mut text, mut kind) = {
+        let g = app.bar.lock().unwrap();
+        (g.0.clone(), g.1)
+    };
+    if text.is_empty() && phase == 1 && !msg.is_empty() {
+        text = msg;
+        kind = 3;
+    }
+    if text.is_empty() {
+        return;
+    }
+    let col = match kind {
+        1 => C_OK,
+        2 => C_ERR,
+        3 => C_ACCENT,
+        _ => C_DIM,
+    };
+    let stamp = app.stamp.lock().map(|s| s.clone()).unwrap_or_default();
+    // 进行中的状态不加时间戳，看着更干净
+    let line = if kind == 3 || stamp.is_empty() {
+        text
+    } else {
+        format!("【{stamp}：{text}】")
+    };
+    c.left(&line, cx, foot_y + 2.0, cw, FOOT_BAR_H - 4.0, 10.5, false, col);
+}
+
 fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, vh: f32) {
     let hover = *app.hover.lock().unwrap();
     // 进这一页先把别处的命中区全清掉，免得点到看不见的按钮
@@ -823,7 +855,6 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
         if logged {
             // 已登录：同账号设备当场列在这里，不再要求先点一下「查看」
             let scan_busy = app.sh.scan_busy.load(Ordering::Relaxed);
-            let scan_note = app.sh.scan_note.lock().map(|s| s.clone()).unwrap_or_default();
             hits.scan = btn_r;
             btn_ghost(
                 c,
@@ -851,14 +882,17 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
             let devs = app.sh.devs.lock().map(|d| d.clone()).unwrap_or_default();
             let cur_ip = app.sh.ip.lock().map(|s| s.clone()).unwrap_or_default();
             if devs.is_empty() {
-                let msg: String = if scan_busy {
-                    "正在扫描 192.168.x.x 网段…（一般 2～6 秒）".into()
-                } else if !scan_note.is_empty() {
-                    scan_note.clone()
-                } else {
-                    "点「刷新设备列表」开始搜索".into()
-                };
-                c.left(&msg, card.x + 20.0, body_y + 6.0, row_w, 34.0, 10.5, false, C_MUTE);
+                // 扫描的进度和结果都走底部状态栏，这里只留一句静态引导
+                c.left(
+                    "点「刷新设备列表」重新搜索",
+                    card.x + 20.0,
+                    body_y + 6.0,
+                    row_w,
+                    18.0,
+                    10.5,
+                    false,
+                    C_MUTE,
+                );
             }
             for (i, d) in devs.iter().take(4).enumerate() {
                 let row = Rect::new(card.x + 20.0, body_y + i as f32 * 54.0, row_w, 48.0);
@@ -909,12 +943,6 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
                     ("连接", C_ACCENT)
                 };
                 c.center(bt, br.x, br.y, br.w, br.h, 9.5, true, bc);
-            }
-            // 列表非空时也把「上一轮什么时候扫完、几台」写在下面，
-            // 不然点了刷新盯着按钮也不知道有没有结束
-            if !devs.is_empty() && !scan_note.is_empty() && !scan_busy {
-                let ty = body_y + devs.len().min(4) as f32 * 54.0 + 2.0;
-                c.left(&scan_note, card.x + 20.0, ty, row_w, 32.0, 9.0, false, C_MUTE);
             }
         } else if (state == 2 || state == 6) && !scan.is_empty() {
             // 已经有码：码画在内容区，按钮原位换成「重新获取」
@@ -1080,7 +1108,6 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
         let all = app.sh.all_devs.lock().map(|d| d.clone()).unwrap_or_default();
         let cur_ip = app.sh.ip.lock().map(|s| s.clone()).unwrap_or_default();
         let scan_busy = app.sh.scan_busy.load(Ordering::Relaxed);
-        let scan_note = app.sh.scan_note.lock().map(|s| s.clone()).unwrap_or_default();
         hits.scan = btn_r;
         btn_primary(
             c,
@@ -1090,14 +1117,16 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
             hover == H_SCAN && !scan_busy,
         );
         if all.is_empty() {
-            let msg: String = if scan_busy {
-                "正在扫描 192.168.x.x 网段…（一般 2～6 秒）".into()
-            } else if !scan_note.is_empty() {
-                scan_note.clone()
-            } else {
-                "点按钮搜索同一网络里的 vivo 手机".into()
-            };
-            c.left(&msg, card.x + 20.0, body_y + 6.0, row_w, 34.0, 10.5, false, C_MUTE);
+            c.left(
+                "点按钮搜索同一网络里的 vivo 手机",
+                card.x + 20.0,
+                body_y + 6.0,
+                row_w,
+                18.0,
+                10.5,
+                false,
+                C_MUTE,
+            );
         }
         for (i, d) in all.iter().take(4).enumerate() {
             let row = Rect::new(card.x + 20.0, body_y + i as f32 * 54.0, row_w, 48.0);
@@ -1147,12 +1176,7 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
             c.center(bt, br.x, br.y, br.w, br.h, 9.5, true, bc);
         }
         if !all.is_empty() {
-            let mut ty = body_y + all.len().min(4) as f32 * 54.0 + 4.0;
-            // 列表有内容也要说清「这一轮扫完没、几台」，否则点了搜索只能干等
-            if !scan_busy && !scan_note.is_empty() {
-                c.left(&scan_note, card.x + 20.0, ty, row_w, 30.0, 9.0, false, C_MUTE);
-                ty += 22.0;
-            }
+            let ty = body_y + all.len().min(4) as f32 * 54.0 + 4.0;
             c.left(
                 "「本账号」的设备点连接手机不弹确认；「其他账号」的设备要在对方手机上点一次允许",
                 card.x + 20.0,
@@ -1165,12 +1189,14 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
             );
         }
     }
+    // 这一页也要有状态栏：扫描的进度和结果都在那儿
+    draw_status_bar(app, c, side_w, vw, vh);
 }
 
 fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     let hover = *app.hover.lock().unwrap();
     let page = *app.page.lock().unwrap();
-    let (phase, msg) = status_of(app);
+    let (phase, _msg) = status_of(app);
     let connected = phase == 2;
     // 窗口能拖边改大小：所有布局都按当前客户区现算，不再写死 720×560
     // 注意单位：绘制坐标是 DIP（D2D 目标按 dpi 设过 DPI，1 DIP = dpi/96 像素），
@@ -2197,31 +2223,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
 
     // 状态栏：槽里有话就画那句话；槽空着的时候，连接中就把「正在连接 X…」显示出来。
     // 这样它既不占着槽把别的消息挡住，也一直看得见
-    c.fill(side_w, foot_y, vw - side_w, 1.0, C_LINE);
-    let (mut text, mut kind) = {
-        let g = app.bar.lock().unwrap();
-        (g.0.clone(), g.1)
-    };
-    if text.is_empty() && phase == 1 && !msg.is_empty() {
-        text = msg;
-        kind = 3;
-    }
-    if !text.is_empty() {
-        let col = match kind {
-            1 => C_OK,
-            2 => C_ERR,
-            3 => C_ACCENT,
-            _ => C_DIM,
-        };
-        let stamp = app.stamp.lock().map(|s| s.clone()).unwrap_or_default();
-        // 进行中的状态不加时间戳，看着更干净
-        let line = if kind == 3 || stamp.is_empty() {
-            text
-        } else {
-            format!("【{stamp}：{text}】")
-        };
-        c.left(&line, cx, foot_y, cw, FOOT_BAR_H, 10.5, false, col);
-    }
+    draw_status_bar(app, c, side_w, vw, vh);
 
     // 设备卡悬浮气泡
     if hover == H_DEVICE && connected {
@@ -4165,7 +4167,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 hit: Mutex::new(Hits::default()),
                 link_toast: Mutex::new(std::ptr::null_mut()),
                 bar: Mutex::new((String::new(), 0)),
-                bar_ms: Mutex::new(0),
                 stamp: Mutex::new(String::new()),
                 rows: Mutex::new(Vec::new()),
                 recv_dir: PathBuf::new(),
@@ -4259,16 +4260,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             if !app_ptr.is_null() {
                 let app = &mut *app_ptr;
-                // 1) 引擎那边有话就说：notice 是唯一的跨线程入口，谁先写谁先上
+                // 1) 引擎那边有话就说：notice 是唯一的跨线程入口，谁先写谁先上。
+                //    槽里空串只表示「没有新话」，不动已经挂着的那句
                 let pending = app.sh.notice.lock().unwrap().take();
                 if let Some((text, kind)) = pending {
-                    if text.is_empty() {
-                        set_bar(app, String::new(), 0, false);
-                        *app.bar_ms.lock().unwrap() = 0;
-                    } else {
-                        set_bar(app, text, kind, false);
+                    if !text.is_empty() {
+                        set_bar(app, text, kind);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 // 引擎要求重画（比如刚扫完局域网）
                 if app.sh.dirty.swap(false, Ordering::Relaxed) {
@@ -4298,19 +4297,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // 2) 连接状态不写状态栏：左侧设备卡的副标题（正在连接…/扫码后连接/IP）和
                 //    那个小圆点一直在显示它，状态栏只负责「一次性的一件事」
-                // 3) 消息留 6 秒就退场
-                {
-                    let born = *app.bar_ms.lock().unwrap();
-                    if born > 0 && now_ms().saturating_sub(born) > 6000 {
-                        let had = !app.bar.lock().unwrap().0.is_empty();
-                        *app.bar.lock().unwrap() = (String::new(), 0);
-                        *app.stamp.lock().unwrap() = String::new();
-                        *app.bar_ms.lock().unwrap() = 0;
-                        if had {
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
-                        }
-                    }
-                }
+                //    那句话一直挂着，直到下一条把它盖掉——不按时间自己消失
                 // [临时调试] 没手机时验证系统通知通道，验完删除
                 {
                     use std::sync::atomic::{AtomicBool, Ordering};
@@ -4971,7 +4958,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
             if files.is_empty() {
                 let app = &*app_ptr;
-                set_bar(app, "只支持拖入文件，不支持文件夹".into(), 2, false);
+                set_bar(app, "只支持拖入文件，不支持文件夹".into(), 2);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
@@ -4984,7 +4971,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ok = lp != 0;
             if !app_ptr.is_null() {
                 let app = &*app_ptr;
-                set_bar(app, shown, if ok { 1 } else { 2 }, false);
+                set_bar(app, shown, if ok { 1 } else { 2 });
                 let mut rows = app.rows.lock().unwrap();
                 for r in rows.iter_mut() {
                     if r.status == 0 {

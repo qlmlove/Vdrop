@@ -1,5 +1,7 @@
 1 ICON "vdrop.ico"
 
+// 版本号只写在 Cargo.toml 一处。下面四行的数值编译时会被 build.rs 用
+// CARGO_PKG_VERSION 覆盖掉（生成到 OUT_DIR 再交给 rc.exe），手工改这里没有意义
 1 VERSIONINFO
 FILEVERSION 2026,12,98,0
 PRODUCTVERSION 2026,12,98,0

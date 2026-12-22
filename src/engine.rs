@@ -88,8 +88,6 @@ pub struct Shared {
     pub all_devs: Mutex<Vec<LanDev>>,
     /// 局域网扫描是否在跑：按钮要变「搜索中…」并置灰，界面不能一直挂着「正在扫描」
     pub scan_busy: AtomicBool,
-    /// 最近一次扫描的收尾文案（几点扫完、几台），空表示还没扫过
-    pub scan_note: Mutex<String>,
     /// 引擎那边改了要显示的东西，界面下一圈重画
     pub dirty: AtomicBool,
     pub st: Mutex<State>,
@@ -221,7 +219,6 @@ impl Shared {
             devs: Mutex::new(seed_devs),
             all_devs: Mutex::new(Vec::new()),
             scan_busy: AtomicBool::new(false),
-            scan_note: Mutex::new(String::new()),
             dirty: AtomicBool::new(false),
             st: Mutex::new(State {
                 phase: 0,
@@ -3400,23 +3397,30 @@ fn local_base() -> Option<String> {
 /// 扫一遍局域网：谁在 10191 上应答，且回包证明是本账号的设备，才算一台可连的设备。
 /// 已登录账号时会多发一帧静默探路验身份（别人家的手机不会因此弹确认）；
 /// 没登录时退回只看端口连通。不调官方接口、不改配置。
-/// 扫描收尾：放开忙碌标志，写一句「几点扫完、几台」，界面据此从「搜索中」换成结果
+///
+/// 跟状态栏说一句话：就写进状态栏那一个槽，后写的直接盖掉先写的。
+/// 界面每一圈把它搬进状态栏，谁也不需要排队、不需要序号
+fn push_scan_msg(sh: &Arc<Shared>, text: &str, kind: u8) {
+    if let Ok(mut g) = sh.notice.lock() {
+        *g = Some((text.to_string(), kind));
+    }
+    sh.dirty.store(true, Ordering::Relaxed);
+}
+
+/// 扫描收尾：放开忙碌标志，把结果交给状态栏
+/// （时间戳由状态栏自己加，这里只说「扫到几台」，别写两遍时间）
 fn finish_scan(sh: &Arc<Shared>, n: usize, hint: &str) {
-    let t = now_stamp();
-    let hms = if t.len() >= 19 { &t[11..19] } else { t.as_str() };
     let head = if n == 0 {
-        format!("{hms} 扫完，0 台")
+        "一台都没扫到".to_string()
     } else {
-        format!("{hms} 扫完，{n} 台")
+        format!("扫到 {n} 台设备")
     };
     let note = if hint.is_empty() {
         head
     } else {
         format!("{head} · {hint}")
     };
-    if let Ok(mut g) = sh.scan_note.lock() {
-        *g = note;
-    }
+    push_scan_msg(sh, &note, 0);
     sh.scan_busy.store(false, Ordering::Relaxed);
     sh.dirty.store(true, Ordering::Relaxed);
 }
@@ -3426,12 +3430,12 @@ pub fn scan_lan(sh: Arc<Shared>) {
     if sh.scan_busy.swap(true, Ordering::Relaxed) {
         return;
     }
-    sh.dirty.store(true, Ordering::Relaxed);
+    push_scan_msg(&sh, "正在搜索局域网里的设备…", 3);
     std::thread::spawn(move || {
         let base = match local_base() {
             Some(b) => b,
             None => {
-                finish_scan(&sh, 0, "找不到本机网段，Wi-Fi 是不是断开或没连");
+                finish_scan(&sh, 0, "没找到本机网段，Wi-Fi 断了？");
                 return;
             }
         };
@@ -3494,7 +3498,7 @@ pub fn scan_lan(sh: Arc<Shared>) {
         if found.is_empty() {
             // 一台都没扫到（手机锁屏、App 在后台都会这样）：保留原来那条，别把列表清空
             log("[lan] 这一轮没扫到设备，保留原有列表");
-            finish_scan(&sh, 0, "手机锁屏、办公套件在后台、或不在同一个 Wi-Fi 下都会扫不到");
+            finish_scan(&sh, 0, "手机锁屏或在后台时扫不到");
             return;
         }
         let n = found.len();
@@ -3521,12 +3525,12 @@ pub fn scan_all(sh: Arc<Shared>) {
     if sh.scan_busy.swap(true, Ordering::Relaxed) {
         return;
     }
-    sh.dirty.store(true, Ordering::Relaxed);
+    push_scan_msg(&sh, "正在搜索局域网里的设备…", 3);
     std::thread::spawn(move || {
         let base = match local_base() {
             Some(b) => b,
             None => {
-                finish_scan(&sh, 0, "找不到本机网段，Wi-Fi 是不是断开或没连");
+                finish_scan(&sh, 0, "没找到本机网段，Wi-Fi 断了？");
                 return;
             }
         };
@@ -3589,7 +3593,7 @@ pub fn scan_all(sh: Arc<Shared>) {
             &sh,
             n,
             if n == 0 {
-                "同一个 Wi-Fi 下连自己的手机都没看到，先确认手机端办公套件开着"
+                "自己的手机都没看到，先看办公套件开着没"
             } else {
                 ""
             },

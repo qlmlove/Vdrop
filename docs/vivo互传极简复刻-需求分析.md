@@ -526,6 +526,44 @@ Select-String -Path vdrop\dist\Vdrop.log -Pattern '<- CLIPBOARD_TEXT|手机剪�
 
 ---
 
+## 15. 底部状态栏的实现口径（2026-12-22）
+
+状态栏这句「谁有消息谁写、界面照着画」被反复改坏过，这里把最终口径固定下来，改代码前先对照这一节。
+
+### 15.1 数据通路：只有一个槽
+
+| 角色 | 做什么 | 字段 |
+| --- | --- | --- |
+| 后台线程（扫描、连接、复制结果等） | 把「要显示什么」写进共享槽，后写覆盖先写 | `engine::Shared.notice: Mutex<Option<(String, u8)>>` |
+| 界面定时器（`WM_TIMER`，约 16ms 一圈） | `take()` 取走，有内容就搬进显示槽并 `InvalidateRect` | `App.bar: Mutex<(String, u8)>` + `App.stamp: Mutex<String>` |
+| 界面绘制 | 只读 `App.bar` 这一个槽，槽里有什么画什么 | `draw_status_bar()` |
+
+`kind` 只有四档：`0` 普通（灰 `C_DIM`）、`1` 成功（绿 `C_OK`）、`2` 失败（红 `C_ERR`）、`3` 进行中（蓝 `C_ACCENT`，不拼时间戳）。非 `3` 的句子前面拼 `【HH:MM:SS：文案】`，时间取 `App.stamp`，在 `set_bar` 写入那一刻定下来。
+
+**不要**再引入序号（`scan_msg_seq` + `scan_seq`）、定时退场（`bar_ms` + 6 秒）、待办队列这类机制。之前那套是为了解决「扫一圈不到一秒、界面可能看不见中间态」，结果是自己制造了两个 bug：序号消费块漏重绘、退场逻辑把刚写进去的结果一起抹掉。一句话写进槽里、下一句覆盖它，就够用。
+
+### 15.2 三个必须遵守的约束
+
+1. **两个绘制入口都要画**：`draw_main`（文件传输 / 任务接力页）和 `draw_login`（连接设备页）都要在末尾调用同一个 `draw_status_bar(app, c, side_w, vw, vh)`。连接设备页走 `draw_login` 并在 `page == 3` 分支 `return`，**它根本走不到 `draw_main` 尾部**——这是「点了刷新，状态栏什么都没有」的直接原因。
+2. **正文不插结果行**：搜索进度和结果只出现在状态栏，页面上只保留固定的引导语（列表为空时那句「点「刷新设备列表」重新搜索」）。用户明确否决过把结果写进页面正文的方案。
+3. **不要贴底画文字**：状态栏文字的矩形用 `y = foot_y + 2.0`、`h = FOOT_BAR_H - 4.0`（`FOOT_BAR_H = 30`）。把 `y` 直接给 `foot_y`、`h` 给满 30 时，文字矩形底边正好压在客户区底边上，实测这一帧的文字画不出来，而且同一帧里它后面的绘制也一起失效（`c.left` 之后调用 `c.fill` 打点验证过：打点不出现，把它挪到 `c.left` 之前就出现）。留 2px 内缩即可。
+
+### 15.3 自查方法
+
+改完以后按顺序看三张图，缺哪张就是哪条没做到：
+
+1. 文件传输页启动后：状态栏应有启动扫描的那句「【HH:MM:SS：扫到 N 台设备】」。
+2. 连接设备 → 登录账号 → 点「刷新设备列表」：按钮先变「搜索中…」并置灰，随后状态栏换一句新的（时间会变）。
+3. 连接设备 → 局域网搜索 → 点「搜索局域网设备」：同上，扫到 N 台会跟着变。
+
+截图不要求动鼠标：`_分析工具\post_click_shot.ps1 -ProcName vdrop -X <客户区物理x> -Y <客户区物理y>`（`WM_LBUTTONDOWN` 与 `WM_LBUTTONUP` 之间要留约 60ms，否则切页不生效），`_分析工具\shot_any.ps1` 截整窗。
+
+### 15.4 版本号的单一来源
+
+版本号只写在 `Cargo.toml`：`build.rs` 用 `CARGO_PKG_VERSION` 现生成 rc 的 `FILEVERSION` / `PRODUCTVERSION` / `FileVersion` / `ProductVersion` 四行（写到 `OUT_DIR/vdrop.rc` 再交给 rc.exe），`assets\vdrop.rc` 里那四行只是占位，改了不算数。界面左下角读的是 `env!("CARGO_PKG_VERSION")`。`changelog.md` 顶部漏写同号记录时，编译输出会有一条 `cargo:warning=版本号不一致`。
+
+---
+
 ## 附：依据
 
 - 本机取证：`app.asar` 内 `app-connection.js` / `components-connection.js` 源码、`PcsuiteConnectSDK.dll` 字符串、`log/websocketsdk_log` 与 `log/conn_service_log` 会话记录、`Get-NetTCPConnection` 端口归属
