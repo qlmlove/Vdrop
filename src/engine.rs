@@ -304,11 +304,29 @@ impl Shared {
     }
 
     pub fn set_state(&self, phase: u8, msg: &str) {
-        let mut g = self.st.lock().unwrap();
-        g.phase = phase;
-        g.msg = msg.to_string();
-        if phase != 1 {
-            g.qr = None;
+        {
+            let mut g = self.st.lock().unwrap();
+            g.phase = phase;
+            g.msg = msg.to_string();
+            if phase != 1 {
+                g.qr = None;
+            }
+        }
+        // 连接类事件也算通知：正在连的蓝色写着，连上绿色、失败红色。
+        // 登录页的二维码流程不往状态栏挤（那几句话页面里已经写着），
+        // phase 0 是复位，不占状态栏
+        match phase {
+            1 => {
+                let conn = msg.starts_with("正在连接")
+                    || msg.contains("重连")
+                    || msg.contains("重新寻找");
+                if conn {
+                    say(self, msg, 3);
+                }
+            }
+            2 => say(self, msg, 1),
+            3 => say(self, msg, 2),
+            _ => {}
         }
     }
 
@@ -582,8 +600,10 @@ fn uuid() -> String {
 static LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// 状态栏只认这一句话的写法：谁能说就往里写，后写的盖掉先写的。
-/// 状态栏那行一直在画这个变量，没有人排队、没有计时消失
-pub fn say(sh: &Arc<Shared>, text: &str, kind: u8) {
+/// 状态栏那行一直在画这个变量，没有人排队、没有计时消失。
+/// 连接类事件（正在连接 / 已连接 / 连接失败）同样走这里，它们只是消息的一种，
+/// 不单独占右半栏
+pub fn say(sh: &Shared, text: &str, kind: u8) {
     let time = {
         use windows_sys::Win32::Foundation::SYSTEMTIME;
         use windows_sys::Win32::System::SystemInformation::GetLocalTime;

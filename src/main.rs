@@ -697,7 +697,8 @@ fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {
 
 /// 底部状态栏：两个页面共用一份，不然「连接设备」页会漏掉扫描进度和结果。
 /// 它只读 engine::Shared.bar 这一个变量，里面有话就画，没话就留白；
-/// 连接状态不在这里显示——左上角那张设备卡已经写着正在连接/已连接和 IP
+/// 整条宽度都归这句话用，不分左右两栏——连接、扫描、复制都是同一句通知，
+/// 谁后说谁在上面
 fn draw_status_bar(app: &App, c: &mut Canvas, side_w: f32, vw: f32, vh: f32) {
     let foot_y = vh - FOOT_BAR_H;
     let cx = side_w + 20.0;
