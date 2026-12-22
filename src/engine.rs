@@ -52,6 +52,9 @@ pub struct Relay {
     pub body: String,
     /// 动作要用的东西：网址 / 验证码 / 图片路径
     pub payload: String,
+    /// 通知类才有：手机上这条通知左边那张图（群头像/联系人头像/应用图标）的本地路径。
+    /// 空就是没取到，通知左侧回落到应用自己的图标
+    pub icon: String,
 }
 
 #[derive(Default)]
@@ -1206,8 +1209,6 @@ pub fn ws_connect(ip: &str, token: &str) -> Result<StreamOwned<ClientConnection,
     Ok(io)
 }
 
-pub use std::sync::atomic::AtomicU16 as PortSlot;
-
 /// 官方常量：PC 侧 relay 监听 8904；手机侧对应 8903。
 pub static RELAY_BIND: AtomicU16 = AtomicU16::new(0);
 /// 8904 上现在有没有手机挂着。有才算 relay 连上，这时才能告诉手机 1
@@ -1968,6 +1969,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                     title: "来自手机链接".into(),
                                     body: url.clone(),
                                     payload: url,
+                                    icon: String::new(),
                                 });
                             }
                         }
@@ -2008,6 +2010,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                         title: "来自手机验证码".into(),
                                         body: brief,
                                         payload: code,
+                                        icon: String::new(),
                                     });
                                 } else {
                                     log("[relay] 验证码帧里没取到数字，忽略");
@@ -2056,6 +2059,9 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                         _ => format!("{title}：{content}"),
                                     };
                                     push_hist(sh, 3, 0, brief.clone(), full, String::new());
+                                    // 手机上这条通知左边那张图（群就是群头像）现取一次，
+                                    // 取到了通知才发出去——跟官方一样一次到位，不做先弹后补
+                                    let icon = notify_icon(sh, &get("packageName"), &title);
                                     *sh.popup.lock().unwrap() = Some(Relay {
                                         kind: 3,
                                         title: if app_name.is_empty() {
@@ -2065,6 +2071,7 @@ fn ws_keepalive(sh: &Arc<Shared>, mut io: StreamOwned<ClientConnection, TcpStrea
                                         },
                                         body: brief,
                                         payload: String::new(),
+                                        icon,
                                     });
                                 }
                             }
@@ -2261,6 +2268,7 @@ fn spawn_pic(sh: Arc<Shared>, path: String) {
                     // 图会直接画在通知上，不再报文件名
                     body: String::new(),
                     payload: staged,
+                    icon: String::new(),
                 });
             }
             Err(e) => log(&format!("[relay] 取图片失败: {e}")),
@@ -3867,6 +3875,185 @@ fn phone_request(
     }
     http_round(&mut io, method, path, &host, &headers, body, chunked)
 }
+
+// ---------------- 通知图标 ----------------
+
+/// 通知图标的缓存目录。**不主动创建**：只有真从手机取到一张新图要落盘时才建。
+/// 设置 → 设备互联里能看到它有几张、能一键清空
+///
+/// 目录名用 ASCII 的 `iconcache`：系统通知按 file URI 去读这张图，路径里带中文
+/// 会有读不到的风险，界面上该写「图标缓存」的地方照写中文。
+pub fn icon_cache_dir() -> std::path::PathBuf {
+    data_dir().join("iconcache")
+}
+
+/// 缓存文件名：包名 + 标题的哈希。
+///
+/// 手机上这张图是按「当前那条通知」给的——同一个微信，这次是甲的群头像、下次是乙的头像，
+/// 所以不能只按包名存一张，否则换个群还是老图。加上标题哈希，同一个人/同一个群复用一张，
+/// 不同会话各有各的。
+fn icon_key(pkg: &str, title: &str) -> String {
+    let p: String = pkg
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+        .take(40)
+        .collect();
+    let mut h: u32 = 0x811c_9dc5;
+    for b in title.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if p.is_empty() {
+        format!("{h:08x}.png")
+    } else {
+        format!("{p}_{h:08x}.png")
+    }
+}
+
+/// PNG / JPEG 认个开头，防止把错误页当图存下去
+fn is_image(b: &[u8]) -> bool {
+    (b.len() > 8 && &b[..8] == b"\x89PNG\r\n\x1a\n")
+        || (b.len() > 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
+}
+
+/// 取图上用：手机给图很快，3 秒不回来就当没有，不能让通知一直不弹
+fn phone_get(ip: &str, token: &str, path: &str) -> Result<Vec<u8>, String> {
+    let addr = resolve(ip, 10380)?;
+    let mut io = tls(ip, addr, Duration::from_secs(3))?;
+    let host = format!("{ip}:10380");
+    let headers = vec![
+        ("newToken", token.to_string()),
+        ("X-ES-HTTP-VERSION", "1".to_string()),
+    ];
+    let r = http_round(&mut io, "GET", path, &host, &headers, None, false)?;
+    if r.status != 200 || r.body.is_empty() {
+        return Err(format!("HTTP {}", r.status));
+    }
+    Ok(r.body)
+}
+
+/// 手机上这条通知左边那张图（群就是群头像、单聊是对方头像、系统应用是应用图标）。
+///
+/// 官方 `receiveTuoGuanMessage` 里就是 `GET {baseUrl}/pc/get_notification_icon?package_name=…`，
+/// 拿到一张图存本地再挂到通知上；拉不到才回落到应用图标。这里照做，多一层按
+/// 「包名 + 标题」的缓存，同一个会话反复来通知就不用每次都找手机要。
+fn notify_icon(sh: &Arc<Shared>, pkg: &str, title: &str) -> String {
+    let pkg = pkg.trim();
+    if pkg.is_empty() {
+        return String::new();
+    }
+    let dir = icon_cache_dir();
+    let path = dir.join(icon_key(pkg, title));
+    // 有缓存先用缓存：七天当新鲜期，群头像改过的去设置里点「清空」就重取
+    if path.is_file() {
+        let fresh = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs() < 7 * 24 * 3600)
+            .unwrap_or(false);
+        if fresh {
+            return path.display().to_string();
+        }
+    }
+    let old = || {
+        if path.is_file() {
+            path.display().to_string()
+        } else {
+            String::new()
+        }
+    };
+    let (ip, token) = sh.snapshot();
+    if ip.is_empty() || token.is_empty() {
+        log("[noti] 没连手机，这条通知左侧用应用图标");
+        return old();
+    }
+    let q = format!("/pc/get_notification_icon?package_name={pkg}");
+    match phone_get(&ip, &token, &q) {
+        Ok(b) if is_image(&b) => {
+            if std::fs::create_dir_all(&dir).is_err() {
+                log("[noti] 图标缓存目录建不出来，这条通知左侧用应用图标");
+                return old();
+            }
+            if let Err(e) = std::fs::write(&path, &b) {
+                log(&format!("[noti] 图标写不进缓存：{e}"));
+                return old();
+            }
+            prune_icons(&dir);
+            log(&format!("[noti] 取到通知图标 {} 字节", b.len()));
+            path.display().to_string()
+        }
+        Ok(b) => {
+            log(&format!("[noti] 手机回的不是图片（{} 字节），用旧缓存或应用图标", b.len()));
+            old()
+        }
+        Err(e) => {
+            log(&format!("[noti] 取通知图标失败：{e}"));
+            old()
+        }
+    }
+}
+
+/// 缓存只留最近 60 张，别让它无边上长
+fn prune_icons(dir: &std::path::Path) -> usize {
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = match std::fs::read_dir(dir) {
+        Ok(it) => it
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().map(|x| x == "png").unwrap_or(false))
+            .filter_map(|e| {
+                let t = e.metadata().ok()?.modified().ok()?;
+                Some((t, e.path()))
+            })
+            .collect(),
+        Err(_) => return 0,
+    };
+    if files.len() <= 60 {
+        return 0;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let drop_n = files.len() - 60;
+    let mut n = 0;
+    for (_, p) in files.iter().take(drop_n) {
+        if std::fs::remove_file(p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 设置页用：现在缓存了几张、占多少字节。目录不存在就是 0 / 0
+pub fn icon_cache_stat() -> (usize, u64) {
+    let mut n = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(it) = std::fs::read_dir(icon_cache_dir()) {
+        for e in it.filter_map(|e| e.ok()) {
+            if e.path().extension().map(|x| x == "png").unwrap_or(false) {
+                n += 1;
+                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    (n, bytes)
+}
+
+/// 设置页的「清空」：删掉缓存的图。删空了连目录一起撤掉，
+/// 回到「程序目录里根本没有这个文件夹」的样子。返回清掉几张
+pub fn clear_icon_cache() -> usize {
+    let dir = icon_cache_dir();
+    let mut n = 0;
+    if let Ok(it) = std::fs::read_dir(&dir) {
+        for e in it.filter_map(|e| e.ok()) {
+            if e.path().extension().map(|x| x == "png").unwrap_or(false)
+                && std::fs::remove_file(e.path()).is_ok()
+            {
+                n += 1;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+    n
+}
+
 
 // ---------------- 配置 ----------------
 

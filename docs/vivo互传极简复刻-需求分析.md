@@ -572,7 +572,66 @@ Select-String -Path vdrop\dist\Vdrop.log -Pattern '<- CLIPBOARD_TEXT|手机剪�
 
 ---
 
+## 16. 通知弹窗左侧的图标（2026-12-22，已实施 2026.12.100）
+
+### 16.1 官方是怎么拿到的
+
+从 `app.asar` 的 `/dist/electron/child-window.js` 里挖出 `NotificationManager.receiveTuoGuanMessage(baseUrl, e, mobileDevice)` 的完整实现：
+
+```js
+const iconPath = path.join(app.getPath('appData'), 'pcsuite/data/Notification', 'icon.png');
+const url = `${baseUrl}/pc/get_notification_icon?package_name=${msg.packageName}`;
+downloadImage({ fileName: 'icon.png', originPath: iconPath, originDownloadPath: url,
+                token: device.getConnectToken(), certPem, certFingerprint })
+  .then(code => code === SUCCESS
+      ? send(CREATE_NOTIFICATION, msg, iconPath)   // 用刚拉到的图
+      : send(TOAST_DEFAULT_ICON));                 // 拉不到回落默认
+```
+
+这就是 `receiveTuoGuanMessage` 第一个参数要 `baseUrl` 的原因：它要向手机按包名要一张图。请求走的是和文件下载同一个 https 通道（`10380`），带会话 token，返回一张 PNG。
+
+**关键性质**：这张图不是「包名 → 应用 logo」的固定映射，而是**手机上那条通知当前显示的那张图**。同一个 `com.tencent.mm`，这次是甲群的群头像，下次是私聊对方头像。所以不能做成静态映射表，也不能按包名长期缓存一张。
+
+### 16.2 本项目的做法
+
+1. 收到 `NOTIFY_CLIENT_RECEIVED_NOTIFICATION`，取 `packageName` 与 `title`
+2. **先查缓存**：文件名 `包名_标题哈希.png`（FNV-32 取标题哈希）。同一个群/联系人命中同一张，不同会话不会串；七天当新鲜期
+3. 未命中就请求 `GET /pc/get_notification_icon?package_name=…`，超时 3 秒。校验 PNG/JPEG magic，非图片不落盘
+4. 落盘时才 `create_dir_all`「图标缓存」（磁盘目录名 `iconcache`，ASCII）——**启动和运行中都不主动建这个目录**，用户明确要求过
+5. 图挂到系统通知的 `<image placement="appLogoOverride" hint-crop="circle"/>` 上
+6. **一次到位**：图和通知一起发，先弹占位再补图的做法被否掉
+7. 取不到 → 不挂图，系统用 AUMID 的 `IconUri`（`vdrop.ico`），即应用图标
+8. 发送带图失败（XML 被拒等）→ 退回不带图那条再发一次，仍失败才提示
+
+#### 那张图怎么进 toast（踩坑记录）
+
+| 写法 | 结果 |
+| --- | --- |
+| 反斜杠裸路径（Electron 风格 `C:\…\x.png`） | 通知正常弹，左侧仍 `vdrop.ico` |
+| `file:///` + 正斜杠，**不编码** | 同上（含中文的路径尤其不行） |
+| `http://127.0.0.1:<端口>/<文件名>`（本机回环服务） | 能出图，但要多占一个回环端口，不值得，已删 |
+| **`file:///` + 正斜杠 + 非 ASCII / 空格 percent-encode** | **左侧出现手机那张图（最终采用）** |
+
+结论：`src` 必须是 `file:///C:/…/x.png` 这种正斜杠形式，并且**路径里的中文、空格要 percent-encode**。纯 ASCII 路径（如 `…/iconcache/com.tencent.mm_ab12cd34.png`）本来就没事，一旦路径含中文就必须编码。
+
+一个附加事实：`ToastNotifier::Setting()` 对**从没在系统通知设置里出现过**的 AUMID 返回非 `Enabled`，所以临时换 AUMID 做对照实验会被 `enabled()` 拦下，得先让它出现在 `HKCU\...\Notifications\Settings` 下。
+
+
+### 16.3 缓存管理
+
+设置 → 设备互联 → **通知图标缓存**：显示「共 N 个图标 · 大小」，带「清空」。一张都没有时按钮不出现。清空后连目录一起 `remove_dir`，回到「程序目录里没有这个文件夹」的状态。缓存上限 60 张，超出按修改时间删最旧的。
+
+### 16.4 已排除的假设
+
+- 通知帧里没有图标字段：实测字段只有 `appName` / `content` / `isCloneApp` / `packageName` / `pendingIntentId` / `title` / `unReadCount`
+- 通知帧前后没有独立的图标帧
+- 官方 asar 全量搜 `iconUrl` / `smallIcon` / `bigIcon` / `notificationIcon` / `iconBase64` / `getAppIcon` 全部 0 命中——图不是随帧下发的，是主动请求的
+- 本地包名 → 品牌色 + 首字的占位方案：不成立，手机上群通知显示的是群头像，要和手机一致
+
+---
+
 ## 附：依据
 
 - 本机取证：`app.asar` 内 `app-connection.js` / `components-connection.js` 源码、`PcsuiteConnectSDK.dll` 字符串、`log/websocketsdk_log` 与 `log/conn_service_log` 会话记录、`Get-NetTCPConnection` 端口归属
+- asar 索引解析：前 12 字节 `<III`（`4 / pickle长度 / json长度`），json 从偏移 16 起，`base = 16 + json_len` 4 字节对齐；条目 `offset` / `size` 是**字符串**，要 `int()`。按这个正确解析后，`get_notification_icon` 命中 `child-window.js`、`module-share-preview.js` 等文件；提取脚本与结果在 `_分析工具\asar_icon.py`、`icon_logic.txt`
 - Windows 机制：Dokan 用户态文件系统、`Shell_NotifyIcon`、`HKCU\Software\Classes\*\shell`

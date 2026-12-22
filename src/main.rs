@@ -114,6 +114,7 @@ const H_CFM_OK: u8 = 120; // 清空确认框「清空」
 const H_CFM_NO: u8 = 121; // 清空确认框「取消」
 const H_CLEARROW: u8 = 122; // 最近传输右上角「清空」
 const H_LOGOUT: u8 = 123; // 账号卡菜单里的「退出登录」
+const H_ICON_CLEAR: u8 = 124; // 设置→设备互联：通知图标缓存「清空」
 const H_FS0: u8 = 32; // 32..34 设置里三档字号
 
 #[derive(Clone, Copy, Default)]
@@ -201,6 +202,8 @@ struct Hits {
     cfm_no: Rect,
     /// 设置→常规里的三个字号档位
     fs: [Rect; 3],
+    /// 设置→设备互联：通知图标缓存的「清空」
+    icon_clear: Rect,
 }
 
 impl Hits {
@@ -297,6 +300,9 @@ impl Hits {
         }
         if self.noti_set.has(x, y) {
             return H_NOTI_SET;
+        }
+        if self.icon_clear.has(x, y) {
+            return H_ICON_CLEAR;
         }
         if self.clear_hist.has(x, y) {
             return H_CLEARH;
@@ -1954,6 +1960,53 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
             let r = Rect::new(acard.x + acard.w - 12.0 - 40.0, acard.y + 14.0, 40.0, 22.0);
             hits.auto_sw = r;
             sw_pill(c, r, acct_on, acct_logged);
+
+            // 通知图标：手机上那条通知左边是什么图，电脑就显示什么图。图是现从手机取的、
+            // 存在程序目录里，这里告诉用户存了多少张、能一键清掉
+            let iy = acard.y + acard.h + 34.0;
+            c.left("通知图标", px, iy - 22.0, pw, 18.0, 12.5, true, C_TEXT);
+            let icard = Rect::new(px, iy, pw, 74.0);
+            c.round(icard.x, icard.y, icard.w, icard.h, 10.0, C_WHITE);
+            c.round_line(
+                icard.x + 0.5,
+                icard.y + 0.5,
+                icard.w - 1.0,
+                icard.h - 1.0,
+                10.0,
+                C_LINE,
+                1.0,
+            );
+            let ib = Rect::new(icard.x + 12.0, icard.y + 12.0, 26.0, 26.0);
+            c.round(ib.x, ib.y, ib.w, ib.h, 8.0, C_SOFT);
+            c.center("图", ib.x, ib.y, ib.w, ib.h, 12.0, true, C_MUTE);
+            c.left("通知图标缓存", tx, icard.y + 10.0, tw, 18.0, 12.0, true, C_TEXT);
+            let (ic_n, ic_bytes) = engine::icon_cache_stat();
+            let ic_desc = if ic_n == 0 {
+                "还没有图。收到通知时按手机上那张图取一张存下来，存在程序目录「图标缓存」里"
+                    .to_string()
+            } else {
+                format!("共 {ic_n} 个图标 · {}", fmt_size(ic_bytes))
+            };
+            c.text(
+                &ic_desc,
+                tx,
+                icard.y + 31.0,
+                tw,
+                26.0,
+                9.5,
+                false,
+                C_MUTE,
+                AL_LEFT,
+                VA_TOP,
+                true,
+                false,
+            );
+            // 一张都没有时按钮不出现，没东西可清
+            if ic_n > 0 {
+                hits.icon_clear =
+                    Rect::new(icard.x + icard.w - 12.0 - 56.0, icard.y + 14.0, 56.0, 22.0);
+                btn_ghost(c, hits.icon_clear, "清空", hover == H_ICON_CLEAR, false);
+            }
         }
     } else {
         // 任务接力页：只放接力记录，能力开关在「设置 → 设备互联」里
@@ -4292,20 +4345,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // 2) 连接状态不写状态栏：左侧设备卡的副标题（正在连接…/扫码后连接/IP）和
                 //    那个小圆点一直在显示它，状态栏只负责「一次性的一件事」
                 //    那句话一直挂着，直到下一条把它盖掉——不按时间自己消失
-                // [临时调试] 没手机时验证系统通知通道，验完删除
-                {
-                    use std::sync::atomic::{AtomicBool, Ordering};
-                    static ONCE: AtomicBool = AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::SeqCst) && std::env::var("VDROP_DEBUG_NOTI").is_ok()
-                    {
-                        *app.sh.popup.lock().unwrap() = Some(engine::Relay {
-                            kind: 3,
-                            title: "手机通知 · 测试应用".into(),
-                            body: format!("这条用来验证通知是不是走系统通道 {}", now_hhmmss()),
-                            payload: String::new(),
-                        });
-                    }
-                }
                 // 手机推来一条东西：链接 / 验证码 / 通知 / 图片都走这条，弹小窗由用户决定
                 let popup = app.sh.popup.lock().unwrap().take();
                 if let Some(r) = popup {
@@ -4316,10 +4355,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             set_tip(app, "vdrop 的通知在系统里被关掉了，去「设置 → 通知」打开".into());
                             InvalidateRect(hwnd, std::ptr::null(), 0);
                             engine::log("[noti] 系统里 vdrop 的通知是关的，这条没发");
-                        } else if !notify::toast(&r.title, &r.body) {
-                            set_tip(app, "这条通知没能发出去".into());
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
-                            engine::log("[noti] 系统通知没发出去");
+                        } else {
+                            // 带手机那张图发；图那条路走不通就退回只有文字的那条
+                            let mut ok = notify::toast_icon(&r.title, &r.body, &r.icon);
+                            if !ok && !r.icon.is_empty() {
+                                engine::log("[noti] 带图的通知没发出去，退回不带图");
+                                ok = notify::toast(&r.title, &r.body);
+                            }
+                            if !ok {
+                                set_tip(app, "这条通知没能发出去".into());
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                                engine::log("[noti] 系统通知没发出去");
+                            }
                         }
                     } else if r.kind == 4 && !r.payload.is_empty() {
                         // 官方是收到就进剪贴板，不用再点一下；右下角那条图片小窗已经告诉用户收到了，
@@ -4773,6 +4820,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if !engine::open_file("ms-settings:notifications") {
                         set_tip(app, "没能打开系统设置".into());
                     }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_ICON_CLEAR => {
+                    // 图标缓存随时能重取，删了不影响什么，不用二次确认
+                    let n = engine::clear_icon_cache();
+                    set_tip(
+                        app,
+                        if n > 0 {
+                            format!("已清掉 {n} 个通知图标")
+                        } else {
+                            "图标缓存本来就是空的".to_string()
+                        },
+                    );
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 id if id >= H_RDIR0 && id < H_RDIR0 + 5 => {
