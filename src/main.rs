@@ -26,7 +26,8 @@ use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::HiDpi::*;
@@ -3098,6 +3099,63 @@ fn restart_app() {
     unsafe { PostQuitMessage(0) };
 }
 
+/// 把主窗口叫到最前面，并拿到键盘焦点。托盘双击、以及再次启动程序都走这里。
+/// 最小化就还原、隐藏就显示；本来就在最前面就只把焦点给回去；
+/// 被别的窗口挡着时，先用一次 TOPMOST → NOTOPMOST 把窗口抬起来，
+/// 绕开系统那条「后台进程不许随便抢前台」的限制。
+unsafe fn bring_to_front(hwnd: HWND) {
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
+    }
+
+    if GetForegroundWindow() == hwnd {
+        SetFocus(hwnd);
+        return;
+    }
+
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    SetWindowPos(
+        hwnd,
+        HWND_NOTOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd);
+    SetActiveWindow(hwnd);
+    SetFocus(hwnd);
+
+    // 后台进程直接抢前台常被系统的前台锁拒掉：窗口已经抬到最上层，但键盘焦点没跟过来。
+    // 临时挂到当前前台线程的输入队列上再抢一次，抢完立刻脱开，不改变两个线程之后的行为。
+    let fg = GetForegroundWindow();
+    if fg != hwnd && !fg.is_null() {
+        let mut fg_pid: u32 = 0;
+        let fg_tid = GetWindowThreadProcessId(fg, &mut fg_pid);
+        let my_tid = GetCurrentThreadId();
+        if fg_tid != 0 && fg_tid != my_tid {
+            AttachThreadInput(my_tid, fg_tid, 1);
+            SetForegroundWindow(hwnd);
+            BringWindowToTop(hwnd);
+            SetActiveWindow(hwnd);
+            SetFocus(hwnd);
+            AttachThreadInput(my_tid, fg_tid, 0);
+        }
+    }
+}
+
 unsafe fn tray_menu(app_ptr: *mut App) {
     let app = &*app_ptr;
     let menu = CreatePopupMenu();
@@ -5571,8 +5629,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     tray_menu(app_ptr);
                 }
             } else if event == WM_LBUTTONDBLCLK {
-                ShowWindow(hwnd, SW_SHOW);
-                SetForegroundWindow(hwnd);
+                bring_to_front(hwnd);
             }
             0
         }
@@ -5648,8 +5705,7 @@ fn main() {
                 if !files.is_empty() {
                     forward_to_existing(&files);
                 }
-                ShowWindow(old, SW_RESTORE);
-                SetForegroundWindow(old);
+                bring_to_front(old);
                 return;
             }
         }

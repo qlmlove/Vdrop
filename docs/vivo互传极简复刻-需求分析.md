@@ -716,7 +716,35 @@ CLIPBOARD_TEXT:{"msgId":..,"currentShard":i+1,"total":n,"shardValue":"该片"}
 
 多片（> 60 KB）经信封发给手机后能否被正确拼接，还没有实测。短文本这条路径已按「官方直接推纯文本」对齐，可复现验证。
 
+---
 
+## 19. 双击托盘把窗口叫到最前（2026-12-26，已实施 2026.12.104）
+
+### 19.1 原来的两个失效点
+
+`WM_TRAY` 里双击只做了 `ShowWindow(hwnd, SW_SHOW)` + `SetForegroundWindow(hwnd)`，两处都不够用：
+
+- 窗口最小化时 `SW_SHOW` 不会还原，得用 `SW_RESTORE`
+- 窗口可见但被别的窗口挡着时，`SetForegroundWindow` 会被系统的前台锁忽略——不是当前前台的进程没资格抢前台，用户看到的就是「双击了没反应」
+
+### 19.2 现在的做法：`bring_to_front()`
+
+1. `IsIconic(hwnd)` 非 0 走 `SW_RESTORE`，否则 `SW_SHOW`
+2. `GetForegroundWindow() == hwnd`：只 `SetFocus(hwnd)` 然后返回，不动层级，避免每次双击闪一下
+3. 否则：`SetWindowPos(HWND_TOPMOST)` → `SetWindowPos(HWND_NOTOPMOST)` → `SetForegroundWindow` → `BringWindowToTop` → `SetActiveWindow` → `SetFocus`
+4. 上面这一串跑完再看一眼 `GetForegroundWindow()`：还不是自己，就 `AttachThreadInput(自己线程, 前台线程, true)` 挂上去把 `SetForegroundWindow`/`BringWindowToTop`/`SetActiveWindow`/`SetFocus` 再来一遍，然后 `AttachThreadInput(…, false)` 立刻脱开
+
+第 3 步能保证窗口在 z 序里到最上（哪怕焦点抢不到，用户也已经看见它了），第 4 步补的是键盘焦点那一下——后台进程直接抢前台会被系统的前台锁拒掉，挂到前台线程的输入队列上再抢是绕开这把锁的常规做法，脱开后两个线程各管各的。
+
+第 3 步的 TOPMOST 只瞬时抬一下，紧接着降回 NOTOPMOST，不留永久置顶的副作用；也没有用「模拟一次按键」解前台锁那种更脏的做法。
+
+### 19.3 同一套给「再次启动」
+
+单实例命中时原来是 `SW_RESTORE` + `SetForegroundWindow`，现在改调 `bring_to_front(old)`，双击托盘和双击 exe 表现一致。
+
+---
+
+## 附：依据
 
 - 本机取证：`app.asar` 内 `app-connection.js` / `components-connection.js` 源码、`PcsuiteConnectSDK.dll` 字符串、`log/websocketsdk_log` 与 `log/conn_service_log` 会话记录、`Get-NetTCPConnection` 端口归属
 - asar 索引解析：前 12 字节 `<III`（`4 / pickle长度 / json长度`），json 从偏移 16 起，`base = 16 + json_len` 4 字节对齐；条目 `offset` / `size` 是**字符串**，要 `int()`。按这个正确解析后，`get_notification_icon` 命中 `child-window.js`、`module-share-preview.js` 等文件；提取脚本与结果在 `_分析工具\asar_icon.py`、`icon_logic.txt`
