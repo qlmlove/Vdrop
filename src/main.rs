@@ -426,6 +426,11 @@ struct App {
     set_scroll: Mutex<f32>,
     /// 设置页最多能滚多远，绘制时现算写回，滚轮按它夹住
     set_limit: Mutex<f32>,
+    /// 上一次看到的网络状态：断开→连通时自动扫一次局域网。
+    /// 只在两个状态之间跳变时动作，不按界面切换重复扫
+    net_seen: Mutex<bool>,
+    /// 定时器计数，用来把网络检查压到每 2 秒一次（定时器本身 100 ms 一下）
+    net_tick: Mutex<u32>,
 }
 
 /// 接力记录被截断时，鼠标停住后浮出来的完整内容。
@@ -4739,6 +4744,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 diag: Mutex::new(Vec::new()),
                 set_scroll: Mutex::new(0.0),
                 set_limit: Mutex::new(0.0),
+                // 启动这一刻就先看一次：本来就没网的话，后面网连上时才算「断开→连通」
+                net_seen: Mutex::new(engine::net_up()),
+                net_tick: Mutex::new(0),
             });
             let leaked = Box::into_raw(app);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, leaked as isize);
@@ -4756,7 +4764,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             add_tray(hwnd);
             DragAcceptFiles(hwnd, 1);
             SetTimer(hwnd, 1, 100, None);
-            let resumed = app.sh.resume();
+            // 没网就不去敲手机：不出码、也不扫。等网连上，定时器那边补扫一次
+            let net = engine::net_up();
+            let resumed = if net { app.sh.resume() } else { None };
             if let Some(ref name) = resumed {
                 // 上次连过的设备：启动直接静默连回去，连不上再出码
                 app.sh.set_state(1, &format!("正在连接 {name}…"));
@@ -4767,8 +4777,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if app.sh.cfg.lock().unwrap().account_token.is_empty() {
                 *app.page.lock().unwrap() = 3;
             } else {
-                // 已登录：启动就在局域网里认一遍同账号设备，只探端口、不调官方接口
-                engine::scan_lan(Arc::clone(&app.sh));
+                // 已登录：启动就在局域网里认一遍同账号设备，只探端口、不调官方接口。
+                // 启动时没网就先不扫，等网络恢复定时器补一次
+                if net {
+                    engine::scan_lan(Arc::clone(&app.sh));
+                } else {
+                    engine::say(
+                        &app.sh,
+                        "网络未连接 · 连上 Wi-Fi 后会自动搜一次设备",
+                        1,
+                    );
+                }
                 // 上次登录拿到的头像地址：本地没有这张图就补一次（URL 没变不会重复下）
                 let av = app.sh.cfg.lock().unwrap().account_avatar.clone();
                 engine::spawn_avatar(Arc::clone(&app.sh), av);
@@ -4834,6 +4853,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // 引擎要求重画（比如刚扫完局域网）
                 if app.sh.dirty.swap(false, Ordering::Relaxed) {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                // 3) 网络状态每 2 秒看一次：从「没网」变成「有网」时，已登录且没连着设备就
+                //    自动扫一遍同账号设备。自动扫描只有三个入口——启动、登录成功、网络恢复；
+                //    切页面、切 tab 都不扫（10191 探路虽然不碰官方接口，也没必要反复敲）
+                {
+                    let mut tick = app.net_tick.lock().unwrap();
+                    *tick = (*tick).wrapping_add(1);
+                    let check = *tick % 20 == 0;
+                    drop(tick);
+                    if check {
+                        let up = engine::net_up();
+                        let prev = {
+                            let mut s = app.net_seen.lock().unwrap();
+                            let p = *s;
+                            *s = up;
+                            p
+                        };
+                        if up && !prev {
+                            let logged = !app
+                                .sh
+                                .cfg
+                                .lock()
+                                .map(|c| c.account_token.is_empty())
+                                .unwrap_or(true);
+                            let idle = app.sh.st.lock().map(|g| g.phase != 2).unwrap_or(false);
+                            if logged && idle && !app.sh.scan_busy.load(Ordering::Relaxed) {
+                                engine::scan_lan(Arc::clone(&app.sh));
+                            }
+                        }
+                    }
                 }
                 // 手机发过来的文件补进「最近传输」那一栏，状态是「已接收」。
                 // 只在文件传输页有这一栏，但 rows 是先存着，切过去也能看到
@@ -5158,10 +5207,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // 三种方式互斥切换，切过去不自作主张出码
                 let t = hits_id - H_TAB0;
                 *app.login_tab.lock().unwrap() = t;
-                // 切到「登录账号」且已登录：当场扫一遍列出同账号设备，不用再点一次
-                if t == 0 && !app.sh.cfg.lock().unwrap().account_token.is_empty() {
-                    engine::scan_lan(Arc::clone(&app.sh));
-                }
+                // 切 tab 不自动扫：列表只在启动、登录成功、网络恢复、以及用户点
+                // 「刷新设备列表」时刷新
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             H_LQR => {
@@ -5323,8 +5370,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 H_SCAN => {
-                    // 局域网搜索走全量扫描；同账号列表/启动时的刷新仍按账号过滤
-                    if app.sh.scan_busy.load(Ordering::Relaxed) {
+                    // 局域网搜索走全量扫描；同账号列表/启动时的刷新仍按账号过滤。
+                    // 没网就不扫，直接把原因说出来，免得转一圈回来又是「没扫到」
+                    if !engine::net_up() {
+                        set_tip(app, "网络未连接，先连上 Wi-Fi 或热点".into());
+                    } else if app.sh.scan_busy.load(Ordering::Relaxed) {
                         set_tip(app, "上一轮还在搜，等它出结果".into());
                     } else {
                         let page_now = *app.page.lock().unwrap();

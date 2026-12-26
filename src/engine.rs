@@ -3502,19 +3502,24 @@ fn push_scan_msg(sh: &Arc<Shared>, text: &str, kind: u8) {
 /// 扫描收尾：放开忙碌标志，把结果交给状态栏
 /// （时间戳由状态栏自己加，这里只说「扫到几台」，别写两遍时间）
 fn finish_scan(sh: &Arc<Shared>, n: usize, hint: &str) {
-    let head = if n == 0 {
+    // 0 台时 hint 就是整句话：调用方要自己说清是「真没有」还是「这一轮没扫到、列表还留着上次的」，
+    // 免得状态栏写「一台都没扫到」而下面还列着设备
+    let text = if n > 0 {
+        format!("扫到 {n} 台设备")
+    } else if hint.is_empty() {
         "一台都没扫到".to_string()
     } else {
-        format!("扫到 {n} 台设备")
+        hint.to_string()
     };
-    let note = if hint.is_empty() {
-        head
-    } else {
-        format!("{head} · {hint}")
-    };
-    push_scan_msg(sh, &note, 0);
+    push_scan_msg(sh, &text, 0);
     sh.scan_busy.store(false, Ordering::Relaxed);
     sh.dirty.store(true, Ordering::Relaxed);
+}
+
+/// 本机现在有没有网：能否为出网选出一块网卡、拿到内网地址。
+/// 只做本地判断（UDP connect 不真发包），不碰官方接口
+pub fn net_up() -> bool {
+    local_base().is_some()
 }
 
 pub fn scan_lan(sh: Arc<Shared>) {
@@ -3527,7 +3532,7 @@ pub fn scan_lan(sh: Arc<Shared>) {
         let base = match local_base() {
             Some(b) => b,
             None => {
-                finish_scan(&sh, 0, "没找到本机网段，Wi-Fi 断了？");
+                finish_scan(&sh, 0, "网络未连接 · 先连上 Wi-Fi 或热点");
                 return;
             }
         };
@@ -3588,9 +3593,20 @@ pub fn scan_lan(sh: Arc<Shared>) {
             found.iter().map(|d| d.ip.clone()).collect::<Vec<_>>()
         ));
         if found.is_empty() {
-            // 一台都没扫到（手机锁屏、App 在后台都会这样）：保留原来那条，别把列表清空
-            log("[lan] 这一轮没扫到设备，保留原有列表");
-            finish_scan(&sh, 0, "手机锁屏或在后台时扫不到");
+            // 一台都没扫到（手机锁屏、App 在后台、换了网都会这样）。
+            // 列表里有上次的结果就不清空，但话要说清是「这一轮没扫到」，
+            // 不能一边说「一台都没扫到」一边下面还列着手机
+            let kept = sh.devs.lock().map(|d| d.len()).unwrap_or(0);
+            log(&format!("[lan] 这一轮没扫到设备，保留原有列表（{kept} 条）"));
+            finish_scan(
+                &sh,
+                0,
+                if kept > 0 {
+                    "这一轮没扫到 · 下面还是上次的结果"
+                } else {
+                    "一台都没扫到 · 手机锁屏或办公套件在后台时扫不到"
+                },
+            );
             return;
         }
         let n = found.len();
@@ -3622,7 +3638,7 @@ pub fn scan_all(sh: Arc<Shared>) {
         let base = match local_base() {
             Some(b) => b,
             None => {
-                finish_scan(&sh, 0, "没找到本机网段，Wi-Fi 断了？");
+                finish_scan(&sh, 0, "网络未连接 · 先连上 Wi-Fi 或热点");
                 return;
             }
         };
@@ -3680,12 +3696,14 @@ pub fn scan_all(sh: Arc<Shared>) {
                 .collect::<Vec<_>>()
         ));
         let n = out.len();
+        // 全量搜索是用户主动点的「搜索局域网设备」，就按本轮真实结果摆：一台没扫到就清空，
+        // 不留上一次的旧条目（同账号列表那边才保留上次结果，两边语义不同）
         *sh.all_devs.lock().unwrap() = out;
         finish_scan(
             &sh,
             n,
             if n == 0 {
-                "自己的手机都没看到，先看办公套件开着没"
+                "一台都没扫到 · 先看手机上的办公套件开着没"
             } else {
                 ""
             },
