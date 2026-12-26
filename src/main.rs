@@ -127,6 +127,7 @@ const H_CFM_OK: u8 = 120; // 清空确认框「清空」
 const H_CFM_NO: u8 = 121; // 清空确认框「取消」
 const H_CLEARROW: u8 = 122; // 最近传输右上角「清空」
 const H_LOGOUT: u8 = 123; // 账号卡菜单里的「退出登录」
+const H_LOGOUT_PAGE: u8 = 126; // 连接设备页「登录账号」里显式的「退出登录」
 const H_ICON_CLEAR: u8 = 124; // 设置→设备互联：通知图标缓存「清空」
 const H_DIAG: u8 = 125; // 设置→设备互联：诊断「检查」
 const H_FS0: u8 = 32; // 32..34 设置里三档字号
@@ -208,6 +209,8 @@ struct Hits {
     clear_rows: Rect,
     /// 账号卡弹出来的「退出登录」
     logout: Rect,
+    /// 连接设备页「登录账号」里显式的「退出登录」
+    logout_page: Rect,
     /// 最近传输每行右侧的两个图标：打开所在文件夹 / 用默认程序打开
     row_dir: [Rect; 5],
     row_open: [Rect; 5],
@@ -265,6 +268,9 @@ impl Hits {
         }
         if self.logout.has(x, y) {
             return H_LOGOUT;
+        }
+        if self.logout_page.has(x, y) {
+            return H_LOGOUT_PAGE;
         }
         if self.device.has(x, y) {
             return H_DEVICE;
@@ -770,6 +776,28 @@ fn draw_status_bar(app: &App, c: &mut Canvas, side_w: f32, vw: f32, vh: f32) {
     c.left(&line, cx, foot_y + 2.0, cw, FOOT_BAR_H - 4.0, 10.5, false, col);
 }
 
+/// 账号卡点开后的「退出登录」小菜单：浮在设备卡上面。
+/// 单独拿出来是因为连接设备页会在 `draw_login` 之后提前 return，
+/// 那一支必须自己再调一次，否则点了卡片状态翻了、界面却没东西
+fn draw_acct_menu(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, hover: u8) {
+    if !*app.acct_menu.lock().unwrap() {
+        return;
+    }
+    let logged = !app.sh.cfg.lock().map(|g| g.account_token.is_empty()).unwrap_or(true);
+    if !logged {
+        return;
+    }
+    let m = Rect::new(12.0, TITLE_H + 10.0 + 52.0 + 4.0, side_w - 24.0, 34.0);
+    c.round(m.x, m.y + 3.0, m.w, m.h, 8.0, 0xD6DAE0);
+    c.round(m.x, m.y, m.w, m.h, 8.0, C_WHITE);
+    c.round_line(m.x + 0.5, m.y + 0.5, m.w - 1.0, m.h - 1.0, 8.0, C_LINE, 1.0);
+    if hover == H_LOGOUT {
+        c.round(m.x + 4.0, m.y + 4.0, m.w - 8.0, m.h - 8.0, 6.0, 0xFDF0EF);
+    }
+    c.left("退出登录", m.x + 14.0, m.y, m.w - 20.0, m.h, 11.0, false, C_ERR);
+    hits.logout = m;
+}
+
 fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, vh: f32) {
     let hover = *app.hover.lock().unwrap();
     // 进这一页先把别处的命中区全清掉，免得点到看不见的按钮
@@ -905,11 +933,18 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
             } else {
                 format!("当前账号：{acct_name}")
             };
+            // 「退出登录」摆在明面上：只藏在账号卡点开的菜单里等于没有
+            let lo = Rect::new(card.x + card.w - 20.0 - 66.0, btn_y + 5.0, 66.0, 26.0);
+            hits.logout_page = lo;
+            if hover == H_LOGOUT_PAGE {
+                c.round(lo.x, lo.y, lo.w, lo.h, 6.0, 0xFDF0EF);
+            }
+            c.center("退出登录", lo.x, lo.y, lo.w, lo.h, 10.0, false, C_ERR);
             c.left(
                 &who,
                 btn_r.x + 184.0,
                 btn_y + 9.0,
-                card.w - 224.0,
+                (card.w - 224.0 - 74.0).max(60.0),
                 18.0,
                 10.0,
                 false,
@@ -1555,6 +1590,9 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
         c.fill(side_w, TITLE_H, vw - side_w, vh - TITLE_H, C_WHITE);
         c.fill(side_w, TITLE_H - 1.0, vw - side_w, 1.0, C_LINE);
         draw_login(app, c, hits, side_w, vw, vh);
+        // 这一支提前 return，账号卡菜单得自己补画一次；
+        // 漏了它就会「点了账号卡状态翻了、界面什么也没出现」
+        draw_acct_menu(app, c, hits, side_w, hover);
         return;
     }
 
@@ -2576,20 +2614,7 @@ fn draw_main(app: &App, c: &mut Canvas, hits: &mut Hits) {
     }
 
     // 账号卡点开后的「退出登录」：浮在设备卡上面，所以放到最后画
-    if *app.acct_menu.lock().unwrap() {
-        let logged = !app.sh.cfg.lock().unwrap().account_token.is_empty();
-        if logged {
-            let m = Rect::new(12.0, TITLE_H + 10.0 + 52.0 + 4.0, SIDE_W - 24.0, 34.0);
-            c.round(m.x, m.y + 3.0, m.w, m.h, 8.0, 0xD6DAE0);
-            c.round(m.x, m.y, m.w, m.h, 8.0, C_WHITE);
-            c.round_line(m.x + 0.5, m.y + 0.5, m.w - 1.0, m.h - 1.0, 8.0, C_LINE, 1.0);
-            if hover == H_LOGOUT {
-                c.round(m.x + 4.0, m.y + 4.0, m.w - 8.0, m.h - 8.0, 6.0, 0xFDF0EF);
-            }
-            c.left("退出登录", m.x + 14.0, m.y, m.w - 20.0, m.h, 11.0, false, C_ERR);
-            hits.logout = m;
-        }
-    }
+    draw_acct_menu(app, c, hits, side_w, hover);
 
     // 清空前的二次确认：接力记录删了就找不回来，顺带把图片缓存也清掉；
     // 最近传输只清列表，磁盘上的文件一个不动
@@ -5156,7 +5181,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             // 账号菜单开着时，点到菜单和账号卡以外的地方就先收起来（这次点击照常生效）
-            if *app.acct_menu.lock().unwrap() && hits_id != H_LOGOUT && hits_id != H_ACCOUNT {
+            if *app.acct_menu.lock().unwrap()
+                && hits_id != H_LOGOUT
+                && hits_id != H_LOGOUT_PAGE
+                && hits_id != H_ACCOUNT
+            {
                 *app.acct_menu.lock().unwrap() = false;
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -5248,7 +5277,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
-            H_LOGOUT => {
+            H_LOGOUT | H_LOGOUT_PAGE => {
                 // 退出登录：令牌、昵称、头像地址一起清掉，头像缓存也删，
                 // 下次换账号不会贴错图。设备保持现状，用户要断自己点「断开」
                 {
