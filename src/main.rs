@@ -432,8 +432,8 @@ struct App {
     set_scroll: Mutex<f32>,
     /// 设置页最多能滚多远，绘制时现算写回，滚轮按它夹住
     set_limit: Mutex<f32>,
-    /// 上一次看到的网络状态：断开→连通时自动扫一次局域网。
-    /// 只在两个状态之间跳变时动作，不按界面切换重复扫
+    /// 上一次看到的网络状态：只在「断开→连通 / 连通→断开」时给状态栏说一句。
+    /// 是否要自动连接、要不要扫，交给 engine::auto_tick 自己判断
     net_seen: Mutex<bool>,
     /// 定时器计数，用来把网络检查压到每 2 秒一次（定时器本身 100 ms 一下）
     net_tick: Mutex<u32>,
@@ -715,7 +715,9 @@ fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {
                         l.openid,
                         &l.token[..8.min(l.token.len())]
                     ));
-                    // 登录完顺手在局域网里认一遍设备，列表马上有东西可点
+                    // 登录完顺手在局域网里认一遍设备，列表马上有东西可点；
+                    // 扫到本账号那台会直接连上（自动连接的前提这时都满足了）
+                    sh.user_off.store(false, Ordering::Relaxed);
                     engine::scan_lan(Arc::clone(&sh));
                     // 头像单独取一次图，界面下一轮重画就贴上
                     engine::spawn_avatar(Arc::clone(&sh), l.avatar.clone());
@@ -4802,16 +4804,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if app.sh.cfg.lock().unwrap().account_token.is_empty() {
                 *app.page.lock().unwrap() = 3;
             } else {
-                // 已登录：启动就在局域网里认一遍同账号设备，只探端口、不调官方接口。
-                // 启动时没网就先不扫，等网络恢复定时器补一次
-                if net {
-                    engine::scan_lan(Arc::clone(&app.sh));
-                } else {
+                // 已登录：有网就在局域网里认一遍同账号设备（只探 10191，不调官方接口），
+                // 认到就自动连上。启动时还没记过设备、或正在连上次那台，就别同时再扫一遍
+                if !net {
                     engine::say(
                         &app.sh,
-                        "网络未连接 · 连上 Wi-Fi 后会自动搜一次设备",
+                        "网络未连接 · 连上 Wi-Fi 后会自动找回设备",
                         1,
                     );
+                } else if resumed.is_none() {
+                    engine::scan_lan(Arc::clone(&app.sh));
                 }
                 // 上次登录拿到的头像地址：本地没有这张图就补一次（URL 没变不会重复下）
                 let av = app.sh.cfg.lock().unwrap().account_avatar.clone();
@@ -4879,9 +4881,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if app.sh.dirty.swap(false, Ordering::Relaxed) {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                // 3) 网络状态每 2 秒看一次：从「没网」变成「有网」时，已登录且没连着设备就
-                //    自动扫一遍同账号设备。自动扫描只有三个入口——启动、登录成功、网络恢复；
-                //    切页面、切 tab 都不扫（10191 探路虽然不碰官方接口，也没必要反复敲）
+                // 3) 每 2 秒一次：看网络状态，再让引擎自己判断要不要去自动连接。
+                //    局域网探路不用像官方接口那样卡频率（那不是会封号的东西），
+                //    但全段 /24 扫仍按本机网络开销节流，具体节奏在 engine::auto_tick 里。
+                //    没登录过账号、没网、已连接时它自己就什么都不做——不连、也不扫
                 {
                     let mut tick = app.net_tick.lock().unwrap();
                     *tick = (*tick).wrapping_add(1);
@@ -4895,17 +4898,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             *s = up;
                             p
                         };
-                        if up && !prev {
-                            let logged = !app
-                                .sh
-                                .cfg
-                                .lock()
-                                .map(|c| c.account_token.is_empty())
-                                .unwrap_or(true);
-                            let idle = app.sh.st.lock().map(|g| g.phase != 2).unwrap_or(false);
-                            if logged && idle && !app.sh.scan_busy.load(Ordering::Relaxed) {
-                                engine::scan_lan(Arc::clone(&app.sh));
-                            }
+                        // 只在网络状态真的翻了的时候说一句，平时不吵
+                        if up != prev {
+                            engine::say(
+                                &app.sh,
+                                if up {
+                                    "网络已恢复 · 正在自动找回设备"
+                                } else {
+                                    "网络未连接 · 先连上 Wi-Fi 或热点"
+                                },
+                                1,
+                            );
+                        }
+                        if up {
+                            engine::auto_tick(Arc::clone(&app.sh));
                         }
                     }
                 }
@@ -5201,6 +5207,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let mut g = app.sh.st.lock().unwrap();
                         g.msg = "正在断开…".into();
                     }
+                    // 这是用户自己的意思：在他手动点连接/扫码之前，自动连接不许把他拉回来
+                    app.sh.user_off.store(true, Ordering::Relaxed);
                     app.sh.want_drop.store(true, Ordering::Relaxed);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -5333,6 +5341,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         g.phase = 1;
                         g.msg = "正在申请二维码…".into();
                     }
+                    // 扫码是用户主动要连，解除「手动断开」的锁
+                    app.sh.user_off.store(false, Ordering::Relaxed);
                     app.sh.want_pair.store(true, Ordering::Relaxed);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -5389,8 +5399,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                     let mut g = app.sh.st.lock().unwrap();
                                     g.msg = "正在断开…".into();
                                 }
+                                // 用户主动断开：别被自动连接立刻拉回来
+                                app.sh.user_off.store(true, Ordering::Relaxed);
                                 app.sh.want_drop.store(true, Ordering::Relaxed);
                             } else {
+                                // 用户自己点的连接：解除「手动断开」这个锁
+                                app.sh.user_off.store(false, Ordering::Relaxed);
                                 engine::connect_ip(&app.sh, &ip);
                             }
                         }
@@ -5430,6 +5444,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     };
                     if !logged {
                         set_tip(app, "请先登录 vivo 账号".into());
+                    } else {
+                        // 刚把开关拨开：把「手动断开」的锁一起解开，否则拨了也不连
+                        app.sh.user_off.store(false, Ordering::Relaxed);
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }

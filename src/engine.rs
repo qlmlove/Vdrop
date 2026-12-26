@@ -113,6 +113,13 @@ pub struct Shared {
     /// 用户点了“断开连接”，保活线程看到就主动关闭 WS
     pub want_drop: AtomicBool,
     pub stop: AtomicBool,
+    /// 自动连接的一轮「认领」正在跑：同一时刻只跑一轮，别每个 tick 各起一个
+    pub auto_busy: AtomicBool,
+    /// 用户自己点了「断开」：在他手动点连接、扫码、或重开自动连接开关之前，
+    /// 谁也不许把他自动连回去（断开是他的意思，不是掉线）
+    pub user_off: AtomicBool,
+    /// 上一次全段扫网的时间点：单点探路可以每 2 秒一次，全段 /24 扫要隔开，别把本机网络拖住
+    pub auto_scan_at: Mutex<Option<std::time::Instant>>,
     /// 本次连接是否已经告诉手机「电脑能接浏览器链接」
     pub relay_brower: AtomicBool,
     /// 最近一次从手机接过来的链接
@@ -190,6 +197,18 @@ fn auto_allowed(sh: &Arc<Shared>) -> bool {
     !c.account_token.is_empty() && c.auto_connect
 }
 
+/// 这一刻该不该去自动连接：账号登着、开关开着、用户没有刚刚手动断开、而且现在有网。
+/// 四个条件缺一个就什么都不做——不连接、也不扫描
+fn auto_wanted(sh: &Arc<Shared>) -> bool {
+    if sh.user_off.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !auto_allowed(sh) {
+        return false;
+    }
+    net_up()
+}
+
 impl Shared {
     pub fn new() -> Arc<Self> {
         let cfg = Config::load();
@@ -242,6 +261,9 @@ impl Shared {
             want_pair: AtomicBool::new(false),
             want_drop: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            auto_busy: AtomicBool::new(false),
+            user_off: AtomicBool::new(false),
+            auto_scan_at: Mutex::new(None),
             relay_brower: AtomicBool::new(false),
             last_link: Mutex::new(String::new()),
             pair_mode: AtomicBool::new(false),
@@ -3422,7 +3444,7 @@ fn claim_own(sh: &Arc<Shared>) -> Option<String> {
     }
     log(&format!("[scan] {} 里 {} 台主机 10191 应答", base, live.len()));
     for ip in live {
-        if sh.stop.load(Ordering::Relaxed) || !auto_allowed(sh) {
+        if sh.stop.load(Ordering::Relaxed) || !auto_wanted(sh) {
             return None;
         }
         if let Some(ip) = probe_own(sh, &ip) {
@@ -3435,12 +3457,12 @@ fn claim_own(sh: &Arc<Shared>) -> Option<String> {
 /// 自动连接开着的时候，断线后就靠这个把设备重新认回来：认到就回主循环握手，
 /// 认不到就退避再扫（3s、6s、10s 封顶）。用户点断开或关掉开关立刻退。
 fn auto_claim(sh: &Arc<Shared>) {
-    if !auto_allowed(sh) {
+    if !auto_wanted(sh) {
         return;
     }
     let mut round = 0u32;
     loop {
-        if sh.stop.load(Ordering::Relaxed) || !auto_allowed(sh) {
+        if sh.stop.load(Ordering::Relaxed) || !auto_wanted(sh) {
             log("[auto] 自动连接已关，停止重连");
             return;
         }
@@ -3610,8 +3632,21 @@ pub fn scan_lan(sh: Arc<Shared>) {
             return;
         }
         let n = found.len();
+        // 扫之前先记下该不该顺手连上：自动连接的前提齐了、而且现在确实没连着
+        let want_auto = auto_wanted(&sh)
+            && sh.st.lock().map(|g| g.phase == 0).unwrap_or(false)
+            && sh.ip.lock().map(|s| s.is_empty()).unwrap_or(true);
+        let first = found.first().map(|d| d.ip.clone());
         *sh.devs.lock().unwrap() = found;
         finish_scan(&sh, n, "");
+        // 认到就自动连第一台（排序已把「上次连过的地址」排在最前）。
+        // 用户手动点过断开时 auto_wanted 是假，不会把他拉回来
+        if want_auto {
+            if let Some(ip) = first {
+                log(&format!("[auto] 局域网里认到 {ip}，直接连上"));
+                connect_ip(&sh, &ip);
+            }
+        }
     });
 }
 
@@ -3711,6 +3746,62 @@ pub fn scan_all(sh: Arc<Shared>) {
     });
 }
 
+/// 界面定时器每 2 秒调一次：只要「登录过账号 + 自动连接开着 + 用户没手动断开 + 现在有网」，
+/// 而此刻确实没连着，就去把手机找回来。找回分两级：
+/// 一级——探上次那个地址（一帧静默探路，很轻），手机还在原地就在两秒内接上；
+/// 二级——地址不通（DHCP 换了 IP、换了网段）才全段扫一遍，扫到由 `scan_lan` 自己连上。
+/// 单点探路不限频率，全段扫至少隔 10 秒：探路只是一个 TCP 连接加一帧 JSON，
+/// 扫 /24 是 254 个并发连接，不能每两秒来一遍
+pub fn auto_tick(sh: Arc<Shared>) {
+    if !auto_wanted(&sh) {
+        return;
+    }
+    // 已连接 / 正在连接：不插手，也不扫描
+    if sh.st.lock().map(|g| g.phase != 0).unwrap_or(true) {
+        return;
+    }
+    // 主循环手上已经有地址、正要去握手：等它的结果
+    if !sh.ip.lock().map(|s| s.is_empty()).unwrap_or(false) {
+        return;
+    }
+    // 已经有扫描在跑：等它，它扫到本账号设备会自己发起连接
+    if sh.scan_busy.load(Ordering::Relaxed) {
+        return;
+    }
+    // 上一轮认领还没跑完：不叠加
+    if sh.auto_busy.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let last = sh.cfg.lock().map(|c| c.last_ip.clone()).unwrap_or_default();
+        if !last.trim().is_empty() {
+            if probe_own(&sh, &last).is_some() {
+                log(&format!("[auto] 探到上次那台还在 {last}，自动连接"));
+                connect_ip(&sh, &last);
+                sh.auto_busy.store(false, Ordering::Relaxed);
+                return;
+            }
+            log(&format!("[auto] 上次的地址 {last} 没应答"));
+        }
+        let due = {
+            let mut at = sh.auto_scan_at.lock().unwrap();
+            let due = match *at {
+                Some(t) => t.elapsed() >= Duration::from_secs(10),
+                None => true,
+            };
+            if due {
+                *at = Some(std::time::Instant::now());
+            }
+            due
+        };
+        sh.auto_busy.store(false, Ordering::Relaxed);
+        if due {
+            // 扫到就由 scan_lan 收尾那一小段发起连接
+            scan_lan(sh);
+        }
+    });
+}
+
 /// 点了列表里某台设备的「连接」：把地址交给主循环去预握手
 pub fn connect_ip(sh: &Arc<Shared>, ip: &str) {
     *sh.token.lock().unwrap() = String::new();
@@ -3792,9 +3883,9 @@ pub fn spawn(sh: Arc<Shared>) {
                         if moved {
                             continue;
                         }
-                        // 自动连接开着：手机多半只是还没回到网上，退避扫网重新认领，
-                        // 不落「连不上」的终态；用户点断开或关掉开关就立刻停
-                        if auto_allowed(&sh) && !sh.stop.load(Ordering::Relaxed) {
+                        // 自动连接的前提还在（账号登着、开关开着、没手动断开、网络通）：
+                        // 手机多半只是还没回到网上，退避扫网重新认领，不落「连不上」的终态
+                        if auto_wanted(&sh) && !sh.stop.load(Ordering::Relaxed) {
                             log(&format!("[auto] 预握手没连上（{e}），进入自动重连"));
                             auto_claim(&sh);
                             continue;
