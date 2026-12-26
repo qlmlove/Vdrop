@@ -3089,18 +3089,13 @@ fn diag_collect(sh: &engine::Shared) -> Vec<(String, String, u8)> {
     v
 }
 
-/// 重启自己：旧进程先退，新进程隔一秒再起，避免两个实例撞单实例锁。
-/// 用 cmd 的 timeout 做延时，窗口不显示
+/// 重启自己：直接起一个新进程，不经过 cmd。
+/// 新进程带 `--restart`，由它自己等旧进程退出、把单实例锁让出来之后再接着跑。
+/// 走 CreateProcessW，命令行是 UTF-16，路径里的空格、中文、& 都不会被当成语法。
 fn restart_app() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Ok(exe) = std::env::current_exe() else { return };
-    let line = format!("timeout /t 1 /nobreak >nul & start \"\" \"{}\"", exe.display());
-    let _ = std::process::Command::new("cmd")
-        .arg("/c")
-        .arg(line)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let _ = std::process::Command::new(&exe).arg("--restart").spawn();
+    unsafe { PostQuitMessage(0) };
 }
 
 unsafe fn tray_menu(app_ptr: *mut App) {
@@ -5622,6 +5617,9 @@ fn main() {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let args: Vec<String> = std::env::args().skip(1).collect();
+        // 托盘「重启应用」拉起的新进程带这个参数：此时旧进程正在退，锁还没放，
+        // 得自己等一会儿再抢，别一上来就判定「已经在运行」
+        let restarting = args.iter().any(|a| a == "--restart");
         let files: Vec<PathBuf> = args
             .iter()
             .filter(|a| !a.starts_with('-'))
@@ -5634,8 +5632,17 @@ fn main() {
 
         // 单实例：已经有一份在跑，就把它叫到前面来，不再开第二个窗口
         let mtx_name = wide("Local\\VdropSingleInstance");
-        let _mtx = CreateMutexW(std::ptr::null(), 0, mtx_name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let mut tries = if restarting { 10 } else { 1 };
+        let (_mtx, existing) = loop {
+            let h = CreateMutexW(std::ptr::null(), 0, mtx_name.as_ptr());
+            let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+            if !taken || tries <= 1 {
+                break (h, taken);
+            }
+            tries -= 1;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        if existing {
             let old = FindWindowW(wide("VdropMain").as_ptr(), std::ptr::null());
             if !old.is_null() {
                 if !files.is_empty() {

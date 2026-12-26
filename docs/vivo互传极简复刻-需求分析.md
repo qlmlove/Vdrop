@@ -636,7 +636,23 @@ downloadImage({ fileName: 'icon.png', originPath: iconPath, originDownloadPath: 
 
 vdrop 用 `CreateMutexW` 做单实例，重复启动只会把参数交给已有窗口。当官方客户端跑过一次后，它可能还在 PC 侧占着 relay 监听口（8903/8904）；手机关掉官方进程后仍可能把接力推到官方那一侧，而 vdrop 自己的既有会话还按老状态走，于是出现「结束官方进程了，接力还是不稳」。点托盘「重启应用」把进程整个换掉，状态才归零重来。
 
-实现：`restart_app()` 拼 `cmd /c timeout /t 1 /nobreak >nul & start "" "<exe>"`（`CREATE_NO_WINDOW`），随后 `PostQuitMessage(0)`。中间这 1 秒是留给单实例互斥锁随旧进程释放的，否则新进程会被判成「已经在运行」而直接退出。
+实现（2026.12.103 起）：`restart_app()` 用 `Command::new(current_exe)` 直接再起一个自己，带参数 `--restart`，随后 `PostQuitMessage(0)`；新进程看到 `--restart` 就对 `Local\VdropSingleInstance` 每 200 ms 重试一次、最多约 2 秒，抢到锁接着跑，抢不到才落回「把旧窗口叫到前面」。全程不经过 shell。
+
+#### 为什么不再用 cmd（2026.12.103 修的坑）
+
+原实现拼 `cmd /c "timeout /t 1 /nobreak >nul & start "" "<exe>""`，用户点「重启应用」弹出：
+
+```
+Windows 找不到文件 '\'。请确定文件名是否正确后，再试一次。
+```
+
+链路是这样断的：整串里有空格，Rust 的 `arg()` 会自动在外面再套一层引号；而 cmd `/c` 的规则是「参数里含 `&`、`>`、`<`、`|`、`^` 等字符时，不剥最外层引号」。这一串恰好有 `&` 和 `>`，于是外层引号被当成命令的一部分，开头的 `"timeout` 成了要执行的文件名，后面 `start "" "C:\…\vdrop.exe""` 的引号全部错位，`start` 最终拿到的路径片段是 `\`。
+
+旁证：错误框标题显示的是 `\\`，正是被解析坏的那一段。
+
+除了引号，走 cmd 还有一层隐患：命令行走的是 OEM 代码页，程序放在中文目录下时路径可能被转坏。
+
+所以重启这件事不该外包给 shell。自己重启自己只需要：`CreateProcessW` 起新进程（UTF-16 命令行、不做转义）+ 新进程自己等锁 + 父进程退出释放锁。
 
 ### 17.2 设置为什么拆成六页
 
