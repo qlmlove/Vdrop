@@ -72,6 +72,9 @@ pub struct Dev {
     pub name: String,
     /// 手机回报的脱敏账号（`138****5678`）。IP 用户看不出来是谁的手机，这个能
     pub acct: String,
+    /// 设备侧报的 `target_id`（实测 `6e3adb`）：设备级、不随 IP 变。
+    /// 「这台不自动连接」就按它记，换 IP 也不会丢
+    pub tid: String,
 }
 
 /// 局域网搜索页用：不管账号是谁的，10191 应答就列出来，`own` 标出是不是本账号
@@ -115,8 +118,8 @@ pub struct Shared {
     pub stop: AtomicBool,
     /// 自动连接的一轮「认领」正在跑：同一时刻只跑一轮，别每个 tick 各起一个
     pub auto_busy: AtomicBool,
-    /// 用户自己点了「断开」：在他手动点连接、扫码、或重开自动连接开关之前，
-    /// 谁也不许把他自动连回去（断开是他的意思，不是掉线）
+    /// 用户自己点了「断开」，或手机上主动点了拒绝：本次软件启动期间不再主动自动连接。
+    /// 他手动点「连接」仍然连得上，只是掉线后不会再被自动拉回来；只有重启程序才清掉这个标志
     pub user_off: AtomicBool,
     /// 上一次全段扫网的时间点：单点探路可以每 2 秒一次，全段 /24 扫要隔开，别把本机网络拖住
     pub auto_scan_at: Mutex<Option<std::time::Instant>>,
@@ -197,7 +200,7 @@ fn auto_allowed(sh: &Arc<Shared>) -> bool {
     !c.account_token.is_empty() && c.auto_connect
 }
 
-/// 这一刻该不该去自动连接：账号登着、开关开着、用户没有刚刚手动断开、而且现在有网。
+/// 这一刻该不该去自动连接：账号登着、开关开着、用户没手动断开也没在手机上拒绝过、而且现在有网。
 /// 四个条件缺一个就什么都不做——不连接、也不扫描
 fn auto_wanted(sh: &Arc<Shared>) -> bool {
     if sh.user_off.load(Ordering::Relaxed) {
@@ -234,6 +237,8 @@ impl Shared {
                     cfg.last_name.clone()
                 },
                 acct: String::new(),
+                // 还没扫到过，设备级身份未知：拨不动「自动连接」，按允许处理
+                tid: String::new(),
             }]
         } else {
             Vec::new()
@@ -3347,7 +3352,7 @@ fn hs_read(tcp: &mut TcpStream) -> Result<(serde_json::Value, String), String> {
 /// 尾号 + extra_info 里的 auth_status:true。
 /// 对一台设备发一帧静默探路，读回它的身份：`(是不是本账号, 手机脱敏号)`。
 /// 帧不带任何可见提示，对方手机不会弹确认（实测 .17/.21 两台都没弹）。
-fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String)> {
+fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String, String)> {
     let (name, mac, oid) = {
         let c = sh.cfg.lock().unwrap();
         (c.name.clone(), c.mac.clone(), c.account_open_id.clone())
@@ -3401,14 +3406,15 @@ fn probe_ident(sh: &Arc<Shared>, ip: &str) -> Option<(bool, String)> {
         text.chars().take(400).collect::<String>()
     ));
     // 别人的手机也带脱敏号回来，留着给界面显示「这是谁的手机」；
-    // 能不能连另说：只有 auth 且身份对得上才算本账号
-    Some((auth && (mine || same_oid), racc.to_string()))
+    // 能不能连另说：只有 auth 且身份对得上才算本账号。
+    // 第三个值是设备侧报的 target_id，设备级「不自动连接」就按它记
+    Some((auth && (mine || same_oid), racc.to_string(), tid.to_string()))
 }
 
 /// 只看「是不是本账号那台」，认到就回它的地址
 fn probe_own(sh: &Arc<Shared>, ip: &str) -> Option<String> {
     match probe_ident(sh, ip) {
-        Some((true, _)) => Some(ip.to_string()),
+        Some((true, _, _)) => Some(ip.to_string()),
         _ => None,
     }
 }
@@ -3582,9 +3588,13 @@ pub fn scan_lan(sh: Arc<Shared>) {
                 // 已登录账号：只收凭证能对上的设备。实测 192.168.1.60 是别人的手机
                 // （account=139****3275、回 bytes:[2]），摆进列表只会导致误点
                 let mut acct = String::new();
+                let mut tid = String::new();
                 if can_verify {
                     match probe_ident(&sh, &ip) {
-                        Some((true, a)) => acct = a,
+                        Some((true, a, t)) => {
+                            acct = a;
+                            tid = t;
+                        }
                         _ => continue,
                     }
                 }
@@ -3592,6 +3602,7 @@ pub fn scan_lan(sh: Arc<Shared>) {
                     ip,
                     name: String::new(),
                     acct,
+                    tid,
                 });
             }
         }
@@ -3636,11 +3647,19 @@ pub fn scan_lan(sh: Arc<Shared>) {
         let want_auto = auto_wanted(&sh)
             && sh.st.lock().map(|g| g.phase == 0).unwrap_or(false)
             && sh.ip.lock().map(|s| s.is_empty()).unwrap_or(true);
-        let first = found.first().map(|d| d.ip.clone());
+        // 设备级「自动连接」关掉的那台不连。账号下别的设备（比如平板）没关就照连，
+        // 全局开关与设备级开关是「与」的关系
+        let first = {
+            let off = sh.cfg.lock().map(|c| c.auto_off.clone()).unwrap_or_default();
+            found
+                .iter()
+                .find(|d| d.tid.is_empty() || !off.contains(&d.tid))
+                .map(|d| d.ip.clone())
+        };
         *sh.devs.lock().unwrap() = found;
         finish_scan(&sh, n, "");
         // 认到就自动连第一台（排序已把「上次连过的地址」排在最前）。
-        // 用户手动点过断开时 auto_wanted 是假，不会把他拉回来
+        // 用户手动点过断开、或这台被单独关掉自动连接时都不连
         if want_auto {
             if let Some(ip) = first {
                 log(&format!("[auto] 局域网里认到 {ip}，直接连上"));
@@ -3701,7 +3720,7 @@ pub fn scan_all(sh: Arc<Shared>) {
                 // 一次探路同时拿「是不是本账号」和「脱敏号」，别对同一台发两遍
                 let (own, acct) = if can_verify {
                     match probe_ident(&sh, &ip) {
-                        Some((o, a)) => (o, a),
+                        Some((o, a, _)) => (o, a),
                         None => (false, String::new()),
                     }
                 } else {
@@ -3746,6 +3765,36 @@ pub fn scan_all(sh: Arc<Shared>) {
     });
 }
 
+/// 这台设备允不允许自动连接：先看设备级名单（按 `target_id` 记），
+/// 拿不到 tid（还没认出真实身份）就按允许算，最终还要过全局开关那一关
+pub fn dev_auto_on(sh: &Arc<Shared>, tid: &str) -> bool {
+    if tid.trim().is_empty() {
+        return true;
+    }
+    let c = sh.cfg.lock().unwrap();
+    !c.auto_off.iter().any(|x| x.eq_ignore_ascii_case(tid))
+}
+
+/// 界面上拨一台设备的「自动连接」开关：返回拨完之后是不是开着
+pub fn toggle_dev_auto(sh: &Arc<Shared>, tid: &str) -> bool {
+    if tid.trim().is_empty() {
+        return true;
+    }
+    let mut c = sh.cfg.lock().unwrap();
+    let tid = tid.to_string();
+    if let Some(pos) = c.auto_off.iter().position(|x| x.eq_ignore_ascii_case(&tid)) {
+        c.auto_off.remove(pos);
+        c.save();
+        log(&format!("[auto] 设备 {tid}：打开自动连接"));
+        true
+    } else {
+        c.auto_off.push(tid.clone());
+        c.save();
+        log(&format!("[auto] 设备 {tid}：关掉自动连接"));
+        false
+    }
+}
+
 /// 界面定时器每 2 秒调一次：只要「登录过账号 + 自动连接开着 + 用户没手动断开 + 现在有网」，
 /// 而此刻确实没连着，就去把手机找回来。找回分两级：
 /// 一级——探上次那个地址（一帧静默探路，很轻），手机还在原地就在两秒内接上；
@@ -3774,19 +3823,29 @@ pub fn auto_tick(sh: Arc<Shared>) {
     }
     std::thread::spawn(move || {
         let last = sh.cfg.lock().map(|c| c.last_ip.clone()).unwrap_or_default();
+        // 全段扫的间隔：一般 10 秒。上次那台被单独关掉自动连接时拉长到 60 秒——
+        // 那种情况下扫网只为「账号下面又冒出别的设备」，没必要每 10 秒折腾一遍
+        let mut gap = Duration::from_secs(10);
         if !last.trim().is_empty() {
-            if probe_own(&sh, &last).is_some() {
-                log(&format!("[auto] 探到上次那台还在 {last}，自动连接"));
-                connect_ip(&sh, &last);
-                sh.auto_busy.store(false, Ordering::Relaxed);
-                return;
+            match probe_ident(&sh, &last) {
+                Some((true, _, tid)) if dev_auto_on(&sh, &tid) => {
+                    log(&format!("[auto] 探到上次那台还在 {last}，自动连接"));
+                    connect_ip(&sh, &last);
+                    sh.auto_busy.store(false, Ordering::Relaxed);
+                    return;
+                }
+                Some((true, _, tid)) => {
+                    // 这台在列表里被单独关掉了自动连接：跳过它，接着找账号下别的设备
+                    log(&format!("[auto] {last}（{tid}）关着自动连接，换别的设备"));
+                    gap = Duration::from_secs(60);
+                }
+                _ => log(&format!("[auto] 上次的地址 {last} 没应答")),
             }
-            log(&format!("[auto] 上次的地址 {last} 没应答"));
         }
         let due = {
             let mut at = sh.auto_scan_at.lock().unwrap();
             let due = match *at {
-                Some(t) => t.elapsed() >= Duration::from_secs(10),
+                Some(t) => t.elapsed() >= gap,
                 None => true,
             };
             if due {
@@ -3861,6 +3920,10 @@ pub fn spawn(sh: Arc<Shared>) {
                         // 不再去扫网段试别的地址——那会把同网段别人的手机当成目标，
                         // 对方手机上无缘无故弹一次连接请求
                         if let Some(why) = e.strip_prefix("拒绝|") {
+                            // 手机上明确点了拒绝：跟用户在本机点「断开」同等待遇，
+                            // 本次启动期间不再自动去连（只有重启才恢复）
+                            sh.user_off.store(true, Ordering::Relaxed);
+                            log("[auto] 手机拒绝了连接，本次启动期间不再自动连接");
                             *sh.ip.lock().unwrap() = String::new();
                             sh.set_state(3, why);
                             std::thread::sleep(Duration::from_millis(300));
@@ -4202,6 +4265,9 @@ pub struct Config {
     pub account_avatar: String,
     /// 允许启动时自动连接同账号设备。未登录时这个开关不起作用
     pub auto_connect: bool,
+    /// 设备级「自动连接」关掉的设备：存设备的 `target_id`（设备级标识，不随 IP 变）。
+    /// 只影响列在这里的那几台，别的设备仍按 `auto_connect` 这个全局开关走
+    pub auto_off: Vec<String>,
     /// 试免确认连接（connectType 2）。官方这条要 sign，手机侧没 sign 会回 connect_status:false，
     /// 默认关；开着就是把朋友手机那条路试通，失败照样回落到弹窗确认
     pub no_confirm: bool,
@@ -4451,6 +4517,7 @@ impl Config {
             account_token: String::new(),
             account_avatar: String::new(),
             auto_connect: false,
+            auto_off: Vec::new(),
             no_confirm: false,
             last_ip: String::new(),
             last_name: String::new(),
@@ -4502,6 +4569,13 @@ impl Config {
                 }
                 if let Some(x) = v.get("autoConnect").and_then(|x| x.as_bool()) {
                     c.auto_connect = x;
+                }
+                if let Some(arr) = v.get("autoOffTids").and_then(|x| x.as_array()) {
+                    c.auto_off = arr
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|x| x.to_string())
+                        .collect();
                 }
                 if let Some(x) = v.get("noConfirm").and_then(|x| x.as_bool()) {
                     c.no_confirm = x;
@@ -4556,6 +4630,7 @@ impl Config {
             "accountToken": self.account_token,
             "accountAvatar": self.account_avatar,
             "autoConnect": self.auto_connect,
+            "autoOffTids": self.auto_off,
             "noConfirm": self.no_confirm,
             "lastIp": self.last_ip,
             "lastName": self.last_name,

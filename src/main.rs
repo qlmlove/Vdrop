@@ -112,6 +112,10 @@ const H_CONN0: u8 = 70; // 同账号设备列表：第 1 行「连接」
 const H_CONN1: u8 = 71;
 const H_CONN2: u8 = 72;
 const H_CONN3: u8 = 73;
+const H_ADEV0: u8 = 105; // 同账号设备列表：第 1 行「自动连接」开关（设备级，按 target_id 记）
+const H_ADEV1: u8 = 106;
+const H_ADEV2: u8 = 107;
+const H_ADEV3: u8 = 108;
 const H_SCAN: u8 = 74; // 同账号设备：刷新 / 局域网搜索：开始搜索
 const H_TAB0: u8 = 80; // 80..82 连接设备页三种方式的切换
 const H_TAB1: u8 = 81;
@@ -186,6 +190,8 @@ struct Hits {
     login_qr_btn: Rect,
     /// 同账号设备列表：每行的「连接」，最多四行
     conn: [Rect; 4],
+    /// 同账号设备列表：每行的「自动连接」开关（只对这一台生效）
+    conn_auto: [Rect; 4],
     /// 「同账号设备」旁边的刷新
     scan: Rect,
     /// 设置页二级导航（常规 / 设备互联 / 账号 / 通知图标 / 诊断 / 关于）
@@ -313,6 +319,11 @@ impl Hits {
         }
         if self.login_qr.has(x, y) {
             return H_LOGIN_QR;
+        }
+        for (i, r) in self.conn_auto.iter().enumerate() {
+            if r.has(x, y) {
+                return H_ADEV0 + i as u8;
+            }
         }
         for (i, r) in self.conn.iter().enumerate() {
             if r.has(x, y) {
@@ -715,9 +726,8 @@ fn start_login(sh: Arc<engine::Shared>, hwnd: HWND) {
                         l.openid,
                         &l.token[..8.min(l.token.len())]
                     ));
-                    // 登录完顺手在局域网里认一遍设备，列表马上有东西可点；
-                    // 扫到本账号那台会直接连上（自动连接的前提这时都满足了）
-                    sh.user_off.store(false, Ordering::Relaxed);
+                    // 登录完顺手在局域网里认一遍设备，列表马上有东西可点。
+                    // 本次启动若手动断开过、或手机拒绝过，这里只填列表、不自动连（那个标志只在重启时清）
                     engine::scan_lan(Arc::clone(&sh));
                     // 头像单独取一次图，界面下一轮重画就贴上
                     engine::spawn_avatar(Arc::clone(&sh), l.avatar.clone());
@@ -971,7 +981,7 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
             for (i, d) in devs.iter().take(4).enumerate() {
                 let row = Rect::new(card.x + 20.0, body_y + i as f32 * 54.0, row_w, 48.0);
                 c.round(row.x, row.y, row.w, row.h, 8.0, C_SOFT);
-                c.left(&d.name, row.x + 16.0, row.y + 7.0, row.w - 220.0, 16.0, 10.5, true, C_TEXT);
+                c.left(&d.name, row.x + 16.0, row.y + 7.0, row.w - 240.0, 16.0, 10.5, true, C_TEXT);
                 let sub = if !d.acct.is_empty() {
                     format!("手机号 {} · {}", d.acct, d.ip)
                 } else if d.ip == cur_ip && !phone_acc.is_empty() {
@@ -980,7 +990,7 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
                 } else {
                     format!("手机号未识别 · {}", d.ip)
                 };
-                c.left(&sub, row.x + 16.0, row.y + 25.0, row.w - 220.0, 14.0, 9.0, false, C_MUTE);
+                c.left(&sub, row.x + 16.0, row.y + 25.0, row.w - 240.0, 14.0, 9.0, false, C_MUTE);
                 let is_cur = d.ip == cur_ip && !cur_ip.is_empty();
                 let (tag, col) = if is_cur {
                     if phase == 2 {
@@ -1004,6 +1014,25 @@ fn draw_login(app: &App, c: &mut Canvas, hits: &mut Hits, side_w: f32, vw: f32, 
                     VA_MID,
                     false,
                     false,
+                );
+                // 设备级「自动连接」开关：只关这一台。账号下别的设备（比如平板）
+                // 只要它自己没关，仍按设置里那个全局开关走
+                let ar = Rect::new(row.x + row.w - 208.0, row.y + 12.0, 56.0, 24.0);
+                hits.conn_auto[i] = ar;
+                let auto_on = engine::dev_auto_on(&app.sh, &d.tid);
+                if hover == H_ADEV0 + i as u8 {
+                    c.round(ar.x - 2.0, ar.y - 2.0, ar.w + 4.0, ar.h + 4.0, 13.0, C_ACCENT_SOFT);
+                }
+                c.round(ar.x, ar.y, ar.w, ar.h, 12.0, if auto_on { 0xEAF3FF } else { C_WHITE });
+                c.center(
+                    if auto_on { "自动连接" } else { "不自动连" },
+                    ar.x,
+                    ar.y,
+                    ar.w,
+                    ar.h,
+                    8.5,
+                    false,
+                    if auto_on { C_ACCENT } else { C_MUTE },
                 );
                 let br = Rect::new(row.x + row.w - 76.0, row.y + 12.0, 58.0, 24.0);
                 hits.conn[i] = br;
@@ -5341,8 +5370,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         g.phase = 1;
                         g.msg = "正在申请二维码…".into();
                     }
-                    // 扫码是用户主动要连，解除「手动断开」的锁
-                    app.sh.user_off.store(false, Ordering::Relaxed);
+                    // 扫码是扫码配对新目标，跟「本次启动不再自动连接」不冲突：那个标志只管自动重连
                     app.sh.want_pair.store(true, Ordering::Relaxed);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -5403,12 +5431,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                 app.sh.user_off.store(true, Ordering::Relaxed);
                                 app.sh.want_drop.store(true, Ordering::Relaxed);
                             } else {
-                                // 用户自己点的连接：解除「手动断开」这个锁
-                                app.sh.user_off.store(false, Ordering::Relaxed);
+                                // 手动连这一台：只影响这一次。「本次启动不再自动连接」的标志不清，
+                                // 掉线后仍不会自动拉回来，要恢复得重启程序
                                 engine::connect_ip(&app.sh, &ip);
                             }
                         }
                         None => set_tip(app, "这台设备已经不在列表里了".into()),
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                H_ADEV0 | H_ADEV1 | H_ADEV2 | H_ADEV3 => {
+                    // 拨的是「这一台要不要自动连」：按 target_id 记进配置，
+                    // 设置里那个全局开关不受影响，账号下别的设备照旧按全局走
+                    let idx = (hits_id - H_ADEV0) as usize;
+                    let tid = app
+                        .sh
+                        .devs
+                        .lock()
+                        .ok()
+                        .and_then(|d| d.get(idx).map(|x| x.tid.clone()))
+                        .unwrap_or_default();
+                    if tid.is_empty() {
+                        set_tip(app, "这台还没扫到过身份，点「刷新设备列表」再来拨".into());
+                    } else {
+                        let on = engine::toggle_dev_auto(&app.sh, &tid);
+                        set_tip(
+                            app,
+                            if on {
+                                "这台恢复自动连接".to_string()
+                            } else {
+                                "这台不再自动连接（设置里的全局开关仍管着别的设备）".to_string()
+                            },
+                        );
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
@@ -5444,9 +5498,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     };
                     if !logged {
                         set_tip(app, "请先登录 vivo 账号".into());
-                    } else {
-                        // 刚把开关拨开：把「手动断开」的锁一起解开，否则拨了也不连
-                        app.sh.user_off.store(false, Ordering::Relaxed);
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
